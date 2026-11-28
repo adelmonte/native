@@ -1,3 +1,19 @@
+/// println! that never fails: a closed pipe mustn't stop a transaction half way.
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+
+/// eprintln! that never fails.
+macro_rules! err {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 mod config;
 mod db;
 mod fetch;
@@ -184,6 +200,9 @@ struct TxArgs {
 }
 
 fn main() {
+    // `native list | head` ends quietly; a commit holds SIGPIPE itself.
+    // SAFETY: restoring the default disposition.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
     if let Err(e) = run(Cli::parse()) {
         eprintln!("native: {e:#}");
         std::process::exit(1);

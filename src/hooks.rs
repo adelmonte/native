@@ -151,7 +151,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
     for h in hooks.iter().filter(|h| h.pre == pre) {
         let Some(targets) = h.matches(changes) else { continue };
         let what = if h.description.is_empty() { &h.name } else { &h.description };
-        println!(":: {what}");
+        out!(":: {what}");
         let mut cmd = Command::new(&h.exec[0]);
         cmd.args(&h.exec[1..]).current_dir("/");
         if root != Path::new("/") {
@@ -168,7 +168,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
                 child.wait().map(|s| s.success()).unwrap_or(false)
             }
             Err(e) => {
-                eprintln!("   {}: {e}", h.exec[0]);
+                err!("   {}: {e}", h.exec[0]);
                 false
             }
         };
@@ -176,7 +176,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
             if pre && h.abort_on_fail {
                 bail!("hook {} failed; stopping before any change", h.name);
             }
-            eprintln!("   hook {} failed", h.name);
+            err!("   hook {} failed", h.name);
         }
     }
     Ok(())

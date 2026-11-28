@@ -59,7 +59,7 @@ impl Lock {
                         }
                         // The process that held it is gone: it crashed or was killed.
                         _ => {
-                            eprintln!("note: taking over the lock of a native that's no longer running");
+                            err!("note: taking over the lock of a native that's no longer running");
                             std::fs::remove_file(&path)?;
                         }
                     }
@@ -86,7 +86,7 @@ impl PacmanLock {
                     if pacman_running() {
                         bail!("pacman is running; wait for it to finish");
                     }
-                    eprintln!("note: removing a stale pacman lock (no pacman is running)");
+                    err!("note: removing a stale pacman lock (no pacman is running)");
                     std::fs::remove_file(&path)?;
                 }
                 Err(e) => return Err(e.into()),
@@ -113,7 +113,7 @@ extern "C" fn hold_signal(_: libc::c_int) {}
 /// half way. A handler rather than SIG_IGN, so hooks and scripts run normally.
 struct SignalGuard;
 
-const GUARDED: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+const GUARDED: [libc::c_int; 5] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT, libc::SIGPIPE];
 
 impl SignalGuard {
     fn new() -> SignalGuard {
@@ -205,7 +205,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     // that no record owns yet; those may be written again.
     let recovering: BTreeSet<String> = match db.interrupted()? {
         Some(t) => {
-            eprintln!("note: transaction {} ({}) was interrupted; finishing what it left", t.id, t.command);
+            err!("note: transaction {} ({}) was interrupted; finishing what it left", t.id, t.command);
             t.planned.into_iter().collect()
         }
         None => BTreeSet::new(),
@@ -243,7 +243,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     for r in removal_order(db, plan)? {
         let Some(old) = db.package(&r.name)? else { continue };
-        println!("removing {} {}", old.name, old.version);
+        out!("removing {} {}", old.name, old.version);
         if run_scripts {
             scriptlet(root, &old.name, db_install_script(root, &old.name).as_deref(), "pre_remove", &[&old.version])?;
         }
@@ -269,7 +269,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             (Some(_), _) => "upgrading",
             (None, _) => "installing",
         };
-        println!("{verb} {} {new_ver}", pf.info.name);
+        out!("{verb} {} {new_ver}", pf.info.name);
         let script = pf.install.as_deref();
         if run_scripts {
             match &old {
@@ -438,7 +438,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
         Ok(s) if s.success() => Ok(()),
         _ => {
             // Like pacman: a failing scriptlet is reported, not fatal.
-            eprintln!("   {name}: {func} failed");
+            err!("   {name}: {func} failed");
             Ok(())
         }
     }
