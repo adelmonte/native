@@ -14,7 +14,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const FROST: Color = Color::Rgb(0x88, 0xc0, 0xd0);
@@ -230,7 +230,20 @@ struct App {
     /// Where things were drawn last frame, for the mouse.
     hit: Hit,
     last_click: Option<(std::time::Instant, usize)>,
+    /// The removal menu, when open: the highlighted choice and the packages.
+    menu: Option<(usize, Vec<String>)>,
 }
+
+/// SPM's removal choices: what each does, pacman's flags for it, native's.
+const REMOVE_HOW: [(&str, &str, &[&str], bool); 7] = [
+    ("Full removal: package, dependencies, configs and what needs it", "-Rnsc", &["--cascade", "--purge"], false),
+    ("Standard removal: package, dependencies and configs", "-Rns", &["--purge"], false),
+    ("Package and configs only", "-Rn", &["--purge", "--keep-deps"], false),
+    ("Package and dependencies", "-Rs", &[], false),
+    ("Package only", "-R", &["--keep-deps"], false),
+    ("Force: ignore what needs it", "-Rdd", &["--nodeps", "--keep-deps"], true),
+    ("Force, with configs", "-Rddn", &["--nodeps", "--keep-deps", "--purge"], true),
+];
 
 #[derive(Default)]
 struct Hit {
@@ -238,6 +251,8 @@ struct Hit {
     tabs_y: u16,
     list: Rect,
     preview: Rect,
+    /// The removal menu's choice rows.
+    menu: Rect,
 }
 
 /// How well `name` matches `q`: lower is better; None if it doesn't.
@@ -718,6 +733,32 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
     let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Ctrl+R check repos · Esc quit");
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
+
+    if let Some((sel, targets)) = &app.menu {
+        let area = f.area();
+        let w = 80.min(area.width.saturating_sub(4));
+        let h = (REMOVE_HOW.len() as u16 + 5).min(area.height);
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
+        let what = if targets.len() == 1 { targets[0].clone() } else { format!("{} packages", targets.len()) };
+        let b = block(format!(" Remove {what} "));
+        let inner = b.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(b, r);
+        let mut lines = vec![];
+        for (i, (label, flags, _, danger)) in REMOVE_HOW.iter().enumerate() {
+            let style = if i == *sel { Style::new().bg(SELECT) } else { Style::new() };
+            let room = (inner.width as usize).saturating_sub(5 + 7);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {}) ", i + 1), style.fg(FROST).add_modifier(Modifier::BOLD)),
+                Span::styled(format!("{label:<room$}"), style.fg(if *danger { RED } else { SNOW })),
+                Span::styled(format!("{flags:<7}"), style.fg(YELLOW)),
+            ]));
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" ↑↓ or 1-7 · Enter remove · Esc cancel · the plan is shown before anything goes", Style::new().fg(DIM)));
+        app.hit.menu = Rect::new(inner.x, inner.y, inner.width, REMOVE_HOW.len() as u16);
+        f.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 /// The details pane's share of the width, kept between runs as SPM does
@@ -805,11 +846,38 @@ fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     Ok(())
 }
 
+/// A key while the removal menu is open: move, pick (Enter or 1-7), or
+/// close (Esc). Picking gives the removal to run.
+fn menu_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
+    let (sel, targets) = app.menu.clone()?;
+    let n = REMOVE_HOW.len();
+    let pick = match code {
+        KeyCode::Esc => None,
+        KeyCode::Up => return app.menu.replace(((sel + n - 1) % n, targets)).and(None),
+        KeyCode::Down => return app.menu.replace(((sel + 1) % n, targets)).and(None),
+        KeyCode::Char(c) => match c.to_digit(10).map(|d| d as usize).filter(|d| (1..=n).contains(d)) {
+            Some(d) => Some(d - 1),
+            None => return None,
+        },
+        KeyCode::Enter => Some(sel),
+        _ => return None,
+    };
+    app.menu = None;
+    let flags = REMOVE_HOW[pick?].2.iter().map(|f| f.to_string());
+    Some((vec![std::iter::once("remove".to_string()).chain(flags).chain(targets).collect()], true))
+}
+
 /// What a mouse event does, as fzf: the wheel scrolls what it's over, a
 /// click picks a row or a tab, a second click on the same row acts on it.
 /// Returns a key to handle when the click amounts to one.
 fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     let at = Position::new(m.column, m.row);
+    if app.menu.is_some() {
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && app.hit.menu.contains(at) {
+            return char::from_digit((m.row - app.hit.menu.y) as u32 + 1, 10).map(KeyCode::Char);
+        }
+        return None;
+    }
     match m.kind {
         MouseEventKind::ScrollDown if app.hit.preview.contains(at) => app.preview_scroll = app.preview_scroll.saturating_add(3),
         MouseEventKind::ScrollUp if app.hit.preview.contains(at) => app.preview_scroll = app.preview_scroll.saturating_sub(3),
@@ -863,6 +931,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         versions_of: None,
         hit: Hit::default(),
         last_click: None,
+        menu: None,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -914,6 +983,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             let mut action: Option<(Vec<Vec<String>>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
+                // The removal menu takes the keys while it's open.
+                _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
                     let at = app.versions_of.clone();
                     app.switch(View::Downgrade, &data);
@@ -987,7 +1058,10 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             let install = [vec!["install".to_string()], t.clone()].concat();
                             Some((if t.iter().any(|n| data.is_new(n)) { vec![vec!["update".into()], install] } else { vec![install] }, true))
                         }
-                        View::Remove | View::Orphans if !t.is_empty() => Some((vec![[vec!["remove".to_string()], t].concat()], true)),
+                        View::Remove | View::Orphans if !t.is_empty() => {
+                            app.menu = Some((0, t));
+                            None
+                        }
                         View::Updates if !data.updates.is_empty() => Some((vec![vec!["update".into()]], true)),
                         View::Downgrade => match (&app.versions_of, app.current()) {
                             (Some(n), Some(r)) => Some((vec![vec!["downgrade".to_string(), n.clone(), r.version.clone()]], true)),

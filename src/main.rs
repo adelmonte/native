@@ -52,9 +52,18 @@ enum Cmd {
     Remove {
         #[arg(required = true)]
         packages: Vec<String>,
-        /// Also remove what depends on them
-        #[arg(long)]
+        /// Also remove what depends on them (pacman's -c)
+        #[arg(short, long)]
         cascade: bool,
+        /// Delete their config files too, even ones you changed (pacman's -n; otherwise kept as .saved)
+        #[arg(short, long)]
+        purge: bool,
+        /// Leave the dependencies only they needed (pacman's plain -R)
+        #[arg(short, long)]
+        keep_deps: bool,
+        /// Remove them even though other packages need them (pacman's -dd; can break those)
+        #[arg(long)]
+        nodeps: bool,
         /// Allow removing packages the system can't run without
         #[arg(long)]
         force: bool,
@@ -238,7 +247,10 @@ fn run(mut cli: Cli) -> Result<()> {
             resolve::install(installed, &repo, &names)
         })
         .map(drop),
-        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)).map(drop),
+        Cmd::Remove { ref packages, cascade, purge, keep_deps, nodeps, force, ref tx } => {
+            let how = resolve::RemoveHow { cascade, purge, keep_deps, nodeps, force };
+            transact(&cli, tx, false, |cfg, _db, installed| resolve::remove(installed, packages, how, &cfg.protect)).map(drop)
+        }
         Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, true, |cfg, db, installed| {
             let repo = if no_refresh {
                 fetch::cached(cfg, &cli.root)?

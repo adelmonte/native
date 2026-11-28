@@ -303,7 +303,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         if run_scripts {
             scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
         }
-        remove_files(cfg, root, db, &old, &incoming, &mut outcome)?;
+        remove_files(cfg, root, db, &old, &incoming, plan.purge, &mut outcome)?;
         removed_backups.extend(old.backup.iter().cloned());
         // pacman's entry first: a crash in between leaves both saying the
         // package is gone (its files are), never pacman bringing it back.
@@ -342,7 +342,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?;
         if let Some(o) = &old {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
-            remove_files(cfg, root, db, o, &keep, &mut outcome)?;
+            remove_files(cfg, root, db, o, &keep, false, &mut outcome)?;
         }
         info.explicit = inst.explicit;
         info.repo = inst.sp.repo.clone();
@@ -895,7 +895,7 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
 /// package's version, are kept as .saved. Paths under `skip` are never the
 /// package's to remove, even where an older record lists them. Emptied
 /// directories go too.
-fn remove_files(cfg: &Config, root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, outcome: &mut Outcome) -> Result<()> {
+fn remove_files(cfg: &Config, root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, purge: bool, outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
     let mut doomed = vec![];
@@ -919,6 +919,7 @@ fn remove_files(cfg: &Config, root: &Path, db: &Db, p: &Package, keep: &BTreeSet
             None => None,
         };
         if let Some(reference) = reference
+            && !purge
             && path.is_file()
             && md5_file(&path).ok() != reference
         {
@@ -1034,7 +1035,7 @@ mod tests {
         assert!(e.root.join("var/lib/pacman/local/hello-2.0-1").exists());
 
         let installed = e.db.packages().unwrap();
-        let plan = resolve::remove(&installed, &["hello".into()], false, false, &[]).unwrap();
+        let plan = resolve::remove(&installed, &["hello".into()], Default::default(), &[]).unwrap();
         let out = apply(&mut e, &plan, &[]);
         assert!(!e.root.join("usr/bin/hello").exists());
         assert!(!e.root.join("etc/other.conf").exists());
@@ -1202,7 +1203,7 @@ mod tests {
         apply(&mut e, &plan, &[&v1]);
         assert!(e.db.owners("usr/share/x/a").unwrap().is_empty());
         assert!(!e.root.join("usr/bin/l").exists(), "a link to a skipped file is skipped too");
-        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], false, false, &[]).unwrap();
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], Default::default(), &[]).unwrap();
         apply(&mut e, &plan, &[]);
         assert_eq!(std::fs::read(e.root.join("usr/share/x/a")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&e.dir);
@@ -1218,12 +1219,28 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"1");
         std::fs::write(e.root.join("etc/thing"), b"edited").unwrap();
         std::fs::write(e.root.join("etc/thing.saved"), b"older").unwrap();
-        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], false, false, &[]).unwrap();
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], Default::default(), &[]).unwrap();
         let out = apply(&mut e, &plan, &[]);
         assert_eq!(std::fs::read(e.root.join("etc/thing.saved.1")).unwrap(), b"edited");
         assert_eq!(std::fs::read(e.root.join("etc/thing.saved")).unwrap(), b"older", "an earlier .saved isn't overwritten");
         assert!(!e.root.join("etc/other").exists(), "an unchanged keep file goes");
         assert_eq!(out.saved_configs, ["/etc/thing.saved.1"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn purge_removes_changed_configs_too() {
+        let mut e = env("purge");
+        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\nbackup = etc/f.conf\n", None, &[("etc/", None), ("etc/f.conf", Some(b"default"))]);
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        std::fs::write(e.root.join("etc/f.conf"), b"edited").unwrap();
+        let how = resolve::RemoveHow { purge: true, ..Default::default() };
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], how, &[]).unwrap();
+        let out = apply(&mut e, &plan, &[]);
+        assert!(!e.root.join("etc/f.conf").exists());
+        assert!(!e.root.join("etc/f.conf.saved").exists());
+        assert!(out.saved_configs.is_empty());
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
@@ -1310,7 +1327,7 @@ mod tests {
         let out = apply(&mut e, &plan, &[&v2]);
         assert_eq!(std::fs::read(e.root.join("etc/u.toml")).unwrap(), b"mine");
         assert!(out.saved_configs.is_empty() && !e.root.join("etc/u.toml.saved").exists());
-        let plan = resolve::remove(&e.db.packages().unwrap(), &["u".into()], false, false, &[]).unwrap();
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["u".into()], Default::default(), &[]).unwrap();
         apply(&mut e, &plan, &[]);
         assert_eq!(std::fs::read(e.root.join("etc/u.toml")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&e.dir);

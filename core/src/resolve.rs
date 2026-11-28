@@ -45,6 +45,24 @@ pub struct Plan {
     pub remove: Vec<Remove>,
     /// Things worth saying that aren't part of the plan.
     pub notes: Vec<String>,
+    /// Removed packages' config files go too, even ones you changed
+    /// (otherwise those are kept as .saved).
+    pub purge: bool,
+}
+
+/// How `remove` goes about it, as pacman's -R flags.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RemoveHow {
+    /// -c: also remove what depends on them.
+    pub cascade: bool,
+    /// -n: delete their config files, changed or not.
+    pub purge: bool,
+    /// Plain -R: leave the dependencies only they needed.
+    pub keep_deps: bool,
+    /// -dd: remove them even though other packages need them.
+    pub nodeps: bool,
+    /// Allow removing protected packages.
+    pub force: bool,
 }
 
 impl Plan {
@@ -192,7 +210,11 @@ pub fn revert(installed: &[Package], repo: &[SyncPkg], installs: Vec<(SyncPkg, b
 
 /// Remove `targets` and the dependencies only they needed. With `cascade`,
 /// also remove what depends on the targets.
-pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: bool, protect: &[String]) -> Result<Plan> {
+pub fn remove(installed: &[Package], targets: &[String], how: RemoveHow, protect: &[String]) -> Result<Plan> {
+    let RemoveHow { cascade, force, .. } = how;
+    if cascade && how.nodeps {
+        bail!("--cascade removes what needs them, --nodeps leaves it: pick one");
+    }
     let g = Graph::new(installed);
     let mut set: BTreeSet<&str> = BTreeSet::new();
     for t in targets {
@@ -209,7 +231,7 @@ pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: b
             more = !add.is_empty();
             set.extend(add);
         }
-    } else {
+    } else if !how.nodeps {
         for t in &set {
             let users: Vec<&str> = g.needed_by(t).into_iter().filter(|u| !set.contains(u)).collect();
             if !users.is_empty() {
@@ -218,25 +240,35 @@ pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: b
         }
     }
     // Dependencies that only the removed packages needed go too.
-    loop {
-        let add: Vec<&str> = installed
-            .iter()
-            .filter(|p| !p.explicit && !set.contains(p.name.as_str()))
-            .filter(|p| {
-                let users = g.needed_by(&p.name);
-                !users.is_empty() && users.iter().all(|u| set.contains(u))
-            })
-            .map(|p| p.name.as_str())
-            .collect();
-        if add.is_empty() {
-            break;
+    if !how.keep_deps {
+        loop {
+            let add: Vec<&str> = installed
+                .iter()
+                .filter(|p| !p.explicit && !set.contains(p.name.as_str()))
+                .filter(|p| {
+                    let users = g.needed_by(&p.name);
+                    !users.is_empty() && users.iter().all(|u| set.contains(u))
+                })
+                .map(|p| p.name.as_str())
+                .collect();
+            if add.is_empty() {
+                break;
+            }
+            set.extend(add);
         }
-        set.extend(add);
     }
     let requested: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut notes = vec![];
+    if how.purge {
+        notes.push("config files go too, including ones you changed".into());
+    }
+    if how.nodeps {
+        notes.push("packages that need these are left without them".into());
+    }
     let plan = Plan {
         install: vec![],
-        notes: vec![],
+        notes,
+        purge: how.purge,
         remove: set
             .iter()
             .map(|n| {
@@ -246,7 +278,9 @@ pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: b
             })
             .collect(),
     };
-    check(&Ctx::new(installed, &[]), &plan)?;
+    if !how.nodeps {
+        check(&Ctx::new(installed, &[]), &plan)?;
+    }
     Ok(plan)
 }
 
@@ -499,13 +533,33 @@ mod tests {
         let mut shared = pkg("shared", "1-1", &[]);
         shared.explicit = false;
         let installed = vec![pkg("glibc", "1-1", &[]), pkg("app", "1-1", &["lib", "shared"]), pkg("other", "1-1", &["shared"]), lib, shared];
-        let plan = remove(&installed, &["app".into()], false, false, &prot()).unwrap();
+        let plan = remove(&installed, &["app".into()], RemoveHow::default(), &prot()).unwrap();
         let n: Vec<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(n, ["app", "lib"]);
-        let e = remove(&installed, &["shared".into()], false, false, &prot()).unwrap_err().to_string();
+        let e = remove(&installed, &["shared".into()], RemoveHow::default(), &prot()).unwrap_err().to_string();
         assert!(e.contains("needed by app, other"), "{e}");
-        let plan = remove(&installed, &["shared".into()], true, false, &prot()).unwrap();
+        let plan = remove(&installed, &["shared".into()], RemoveHow { cascade: true, ..Default::default() }, &prot()).unwrap();
         assert_eq!(plan.remove.len(), 4);
-        assert!(remove(&installed, &["glibc".into()], false, false, &prot()).is_err());
+        assert!(remove(&installed, &["glibc".into()], RemoveHow::default(), &prot()).is_err());
+    }
+
+    #[test]
+    fn remove_flags_work_like_pacmans() {
+        let mut lib = pkg("libfoo", "1-1", &[]);
+        lib.explicit = false;
+        let installed = vec![pkg("app", "1-1", &["libfoo"]), lib, pkg("tool", "1-1", &["app"])];
+        let rm = |how: RemoveHow, t: &str| remove(&installed, &[t.into()], how, &[]);
+        let gone = |p: &Plan| p.remove.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        // -Rs: refused while tool needs app.
+        assert!(rm(RemoveHow::default(), "app").unwrap_err().to_string().contains("needed by tool"));
+        // -Rsc: tool goes too, and libfoo with them.
+        assert_eq!(gone(&rm(RemoveHow { cascade: true, ..Default::default() }, "app").unwrap()), ["app", "libfoo", "tool"]);
+        // -R: the dependency stays.
+        assert_eq!(gone(&rm(RemoveHow { keep_deps: true, ..Default::default() }, "tool").unwrap()), ["tool"]);
+        // -Rdd: app goes though tool needs it; libfoo stays (plain -R).
+        assert_eq!(gone(&rm(RemoveHow { nodeps: true, keep_deps: true, ..Default::default() }, "app").unwrap()), ["app"]);
+        // -n is carried to the transaction.
+        assert!(rm(RemoveHow { purge: true, cascade: true, ..Default::default() }, "app").unwrap().purge);
+        assert!(rm(RemoveHow { nodeps: true, cascade: true, ..Default::default() }, "app").is_err());
     }
 }
