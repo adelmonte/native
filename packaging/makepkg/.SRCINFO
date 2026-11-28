@@ -1,7 +1,7 @@
 pkgbase = makepkg
 	pkgdesc = Build packages from PKGBUILDs (pacman's makepkg, set up for native)
 	pkgver = 7.1.0.r9.g54d9411
-	pkgrel = 1
+	pkgrel = 2
 	url = https://gitlab.archlinux.org/pacman/pacman
 	arch = x86_64
 	license = GPL-2.0-or-later
@@ -26,6 +26,7 @@ pkgbase = makepkg
 	optdepends = native: installs what -s, -i and -r ask for (native-base brings it)
 	optdepends = perl-locale-gettext: translation support in makepkg-template
 	conflicts = pacman
+	replaces = pacman
 	backup = etc/makepkg.conf
 	backup = etc/makepkg.conf.d/fortran.conf
 	backup = etc/makepkg.conf.d/rust.conf

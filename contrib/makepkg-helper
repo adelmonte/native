@@ -1,14 +1,14 @@
 #!/bin/bash
 # What makepkg runs in pacman's place (PACMAN=/usr/lib/native/makepkg-helper
 # in /etc/makepkg.conf): it asks for pacman's -T, -Q, -S, -U and -R.
-op=$1
-shift
-opts=() args=()
+# makepkg puts its own options (--noconfirm ...) before the operation.
+op= opts=() args=()
 for a in "$@"; do
     case $a in
         --noconfirm) opts+=(-y) ;;
         --asdeps | --asexplicit | --needed) opts+=("$a") ;;
         --*) ;;
+        -*) [[ -z $op ]] && op=$a ;;
         *) args+=("$a") ;;
     esac
 done

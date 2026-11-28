@@ -238,7 +238,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
         None => BTreeSet::new(),
     };
-    check_conflicts(root, db, &pkgs, &leaving, &upgrading, &cfg.skip, &recovering)?;
+    check_conflicts(root, db, &pkgs, files, &leaving, &upgrading, &cfg.skip, &recovering)?;
     if !recovering.is_empty() {
         remove_leftovers(root, &pkgs);
     }
@@ -526,9 +526,26 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     }
 }
 
+/// Whether the regular file `path` in package file `pkg` is byte for byte the
+/// one already at that path.
+fn same_on_disk(pkg: &Path, root: &Path, path: &str) -> bool {
+    let Ok(disk) = std::fs::read(root.join(path)) else { return false };
+    let Ok(mut ar) = pkgfile::archive(pkg) else { return false };
+    let Ok(entries) = ar.entries() else { return false };
+    for mut e in entries.flatten() {
+        if e.path().is_ok_and(|p| p == Path::new(path)) {
+            let mut data = vec![];
+            return e.header().entry_type().is_file() && e.read_to_end(&mut data).is_ok() && data == disk;
+        }
+    }
+    false
+}
+
 /// Stop before any change if a new file would overwrite one that belongs to
-/// another package, or an unowned file already on disk.
-fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String], recovering: &BTreeSet<String>) -> Result<()> {
+/// another package, or an unowned file already on disk (unless it's already
+/// exactly the package's).
+#[allow(clippy::too_many_arguments)]
+fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], files: &HashMap<String, PathBuf>, leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String], recovering: &BTreeSet<String>) -> Result<()> {
     let owners = db.file_owners()?;
     let mut claimed: HashMap<&str, &str> = HashMap::new();
     // Directories the new packages have (or need, above their files), and
@@ -536,6 +553,7 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
     let mut dir_claims: HashMap<String, BTreeSet<&str>> = HashMap::new();
     let mut nondirs: Vec<(&str, &str, bool)> = vec![];
     let mut problems = vec![];
+    let mut unowned: Vec<(&str, &str)> = vec![];
     for (_, pf) in pkgs {
         let name = pf.info.name.as_str();
         for e in &pf.entries {
@@ -610,10 +628,15 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
                 }
                 None => {
                     if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) && !recovering.contains(name) {
-                        problems.push(format!("{name}: /{} exists and isn't owned by any package", e.path));
+                        unowned.push((name, e.path.as_str()));
                     }
                 }
             }
+        }
+    }
+    for (name, path) in unowned {
+        if !files.get(name).is_some_and(|f| same_on_disk(f, root, path)) {
+            problems.push(format!("{name}: /{path} exists and isn't owned by any package"));
         }
     }
     for (path, name, symlink) in nondirs {
@@ -1073,6 +1096,18 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"edited");
         assert_eq!(std::fs::read(e.root.join("usr/share/defaults/etc/thing")).unwrap(), b"2");
         assert_eq!(out.kept_configs, ["/etc/thing"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn an_unowned_file_identical_to_the_packages_is_taken_over() {
+        let mut e = env("same");
+        std::fs::create_dir_all(e.root.join("etc/keys")).unwrap();
+        std::fs::write(e.root.join("etc/keys/k.gpg"), b"key").unwrap();
+        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("etc/", None), ("etc/keys/", None), ("etc/keys/k.gpg", Some(b"key"))]);
+        let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
+        apply(&mut e, &plan, &[&a]);
+        assert_eq!(e.db.owners("etc/keys/k.gpg").unwrap(), ["a"]);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
