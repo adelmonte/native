@@ -52,6 +52,12 @@ spm serve                             the build server daemon (forge's `daemon`)
 `yay` becomes nothing: its two jobs (AUR installs, `-Syu`) are `spm add` and
 `spm update`.
 
+`update` stays as the shorthand for `spm update` (today it's a fish function
+that runs yay, `forge sync`, the old SPM's cache refresh and Flatpak). `spm
+update` does the system part in one step: refresh, upgrade, swap in
+same-version forge rebuilds, and report anything that needs you. Flatpak
+stays a separate step in the shell function.
+
 The TUI is a view over the same library, not a wrapper script around another
 program.
 
@@ -207,7 +213,11 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
 
 ## Phases
 
-1. **Shadow database (this phase).** spm reads pacman's local database into
+Everything below is built and tested first. The laptop then switches over
+in one go (phase 4); there's no period of running spm and pacman side by
+side for installing.
+
+1. **Shadow database (done).** spm reads pacman's local database into
    SQLite and keeps it in sync through an ALPM hook. Read-only commands:
    `list`, `info`, `why`, `files`, `owns`, `history`, plus `note`.
    Nothing on the system changes. pacman still installs.
@@ -216,9 +226,11 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
    check conflicts, extract to a staging dir, rename into place, run hooks,
    record history. Install, remove and update work in a test root.
 3. **Defaults model:** `/usr/share/defaults`, `spm diff`, the no-.pacnew rules.
-4. **Switch-over:** spm becomes the installer on the laptop. pacman's database
-   is still written as a compatibility copy until nothing reads it.
-   `spm undo` works.
+4. **Switch-over, in one go:** spm becomes the installer on the laptop.
+   Before it: a full dry run (`spm update --dry-run` against the real
+   system), a backup of `/var/lib/pacman` and `/etc`, and a rehearsal in a
+   copy of the root filesystem. pacman's database is still written as a
+   compatibility copy until nothing reads it. `spm undo` works.
 5. **forge moves in:** `spm-forge`, the remote commands, `spm serve`.
 6. **`spm add <url>`:** the git PKGBUILD builder.
 7. **TUI:** today's SPM screens over the library.
