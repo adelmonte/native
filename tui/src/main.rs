@@ -149,6 +149,10 @@ struct Data {
     last: Option<(String, i64)>,
     /// Cached versions older than the installed one, newest first.
     older: BTreeMap<String, Vec<String>>,
+    /// What each name installs as now: the lists from the last update.
+    /// `repo` is the newest lists, which `native refresh` may have moved past these.
+    installable: HashMap<String, String>,
+    checked: Option<std::time::SystemTime>,
 }
 
 impl Data {
@@ -156,7 +160,11 @@ impl Data {
         let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let repo = native_core::fetch::cached(&cfg, &cli.root).unwrap_or_default();
+        let repo = native_core::fetch::newest(&cfg, &cli.root).map(|(r, _)| r).unwrap_or_default();
+        let mut installable = HashMap::new();
+        for sp in native_core::fetch::cached(&cfg, &cli.root).unwrap_or_default() {
+            installable.entry(sp.pkg.name.clone()).or_insert(sp.pkg.version);
+        }
         let mut winner = HashMap::new();
         for (i, sp) in repo.iter().enumerate() {
             winner.entry(sp.pkg.name.clone()).or_insert(i);
@@ -183,6 +191,7 @@ impl Data {
         }
         let cache = std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
         Ok(Data {
+            checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
             last: db.last_change().ok().flatten().map(|(t, n)| (native_core::ui::when(t), n)),
@@ -193,8 +202,14 @@ impl Data {
             updates,
             cache,
             older,
+            installable,
             db,
         })
+    }
+
+    /// Newer in the repos than what an install would take now.
+    fn is_new(&self, name: &str) -> bool {
+        self.winner.get(name).is_some_and(|&i| self.installable.get(name) != Some(&self.repo[i].pkg.version))
     }
 }
 
@@ -438,6 +453,11 @@ fn header(data: &Data) -> Text<'static> {
         vec![
             Span::styled("native ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
             Span::styled(format!("{} · forge{}", env!("CARGO_PKG_VERSION"), if upstream > 0 { format!(" + {upstream} upstream") } else { String::new() }), Style::new().fg(DIM)),
+            Span::styled(" · checked ", Style::new().fg(DIM)),
+            match data.checked.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+                Some(d) => Span::styled(native_core::ui::when(d.as_secs() as i64), Style::new().fg(SNOW)),
+                None => Span::styled("never", Style::new().fg(YELLOW)),
+            },
         ],
         [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
         [
@@ -567,6 +587,9 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
         None => match sp {
             Some(s) => {
                 lines.push(kv_line("status", vec![Span::styled("○ not installed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
+                if data.is_new(&row.name) {
+                    lines.push(kv_line("new", vec![Span::styled("since your last update: installing updates the system first", Style::new().fg(YELLOW))]));
+                }
                 if data.cfg.is_upstream(&s.repo) {
                     lines.push(kv_line("source", vec![Span::styled("upstream", Style::new().fg(YELLOW)), Span::styled("  forge adopts it once installed", Style::new().fg(DIM))]));
                 }
@@ -693,7 +716,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
     let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
-    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Esc quit");
+    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Ctrl+R check repos · Esc quit");
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 }
 
@@ -747,26 +770,38 @@ fn leave() {
     ratatui::restore();
 }
 
-/// Leave the TUI, run native with these arguments (through sudo when it
-/// changes the system), wait for Enter, come back.
-fn run_outside(args: &[String], sudo: bool) -> Result<()> {
+/// Leave the TUI, run native through sudo with each set of arguments in
+/// turn (stopping at one that fails), come back. `pause`: wait for Enter
+/// first, so the output can be read; a failure always waits.
+fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     leave();
     // native beside this program (a build tree), else the installed one.
     let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
-    let mut cmd = if sudo && !native_core::running_as_root() {
-        let mut c = std::process::Command::new("sudo");
-        c.arg(exe);
-        c
-    } else {
-        std::process::Command::new(exe)
-    };
-    let status = cmd.args(args).status();
-    if let Err(e) = status {
-        eprintln!("native: {e}");
+    let mut ok = true;
+    for args in cmds {
+        let mut cmd = if native_core::running_as_root() {
+            std::process::Command::new(&exe)
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg(&exe);
+            c
+        };
+        ok = match cmd.args(args).status() {
+            Ok(st) => st.success(),
+            Err(e) => {
+                eprintln!("native: {e}");
+                false
+            }
+        };
+        if !ok {
+            break;
+        }
     }
-    eprint!("\n{} press Enter to go back ", native_core::ui::cb(native_core::ui::FROST, "::"));
-    let mut s = String::new();
-    let _ = std::io::stdin().read_line(&mut s);
+    if pause || !ok {
+        eprint!("\n{} press Enter to go back ", native_core::ui::cb(native_core::ui::FROST, "::"));
+        let mut s = String::new();
+        let _ = std::io::stdin().read_line(&mut s);
+    }
     Ok(())
 }
 
@@ -875,7 +910,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let alt = modifiers.contains(KeyModifiers::ALT);
             let shift = modifiers.contains(KeyModifiers::SHIFT);
-            let mut action: Option<(Vec<String>, bool)> = None;
+            // Commands to run outside, and whether to wait for Enter after.
+            let mut action: Option<(Vec<Vec<String>>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
                 KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
@@ -904,7 +940,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                     app.preview_pct = app.preview_pct.saturating_sub(10).max(10);
                     save_width(app.preview_pct);
                 }
-                KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec!["undo".into()], true)),
+                KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),
+                KeyCode::Char('r') if ctrl => action = Some((vec![vec!["refresh".into(), "--quiet".into()]], false)),
                 KeyCode::Char(c) if !ctrl && !alt => {
                     app.query.push(c);
                     app.refilter();
@@ -944,11 +981,16 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 KeyCode::Enter => {
                     let t = app.targets();
                     action = match app.view {
-                        View::Install if !t.is_empty() => Some(([vec!["install".to_string()], t].concat(), true)),
-                        View::Remove | View::Orphans if !t.is_empty() => Some(([vec!["remove".to_string()], t].concat(), true)),
-                        View::Updates if !data.updates.is_empty() => Some((vec!["update".into()], true)),
+                        // Something newer than the last update: update first, so it
+                        // goes in against the libraries it was built with.
+                        View::Install if !t.is_empty() => {
+                            let install = [vec!["install".to_string()], t.clone()].concat();
+                            Some((if t.iter().any(|n| data.is_new(n)) { vec![vec!["update".into()], install] } else { vec![install] }, true))
+                        }
+                        View::Remove | View::Orphans if !t.is_empty() => Some((vec![[vec!["remove".to_string()], t].concat()], true)),
+                        View::Updates if !data.updates.is_empty() => Some((vec![vec!["update".into()]], true)),
                         View::Downgrade => match (&app.versions_of, app.current()) {
-                            (Some(n), Some(r)) => Some((vec!["downgrade".to_string(), n.clone(), r.version.clone()], true)),
+                            (Some(n), Some(r)) => Some((vec![vec!["downgrade".to_string(), n.clone(), r.version.clone()]], true)),
                             (None, Some(r)) => {
                                 let n = r.name.clone();
                                 app.pick_version(&n, &data);
@@ -961,8 +1003,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 }
                 _ => {}
             }
-            if let Some((args, sudo)) = action {
-                run_outside(&args, sudo)?;
+            if let Some((cmds, pause)) = action {
+                run_outside(&cmds, pause)?;
                 term = enter();
                 data = Data::load(cli)?;
                 if app.versions_of.is_some() {

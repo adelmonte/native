@@ -143,8 +143,78 @@ pub fn refresh(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
 /// Refresh every repo: forge's must work; an upstream repo that can't be
 /// reached keeps its last copy. `each` hears about each repo as it's done.
 pub fn refresh_report(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
-    let dir = in_root(root, &cfg.repo_dir);
+    refresh_into(cfg, root, &in_root(root, &cfg.repo_dir), each)
+}
+
+/// Where `native refresh` keeps its copies of the repo databases. They're
+/// for looking (what's new, how many updates wait) and never installed
+/// from: installing from lists newer than the last update could take a
+/// package built against libraries you don't have yet.
+pub fn preview_dir(cfg: &Config, root: &Path) -> PathBuf {
+    in_root(root, &cfg.repo_dir).with_file_name("preview")
+}
+
+/// Refresh the preview copies, starting from the installable ones so only
+/// what changed since is downloaded.
+pub fn refresh_preview(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
+    let main = in_root(root, &cfg.repo_dir);
+    let dir = preview_dir(cfg, root);
     std::fs::create_dir_all(&dir)?;
+    for name in cfg.repos.iter().map(|r| &r.name).chain(cfg.upstream.iter().map(|u| &u.name)) {
+        for f in [format!("{name}.db"), format!("{name}.db.sig")] {
+            let (from, to) = (main.join(&f), dir.join(&f));
+            if mtime(&from) > mtime(&to) {
+                let tmp = dir.join(format!("{f}.part"));
+                std::fs::copy(&from, &tmp)?;
+                std::fs::File::options().write(true).open(&tmp)?.set_modified(mtime(&from).unwrap_or(std::time::UNIX_EPOCH))?;
+                std::fs::rename(&tmp, &to)?;
+            }
+        }
+    }
+    refresh_into(cfg, root, &dir, each)
+}
+
+fn mtime(p: &Path) -> Option<std::time::SystemTime> {
+    p.metadata().and_then(|m| m.modified()).ok()
+}
+
+/// When the repos were last checked: by `update` or by `native refresh`.
+pub fn last_checked(cfg: &Config, root: &Path) -> Option<std::time::SystemTime> {
+    [in_root(root, &cfg.repo_dir), preview_dir(cfg, root)].iter().filter_map(|d| mtime(&d.join(".checked"))).max()
+}
+
+/// The newest copy of each repo's database, installable or preview, and
+/// whether any preview copy was newer: what's out there now, for looking.
+pub fn newest(cfg: &Config, root: &Path) -> Result<(Vec<SyncPkg>, bool)> {
+    let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
+    let mut all = vec![];
+    let mut newer = false;
+    let names = cfg.repos.iter().map(|r| (&r.name, true)).chain(cfg.upstream.iter().map(|u| (&u.name, false)));
+    for (name, required) in names {
+        let f = format!("{name}.db");
+        let (a, b) = (main.join(&f), preview.join(&f));
+        let use_preview = mtime(&b) > mtime(&a);
+        newer |= use_preview;
+        let db = if use_preview { b } else { a };
+        if !db.exists() {
+            if required {
+                bail!("no {name} database yet; run `native update` first");
+            }
+            continue;
+        }
+        all.extend(if required { syncdb::read(name, &db)? } else { syncdb::read(name, &db).unwrap_or_default() });
+    }
+    Ok((all, newer))
+}
+
+fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
+    std::fs::create_dir_all(dir)?;
+    // One refresh at a time per directory (the hourly one and Ctrl+R can meet).
+    let lock = std::fs::File::create(dir.join(".lock"))?;
+    // SAFETY: flock on an open descriptor.
+    if unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX) } != 0 {
+        bail!("can't lock {}", dir.display());
+    }
     let mut all = vec![];
     let mut report = vec![];
     for r in &cfg.repos {
@@ -187,6 +257,7 @@ pub fn refresh_report(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStatu
         report.push(st);
         all.extend(pkgs);
     }
+    std::fs::write(dir.join(".checked"), b"")?;
     Ok((all, report))
 }
 

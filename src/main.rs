@@ -61,6 +61,12 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
+    /// Check the repos for what's new without installing anything (the browser and the hourly job use it)
+    Refresh {
+        /// Say nothing unless something's wrong
+        #[arg(short, long)]
+        quiet: bool,
+    },
     /// Refresh the repos and upgrade everything (also take same-version rebuilds)
     Update {
         /// Use the repo databases already downloaded
@@ -241,7 +247,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 err!("(not root: using the repo databases from the last refresh)");
                 fetch::cached(cfg, &cli.root)?
             } else {
-                refresh_shown(cfg, &cli.root)?
+                refresh_shown(cfg, &cli.root, false)?
             };
             // Packages pacman installed have no repo on record: the repo with
             // that very version is where they came from.
@@ -404,6 +410,34 @@ fn run(mut cli: Cli) -> Result<()> {
             print!("{}", pacconf::to_native(&pacconf::parse(&text))?);
             Ok(())
         }
+        Cmd::Refresh { quiet } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            if !running_as_root() && cli.root == Path::new("/") {
+                bail!("refresh writes the repo cache; run it with sudo");
+            }
+            if quiet {
+                for st in fetch::refresh_preview(&cfg, &cli.root, &mut |_| {})?.1 {
+                    if let Some(e) = st.stale {
+                        err!("native: {}: {e}; using the last copy", st.name);
+                    }
+                }
+                return Ok(());
+            }
+            refresh_shown(&cfg, &cli.root, true)?;
+            let db = Db::open(&cli.db)?;
+            let installed = db.packages()?;
+            let mut hold = cfg.hold.clone();
+            hold.extend(db.holds()?.into_keys());
+            let (newest, _) = fetch::newest(&cfg, &cli.root)?;
+            let n = resolve::update(&installed, &resolve::update_repo(&cfg, &installed, &newest), &hold).map(|p| p.install.len() + p.remove.len()).unwrap_or(0);
+            out!("");
+            if n == 0 {
+                ui::section("Up to date", "");
+            } else {
+                ui::section(&format!("{n} {} waiting", if n == 1 { "update" } else { "updates" }), "`update` takes them");
+            }
+            Ok(())
+        }
         Cmd::Sync { quiet, log } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             // With pacman's database not kept, pacman's view is out of date.
@@ -547,7 +581,7 @@ fn run(mut cli: Cli) -> Result<()> {
 }
 
 /// Refresh every repo, showing each as it's done.
-fn refresh_shown(cfg: &Config, root: &Path) -> Result<Vec<syncdb::SyncPkg>> {
+fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb::SyncPkg>> {
     use std::io::Write;
     let label = if cfg.upstream.is_empty() { String::new() } else { format!("{} + {} upstream", cfg.repos.len(), cfg.upstream.len()) };
     ui::section("Refreshing", &label);
@@ -555,7 +589,8 @@ fn refresh_shown(cfg: &Config, root: &Path) -> Result<Vec<syncdb::SyncPkg>> {
     let per_row = (ui::width().saturating_sub(3) / cell).max(1);
     let mut col = 0;
     let mut stale = vec![];
-    let (pkgs, _) = fetch::refresh_report(cfg, root, &mut |st| {
+    let refresh = if preview { fetch::refresh_preview } else { fetch::refresh_report };
+    let (pkgs, _) = refresh(cfg, root, &mut |st| {
         let mark = match (&st.stale, st.updated) {
             (Some(_), _) => ui::cb(ui::YELLOW, "!"),
             (None, true) => ui::cb(ui::GREEN, "✓"),
