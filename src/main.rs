@@ -240,7 +240,15 @@ fn run(mut cli: Cli) -> Result<()> {
         .map(drop),
         Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |cfg, _db, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)).map(drop),
         Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, db, installed| {
-            let repo = if no_refresh { fetch::cached(cfg, &cli.root)? } else { fetch::refresh(cfg, &cli.root)? };
+            let repo = if no_refresh {
+                fetch::cached(cfg, &cli.root)?
+            } else if tx.dry_run && !running_as_root() {
+                // Refreshing writes root's cache; a look without root uses the last refresh.
+                err!("(not root: using the repo databases from the last refresh)");
+                fetch::cached(cfg, &cli.root)?
+            } else {
+                fetch::refresh(cfg, &cli.root)?
+            };
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             resolve::update(installed, &repo, &hold)
