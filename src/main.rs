@@ -70,16 +70,20 @@ enum Cmd {
         #[arg(long, default_value = "/var/log/pacman.log")]
         log: PathBuf,
     },
-    /// Install packages (and what they need) from the repos, or package files from disk
+    /// Open the browser on a view (install, remove, update, downgrade, orphans, history) with a search typed in
+    #[command(visible_alias = "b")]
+    Browse {
+        view: Option<String>,
+        query: Vec<String>,
+    },
+    /// Install packages (and what they need) from the repos, or package files from disk; none opens the browser
     Install {
-        #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Remove packages and the dependencies only they needed
+    /// Remove packages and the dependencies only they needed; none opens the browser
     Remove {
-        #[arg(required = true)]
         packages: Vec<String>,
         /// Also remove what depends on them
         #[arg(long)]
@@ -121,9 +125,9 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Go back to an older cached version of a package, and hold it there
+    /// Go back to an older cached version of a package, and hold it there; no package opens the browser
     Downgrade {
-        package: String,
+        package: Option<String>,
         /// The version; leave out for the newest older one
         version: Option<String>,
         #[command(flatten)]
@@ -222,7 +226,23 @@ fn main() {
 fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
-    let Some(cmd) = cli.cmd.take() else { return tui::run(&cli) };
+    let Some(cmd) = cli.cmd.take() else { return tui::run(&cli, None, "") };
+    let browse = match &cmd {
+        Cmd::Browse { view, query } => {
+            let start = match view.as_deref() {
+                None => None,
+                Some(v) => Some(tui::View::named(v).ok_or_else(|| anyhow::anyhow!("no view called {v}: install, remove, update, downgrade, orphans or history"))?),
+            };
+            Some((start, query.join(" ")))
+        }
+        Cmd::Install { packages, .. } if packages.is_empty() => Some((Some(tui::View::Install), String::new())),
+        Cmd::Remove { packages, .. } if packages.is_empty() => Some((Some(tui::View::Remove), String::new())),
+        Cmd::Downgrade { package: None, .. } => Some((Some(tui::View::Downgrade), String::new())),
+        _ => None,
+    };
+    if let Some((start, query)) = browse {
+        return tui::run(&cli, start, &query);
+    }
     match cmd {
         Cmd::Install { ref packages, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
@@ -260,6 +280,17 @@ fn run(mut cli: Cli) -> Result<()> {
             } else {
                 refresh_shown(cfg, &cli.root)?
             };
+            // Packages pacman installed have no repo on record: the repo with
+            // that very version is where they came from.
+            let mut first = std::collections::HashMap::new();
+            for sp in &repo {
+                first.entry(sp.pkg.name.as_str()).or_insert(sp);
+            }
+            for p in installed.iter().filter(|p| p.repo.is_empty()) {
+                if let Some(sp) = first.get(p.name.as_str()).filter(|sp| sp.pkg.version == p.version) {
+                    let _ = db.set_repo(&p.name, &sp.repo);
+                }
+            }
             let repo = update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
@@ -278,7 +309,8 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Downgrade { ref package, ref version, ref tx } => {
+        Cmd::Browse { .. } => unreachable!(),
+        Cmd::Downgrade { package: Some(ref package), ref version, ref tx } => {
             let done = transact(&cli, tx, false, |cfg, _db, installed| {
                 let Some(cur) = installed.iter().find(|p| &p.name == package) else { bail!("{package} is not installed") };
                 let mut older: Vec<fetch::Cached> = fetch::cache_index(cfg, &cli.root)
@@ -303,6 +335,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Downgrade { package: None, .. } => unreachable!(),
         Cmd::Diff { ref path } => diff(&cli, path.as_deref()),
         Cmd::Defaults { dry_run } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;

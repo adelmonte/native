@@ -90,7 +90,7 @@ pub fn info(p: &Package, g: &Graph, note: Option<String>) {
     row("url", c(BLUE, &p.url));
     row("license", p.licenses.join(" "));
     row("depends on", list(p.depends.clone()));
-    row("needed by", list(g.needed_by(&p.name).iter().map(|s| b(s)).collect()));
+    row("needed by", list(g.needed_by(&p.name).iter().map(b).collect()));
     row("optional for", list(g.optional_for(&p.name).iter().map(|(n, _)| n.to_string()).collect()));
     row("provides", list(p.provides.clone()));
     row("conflicts", list(p.conflicts.clone()));
@@ -266,7 +266,7 @@ pub fn plan(plan: &Plan, to_download: u64, upstream: impl Fn(&str) -> bool) {
         groups.entry(row.0).or_insert((row.1, vec![])).1.push(row.2);
     }
     let w: [usize; 3] = [0, 1, 2].map(|k| groups.values().flat_map(|(_, rows)| rows.iter().map(move |r| vis(&r[k]))).max().unwrap_or(0).min(36));
-    for (_, (title, rows)) in &groups {
+    for (title, rows) in groups.values() {
         ui::section(&format!("{title} ({})", rows.len()), "");
         for r in rows {
             out!("   {}  {}  {}  {}", pad(&r[0], w[0]), pad(&r[1], w[1]), pad(&r[2], w[2]), r[3]);

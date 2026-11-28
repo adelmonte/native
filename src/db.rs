@@ -338,6 +338,12 @@ impl Db {
         Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
     }
 
+    /// Say which repo a package came from, when that wasn't known (pacman installed it).
+    pub fn set_repo(&self, package: &str, repo: &str) -> Result<()> {
+        self.conn.execute("UPDATE packages SET repo = ?2 WHERE name = ?1 AND repo = ''", params![package, repo])?;
+        Ok(())
+    }
+
     pub fn set_note(&mut self, package: &str, note: &str) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3)", params![package, note, now()])?;
         Ok(())

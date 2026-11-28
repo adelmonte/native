@@ -9,8 +9,8 @@ use crate::graph::Graph;
 use crate::pkginfo::Package;
 use crate::syncdb::SyncPkg;
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Layout};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap};
@@ -30,7 +30,7 @@ const BORDER: Color = Color::Rgb(0x61, 0x6e, 0x88);
 const SELECT: Color = Color::Rgb(0x4c, 0x56, 0x6a);
 
 #[derive(Clone, Copy, PartialEq)]
-enum View {
+pub enum View {
     Install,
     Remove,
     Updates,
@@ -42,6 +42,19 @@ enum View {
 const VIEWS: [View; 6] = [View::Install, View::Remove, View::Updates, View::Downgrade, View::Orphans, View::History];
 
 impl View {
+    /// The view a name on the command line means: its tab name or SPM's word for it.
+    pub fn named(s: &str) -> Option<View> {
+        Some(match s.to_lowercase().as_str() {
+            "install" | "i" => View::Install,
+            "remove" | "r" => View::Remove,
+            "update" | "updates" | "u" => View::Updates,
+            "downgrade" | "d" => View::Downgrade,
+            "orphan" | "orphans" | "o" => View::Orphans,
+            "history" | "h" => View::History,
+            _ => return None,
+        })
+    }
+
     /// The tab, as SPM's menu names it.
     fn title(self) -> &'static str {
         match self {
@@ -70,7 +83,7 @@ impl View {
             View::Install => "Tab mark · Enter install",
             View::Remove => "Tab mark · Enter remove",
             View::Updates => "Enter update everything",
-            View::Downgrade => "Enter go back to the newest older version (held there)",
+            View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
             View::History => "Ctrl+Z undo the last change",
         }
@@ -163,6 +176,19 @@ struct App {
     preview_scroll: u16,
     /// Rows the list showed last frame: a page for PgUp/PgDn.
     page: usize,
+    /// Downgrade: the package whose cached versions the list shows.
+    versions_of: Option<String>,
+    /// Where things were drawn last frame, for the mouse.
+    hit: Hit,
+    last_click: Option<(std::time::Instant, usize)>,
+}
+
+#[derive(Default)]
+struct Hit {
+    tabs: Vec<(u16, u16, View)>,
+    tabs_y: u16,
+    list: Rect,
+    preview: Rect,
 }
 
 /// How well `name` matches `q`: lower is better; None if it doesn't.
@@ -296,9 +322,23 @@ impl App {
         }
     }
 
+    /// The Downgrade view's second step: the cached versions of one package.
+    fn pick_version(&mut self, name: &str, data: &Data) {
+        let cur = data.installed.iter().find(|p| p.name == name).map(|p| p.version.clone()).unwrap_or_default();
+        let vs = data.older.get(name).cloned().unwrap_or_default();
+        self.rows = vs
+            .iter()
+            .map(|v| Row { name: name.to_string(), version: v.clone(), extra: "cached".into(), extra_color: ORANGE, installed: false, desc: format!("from {cur}, held there afterwards") })
+            .collect();
+        self.versions_of = Some(name.to_string());
+        self.query.clear();
+        self.refilter();
+    }
+
     fn refilter(&mut self) {
         let q = self.query.to_lowercase();
-        let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(&r.name, &q).map(|s| (s, i))).collect();
+        let key = |r: &Row| if self.versions_of.is_some() { r.version.clone() } else { r.name.clone() };
+        let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(&key(r), &q).map(|s| (s, i))).collect();
         // No query: the list's own order. A query: best match, then shortest name, then that order.
         if self.view != View::History && !q.is_empty() {
             hits.sort_by_key(|&(s, i)| (s, self.rows[i].name.len(), i));
@@ -310,10 +350,23 @@ impl App {
 
     fn switch(&mut self, view: View, data: &Data) {
         self.view = view;
+        self.versions_of = None;
         self.rows = App::rows_for(view, data);
         self.marked.clear();
         self.query.clear();
         self.refilter();
+    }
+
+    /// The same view with fresh data, keeping the query and the place in the list.
+    fn reload(&mut self, data: &Data) {
+        let (query, at) = (std::mem::take(&mut self.query), self.current().map(|r| r.name.clone()));
+        let view = self.view;
+        self.switch(view, data);
+        self.query = query;
+        self.refilter();
+        if let Some(i) = at.and_then(|n| self.shown.iter().position(|&i| self.rows[i].name == n)) {
+            self.state.select(Some(i));
+        }
     }
 
     fn current(&self) -> Option<&Row> {
@@ -420,7 +473,15 @@ fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
 }
 
 fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
-    let Some(row) = app.current() else { return Text::from(Span::styled("nothing matches", Style::new().fg(DIM))) };
+    let Some(row) = app.current() else {
+        let why = match app.view {
+            View::Downgrade => "no cached older version matches: native goes back to versions kept in the package cache",
+            View::Updates => "everything is up to date",
+            View::Orphans => "no orphans",
+            _ => "nothing matches",
+        };
+        return Text::from(Span::styled(why, Style::new().fg(DIM)));
+    };
     let installed = data.installed.iter().find(|p| p.name == row.name);
     let sp = data.winner.get(&row.name).map(|&i| &data.repo[i]);
     let mut lines: Vec<Line> = vec![];
@@ -503,12 +564,18 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_widget(Paragraph::new(header(data)), top);
 
     let mut tab_spans = vec![Span::raw(" ")];
+    let mut x = tabs.x + 1;
+    app.hit.tabs.clear();
+    app.hit.tabs_y = tabs.y;
     for v in VIEWS {
         let count = match v {
             View::Updates if !data.updates.is_empty() => format!(" {}", data.updates.len()),
             _ => String::new(),
         };
         let label = format!(" {}{count} ", v.title());
+        let w = label.chars().count() as u16;
+        app.hit.tabs.push((x, x + w, v));
+        x += w + 1;
         tab_spans.push(if v == app.view {
             Span::styled(label, Style::new().fg(Color::Rgb(0x2e, 0x34, 0x40)).bg(FROST).add_modifier(Modifier::BOLD))
         } else {
@@ -521,7 +588,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let [left, right] = Layout::horizontal([Constraint::Percentage(100 - app.preview_pct), Constraint::Percentage(app.preview_pct)]).areas(body);
     let block = |title: String| Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(title, Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
 
-    let lb = block(format!(" {} ", app.view.heading()));
+    let heading = match &app.versions_of {
+        Some(n) => format!(" Downgrade {n} "),
+        None => format!(" {} ", app.view.heading()),
+    };
+    let lb = block(heading);
     let inner = lb.inner(left);
     f.render_widget(lb, left);
     let [qa, la] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
@@ -538,6 +609,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
 
     let width = la.width as usize;
     app.page = (la.height as usize).max(1);
+    app.hit.list = la;
+    app.hit.preview = right;
     // Columns sized to what's on screen, the description gets what's left.
     let visible = app.shown.iter().skip(app.state.offset()).take(la.height as usize);
     let (mut nw, mut vw, mut ew) = (8, 6, 5);
@@ -585,7 +658,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let pw = rb.inner(right).width as usize;
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
-    let keys = format!(" {} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Esc quit", app.view.hint());
+    let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
+    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Esc quit");
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 }
 
@@ -627,10 +701,12 @@ fn enter() -> ratatui::DefaultTerminal {
     {
         ENHANCED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
     term
 }
 
 fn leave() {
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     if ENHANCED.swap(false, std::sync::atomic::Ordering::Relaxed) {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
     }
@@ -659,13 +735,76 @@ fn run_outside(args: &[String], sudo: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn run(cli: &crate::Cli) -> Result<()> {
-    let mut data = Data::load(cli)?;
-    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: load_width(), preview_scroll: 0, page: 20 };
-    if !data.updates.is_empty() {
-        app.view = View::Updates;
+/// What a mouse event does, as fzf: the wheel scrolls what it's over, a
+/// click picks a row or a tab, a second click on the same row acts on it.
+/// Returns a key to handle when the click amounts to one.
+fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
+    let at = Position::new(m.column, m.row);
+    match m.kind {
+        MouseEventKind::ScrollDown if app.hit.preview.contains(at) => app.preview_scroll = app.preview_scroll.saturating_add(3),
+        MouseEventKind::ScrollUp if app.hit.preview.contains(at) => app.preview_scroll = app.preview_scroll.saturating_sub(3),
+        MouseEventKind::ScrollDown => app.step(3),
+        MouseEventKind::ScrollUp => app.step(-3),
+        MouseEventKind::Down(MouseButton::Left) if m.row == app.hit.tabs_y => {
+            if let Some(&(_, _, v)) = app.hit.tabs.iter().find(|(a, b, _)| (*a..*b).contains(&m.column)) {
+                app.switch(v, data);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) if app.hit.list.contains(at) => {
+            let i = app.state.offset() + (m.row - app.hit.list.y) as usize;
+            if i >= app.shown.len() {
+                return None;
+            }
+            let again = app.last_click.is_some_and(|(t, j)| j == i && t.elapsed() < std::time::Duration::from_millis(400));
+            app.state.select(Some(i));
+            app.preview_scroll = 0;
+            if again {
+                app.last_click = None;
+                return Some(KeyCode::Enter);
+            }
+            app.last_click = Some((std::time::Instant::now(), i));
+        }
+        MouseEventKind::Down(MouseButton::Right) if app.hit.list.contains(at) => {
+            let i = app.state.offset() + (m.row - app.hit.list.y) as usize;
+            if i < app.shown.len() {
+                app.state.select(Some(i));
+                return Some(KeyCode::Tab);
+            }
+        }
+        _ => {}
     }
-    app.switch(app.view, &data);
+    None
+}
+
+/// Open the browser: on `start` with `query` typed in, or (no view given)
+/// on the updates when there are some, else on installing.
+pub fn run(cli: &crate::Cli, start: Option<View>, query: &str) -> Result<()> {
+    let mut data = Data::load(cli)?;
+    let mut app = App {
+        view: View::Install,
+        query: String::new(),
+        rows: vec![],
+        shown: vec![],
+        state: ListState::default(),
+        marked: BTreeSet::new(),
+        preview_pct: load_width(),
+        preview_scroll: 0,
+        page: 20,
+        versions_of: None,
+        hit: Hit::default(),
+        last_click: None,
+    };
+    let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
+    app.switch(view, &data);
+    if !query.is_empty() {
+        // As SPM's `downgrade foo`: straight to foo's versions.
+        if view == View::Downgrade && data.older.contains_key(query) {
+            app.pick_version(query, &data);
+        } else {
+            app.query = query.to_string();
+            app.refilter();
+        }
+    }
     // NATIVE_TUI_DUMP=WxH[:view[:query]] renders one frame as text, for checking the layout.
     if let Ok(spec) = std::env::var("NATIVE_TUI_DUMP") {
         let mut parts = spec.splitn(3, ':');
@@ -690,13 +829,27 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &mut app, &data))?;
-            let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = event::read()? else { continue };
+            let (code, modifiers) = match event::read()? {
+                Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press | KeyEventKind::Repeat, .. }) => (code, modifiers),
+                Event::Mouse(m) => match mouse(&mut app, &data, m) {
+                    Some(c) => (c, KeyModifiers::NONE),
+                    None => continue,
+                },
+                _ => continue,
+            };
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let alt = modifiers.contains(KeyModifiers::ALT);
             let shift = modifiers.contains(KeyModifiers::SHIFT);
             let mut action: Option<(Vec<String>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
+                KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
+                    let at = app.versions_of.clone();
+                    app.switch(View::Downgrade, &data);
+                    if let Some(i) = at.and_then(|n| app.shown.iter().position(|&i| app.rows[i].name == n)) {
+                        app.state.select(Some(i));
+                    }
+                }
                 KeyCode::Esc if app.query.is_empty() && app.marked.is_empty() => return Ok(()),
                 KeyCode::Esc => {
                     app.query.clear();
@@ -759,7 +912,15 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                         View::Install if !t.is_empty() => Some(([vec!["install".to_string()], t].concat(), true)),
                         View::Remove | View::Orphans if !t.is_empty() => Some(([vec!["remove".to_string()], t].concat(), true)),
                         View::Updates if !data.updates.is_empty() => Some((vec!["update".into()], true)),
-                        View::Downgrade => app.current().map(|r| (vec!["downgrade".to_string(), r.name.clone()], true)),
+                        View::Downgrade => match (&app.versions_of, app.current()) {
+                            (Some(n), Some(r)) => Some((vec!["downgrade".to_string(), n.clone(), r.version.clone()], true)),
+                            (None, Some(r)) => {
+                                let n = r.name.clone();
+                                app.pick_version(&n, &data);
+                                None
+                            }
+                            _ => None,
+                        },
                         _ => None,
                     };
                 }
@@ -769,8 +930,12 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                 run_outside(&args, sudo)?;
                 term = enter();
                 data = Data::load(cli)?;
-                let view = app.view;
-                app.switch(view, &data);
+                if app.versions_of.is_some() {
+                    app.switch(View::Downgrade, &data);
+                } else {
+                    app.marked.clear();
+                    app.reload(&data);
+                }
             }
         }
     })();
