@@ -710,7 +710,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let list = List::new(items).highlight_style(Style::new().bg(SELECT)).highlight_symbol("");
     f.render_stateful_widget(list, la, &mut app.state);
 
-    let title = app.current().map(|r| format!(" {} ", r.name)).unwrap_or_else(|| " details ".into());
+    let title = " Package Details ".to_string();
     let rb = block(title);
     let pw = rb.inner(right).width as usize;
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
