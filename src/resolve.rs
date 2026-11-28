@@ -43,6 +43,8 @@ pub struct Plan {
     /// In dependency order: dependencies before the packages that need them.
     pub install: Vec<Install>,
     pub remove: Vec<Remove>,
+    /// Things worth saying that aren't part of the plan.
+    pub notes: Vec<String>,
 }
 
 impl Plan {
@@ -99,6 +101,14 @@ pub fn install(installed: &[Package], repo: &[SyncPkg], targets: &[String]) -> R
             continue;
         }
         let old = ctx.installed.get(sp.pkg.name.as_str()).map(|p| p.version.clone());
+        // Installing by name never goes backwards; a package file does what it's told.
+        if let Some(o) = &old
+            && sp.repo != "local"
+            && vercmp(&sp.pkg.version, o).is_lt()
+        {
+            plan.notes.push(format!("{} {o} is newer than the repo's {}; kept (`native downgrade` goes back on purpose)", sp.pkg.name, sp.pkg.version));
+            continue;
+        }
         plan.install.push(Install { sp: sp.clone(), explicit: true, old, why: Why::Requested });
     }
     complete(&ctx, plan)
@@ -214,6 +224,7 @@ pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: b
     let requested: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
     let plan = Plan {
         install: vec![],
+        notes: vec![],
         remove: set
             .iter()
             .map(|n| {
@@ -376,6 +387,17 @@ mod tests {
         assert_eq!(names(&plan), ["libfoo", "app"]);
         assert!(plan.install[1].explicit && !plan.install[0].explicit);
         assert_eq!(plan.install[0].why, Why::Dependency("app".into()));
+    }
+
+    #[test]
+    fn install_by_name_never_downgrades() {
+        let installed = vec![pkg("zstd", "1.5.7-4.1", &[])];
+        let plan = install(&installed, &[sp(pkg("zstd", "1.5.7-3", &[]))], &["zstd".into()]).unwrap();
+        assert!(plan.install.is_empty());
+        assert!(plan.notes[0].contains("newer than the repo"));
+        let mut local = sp(pkg("zstd", "1.5.7-3", &[]));
+        local.repo = "local".into();
+        assert_eq!(install(&installed, &[local], &["zstd".into()]).unwrap().install.len(), 1);
     }
 
     #[test]

@@ -503,6 +503,9 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &Db, &[pkg
     }
     let installed = if args.dry_run && cfg.pacman_compat && cli.pacman_db.is_dir() { pacman::read_local(&cli.pacman_db)? } else { db.packages()? };
     let plan = make_plan(&cfg, &db, &installed)?;
+    for n in &plan.notes {
+        println!("{n}");
+    }
     if plan.is_empty() {
         println!("nothing to do");
         return Ok(false);
