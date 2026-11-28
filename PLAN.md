@@ -263,24 +263,17 @@ everything still comes through forge.
 
 ## Phases
 
-Everything below is built and tested first. The laptop then switches over
-in one go (phase 4); there's no period of running native and pacman side by
-side for installing.
-
-1. **Shadow database (done).** native reads pacman's local database into
-   SQLite and keeps it in sync through an ALPM hook. Read-only commands:
-   `list`, `info`, `why`, `files`, `owns`, `history`, plus `note`.
-   Nothing on the system changes. pacman still installs.
-2. **Package reader and transaction engine**, tested against a scratch root
-   (`--root`): resolve, download from `[forge]`, verify forge's signature,
-   check conflicts, extract to a staging dir, rename into place, run hooks,
-   record history. Install, remove and update work in a test root.
-3. **Defaults model:** `/usr/share/defaults`, `native diff`, the no-.pacnew rules.
-4. **Switch-over, in one go:** native becomes the installer on the laptop.
-   Before it: a full dry run (`native update --dry-run` against the real
-   system), a backup of `/var/lib/pacman` and `/etc`, and a rehearsal in a
-   copy of the root filesystem. pacman's database is still written as a
-   compatibility copy until nothing reads it. `native undo` works.
+1. **Shadow database (done).** pacman's database mirrored into SQLite;
+   `list`, `info`, `why`, `files`, `owns`, `history`, `note`.
+2. **Transaction engine (done).** Resolve, download in parallel, verify
+   signatures, check conflicts and free space, write files atomically, run
+   hooks and install scripts, keep pacman's database, record transactions.
+   Local package files, `undo`, `downgrade`, holds, `clean`, `search`, crash
+   recovery.
+3. **Defaults model (done).** `/usr/share/defaults`, `diff`, `defaults`,
+   `skip`/`keep`/`protect`, `import-pacman-conf`.
+4. **Switch-over (ready).** `contrib/switchover.sh` with check, backup,
+   rollback and finalize; rehearsed end to end on a copy of a real system.
 5. **forge moves in:** `native-forge`, the remote commands, `native serve`.
 6. **`native add <url>`:** the git PKGBUILD builder.
 7. **TUI:** see above.
@@ -289,6 +282,6 @@ side for installing.
 
 ## Open questions
 
-- Whether `native undo` keeps a filesystem snapshot (btrfs) or only reinstalls
-  the previous package versions. Reinstalling is enough unless a package's
-  install script did something irreversible.
+- `native undo` reinstalls the previous package versions from the cache; it
+  doesn't snapshot the filesystem. Enough unless a package's install script
+  did something irreversible.
