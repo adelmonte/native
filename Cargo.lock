@@ -722,6 +722,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "libc",
  "md-5",
  "rusqlite",
  "serde",

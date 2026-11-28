@@ -11,6 +11,8 @@ pub struct PkgFile {
     pub info: Package,
     /// The .INSTALL script, if the package has one.
     pub install: Option<String>,
+    /// The .MTREE (gzipped), which pacman keeps to check files against.
+    pub mtree: Option<Vec<u8>>,
     pub entries: Vec<Entry>,
 }
 
@@ -27,10 +29,6 @@ pub struct Entry {
     /// Relative to /, no leading slash; directories end in '/'.
     pub path: String,
     pub kind: Kind,
-    pub mode: u32,
-    pub uid: u64,
-    pub gid: u64,
-    pub mtime: u64,
 }
 
 /// A decompressing reader over a package file.
@@ -55,6 +53,7 @@ impl PkgFile {
     pub fn read(path: &Path) -> Result<PkgFile> {
         let mut info = None;
         let mut install = None;
+        let mut mtree = None;
         let mut entries = vec![];
         for e in archive(path)?.entries()? {
             let mut e = e?;
@@ -70,19 +69,23 @@ impl PkgFile {
                     e.read_to_string(&mut s)?;
                     install = Some(s);
                 }
+                ".MTREE" => {
+                    let mut b = vec![];
+                    e.read_to_end(&mut b)?;
+                    mtree = Some(b);
+                }
                 n if n.starts_with('.') && !n.contains('/') => {}
                 _ => entries.push(entry(&e, name)?),
             }
         }
         let Some(mut info) = info else { bail!("{}: no .PKGINFO", path.display()) };
         info.files = entries.iter().map(|e| e.path.clone()).collect();
-        Ok(PkgFile { info, install, entries })
+        Ok(PkgFile { info, install, mtree, entries })
     }
 }
 
 fn entry<R: Read>(e: &tar::Entry<R>, mut path: String) -> Result<Entry> {
-    let h = e.header();
-    let kind = match h.entry_type() {
+    let kind = match e.header().entry_type() {
         tar::EntryType::Directory => Kind::Dir,
         tar::EntryType::Symlink => Kind::Symlink(link(e)?),
         tar::EntryType::Link => Kind::Hardlink(link(e)?),
@@ -92,7 +95,7 @@ fn entry<R: Read>(e: &tar::Entry<R>, mut path: String) -> Result<Entry> {
     if kind == Kind::Dir && !path.ends_with('/') {
         path.push('/');
     }
-    Ok(Entry { path, kind, mode: h.mode()?, uid: h.uid()?, gid: h.gid()?, mtime: h.mtime()? })
+    Ok(Entry { path, kind })
 }
 
 fn link<R: Read>(e: &tar::Entry<R>) -> Result<String> {

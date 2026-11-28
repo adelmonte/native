@@ -1,0 +1,346 @@
+//! Package hooks, in pacman's format (alpm-hooks(5)), so the hooks packages
+//! already ship keep working: ldconfig, depmod, icon caches, schemas, ...
+
+use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Op {
+    Install,
+    Upgrade,
+    Remove,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Type {
+    Path,
+    Package,
+}
+
+#[derive(Debug, Clone)]
+struct Trigger {
+    ops: Vec<Op>,
+    kind: Type,
+    targets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hook {
+    pub name: String,
+    pub description: String,
+    triggers: Vec<Trigger>,
+    pre: bool,
+    exec: Vec<String>,
+    abort_on_fail: bool,
+    needs_targets: bool,
+}
+
+/// What a transaction did, for matching hooks: package names and file paths
+/// (relative, directories ending in '/'), each with its operation.
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub packages: Vec<(Op, String)>,
+    pub paths: Vec<(Op, String)>,
+}
+
+pub fn parse(name: &str, text: &str) -> Result<Hook> {
+    let mut h = Hook { name: name.into(), description: String::new(), triggers: vec![], pre: false, exec: vec![], abort_on_fail: false, needs_targets: false };
+    let mut section = "";
+    let mut when = None;
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            if section == "Trigger" {
+                h.triggers.push(Trigger { ops: vec![], kind: Type::Path, targets: vec![] });
+            }
+            continue;
+        }
+        let (k, v) = match line.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (line, ""),
+        };
+        match (section, k) {
+            ("Trigger", "Operation") => {
+                let op = match v {
+                    "Install" => Op::Install,
+                    "Upgrade" => Op::Upgrade,
+                    "Remove" => Op::Remove,
+                    _ => bail!("{name}:{}: unknown Operation {v}", n + 1),
+                };
+                h.triggers.last_mut().unwrap().ops.push(op);
+            }
+            ("Trigger", "Type") => {
+                h.triggers.last_mut().unwrap().kind = match v {
+                    "Path" | "File" => Type::Path,
+                    "Package" => Type::Package,
+                    _ => bail!("{name}:{}: unknown Type {v}", n + 1),
+                }
+            }
+            ("Trigger", "Target") => h.triggers.last_mut().unwrap().targets.push(v.to_string()),
+            ("Action", "Description") => h.description = v.to_string(),
+            ("Action", "When") => when = Some(v == "PreTransaction"),
+            ("Action", "Exec") => h.exec = split_words(v).with_context(|| format!("{name}:{}", n + 1))?,
+            ("Action", "AbortOnFail") => h.abort_on_fail = true,
+            ("Action", "NeedsTargets") => h.needs_targets = true,
+            ("Action", "Depends") => {}
+            _ => bail!("{name}:{}: unexpected {k} in [{section}]", n + 1),
+        }
+    }
+    let Some(pre) = when else { bail!("{name}: no When") };
+    if h.exec.is_empty() || h.triggers.is_empty() {
+        bail!("{name}: needs a [Trigger] and an Exec");
+    }
+    h.pre = pre;
+    Ok(h)
+}
+
+/// Every hook in `dirs` (inside `root`), sorted by file name. A file in a
+/// later directory replaces one of the same name; one pointing at /dev/null
+/// turns that hook off.
+pub fn load(root: &Path, dirs: &[PathBuf]) -> Result<Vec<Hook>> {
+    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for d in dirs {
+        let dir = crate::config::in_root(root, d);
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".hook") {
+                files.insert(name, e.path());
+            }
+        }
+    }
+    let mut hooks = vec![];
+    for (name, path) in files {
+        if std::fs::read_link(&path).is_ok_and(|t| t == Path::new("/dev/null")) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        hooks.push(parse(&name, &text)?);
+    }
+    Ok(hooks)
+}
+
+impl Hook {
+    /// The matching targets (sorted), or None if the hook doesn't fire.
+    fn matches(&self, c: &Changes) -> Option<Vec<String>> {
+        let mut out = vec![];
+        for t in &self.triggers {
+            let items = if t.kind == Type::Package { &c.packages } else { &c.paths };
+            for (op, item) in items {
+                if t.ops.contains(op) && patterns_match(&t.targets, item) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        if out.is_empty() { None } else { Some(out) }
+    }
+}
+
+/// Run the hooks for one side of a transaction. A failing PreTransaction hook
+/// with AbortOnFail stops the transaction; other failures are reported.
+pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<()> {
+    for h in hooks.iter().filter(|h| h.pre == pre) {
+        let Some(targets) = h.matches(changes) else { continue };
+        let what = if h.description.is_empty() { &h.name } else { &h.description };
+        println!(":: {what}");
+        let mut cmd = Command::new(&h.exec[0]);
+        cmd.args(&h.exec[1..]).current_dir("/");
+        if root != Path::new("/") {
+            cmd = chrooted(root, &h.exec);
+        }
+        cmd.stdin(if h.needs_targets { Stdio::piped() } else { Stdio::null() });
+        let ok = match cmd.spawn() {
+            Ok(mut child) => {
+                if h.needs_targets
+                    && let Some(mut stdin) = child.stdin.take()
+                {
+                    let _ = stdin.write_all(targets.iter().map(|t| format!("{t}\n")).collect::<String>().as_bytes());
+                }
+                child.wait().map(|s| s.success()).unwrap_or(false)
+            }
+            Err(e) => {
+                eprintln!("   {}: {e}", h.exec[0]);
+                false
+            }
+        };
+        if !ok {
+            if pre && h.abort_on_fail {
+                bail!("hook {} failed; stopping before any change", h.name);
+            }
+            eprintln!("   hook {} failed", h.name);
+        }
+    }
+    Ok(())
+}
+
+/// A command run inside `root` (needs root privileges).
+pub fn chrooted(root: &Path, argv: &[String]) -> Command {
+    let mut c = Command::new("chroot");
+    c.arg(root).args(argv).current_dir(root);
+    c
+}
+
+/// pacman's matching: the last pattern that matches decides; a leading '!'
+/// makes a match exclude the item.
+pub fn patterns_match(patterns: &[String], item: &str) -> bool {
+    for p in patterns.iter().rev() {
+        let (inverted, pat) = match p.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, p.strip_prefix('\\').unwrap_or(p)),
+        };
+        if glob(pat.as_bytes(), item.as_bytes()) {
+            return !inverted;
+        }
+    }
+    false
+}
+
+/// fnmatch without FNM_PATHNAME: '*' also matches '/'.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    match p.first() {
+        None => s.is_empty(),
+        Some(b'*') => (0..=s.len()).any(|i| glob(&p[1..], &s[i..])),
+        Some(b'?') => !s.is_empty() && glob(&p[1..], &s[1..]),
+        Some(b'[') => {
+            let Some(close) = p.iter().skip(2).position(|&c| c == b']').map(|i| i + 2) else {
+                return s.first() == Some(&b'[') && glob(&p[1..], &s[1..]);
+            };
+            let Some(&c) = s.first() else { return false };
+            let (neg, set) = match p[1] {
+                b'!' | b'^' => (true, &p[2..close]),
+                _ => (false, &p[1..close]),
+            };
+            let mut hit = false;
+            let mut i = 0;
+            while i < set.len() {
+                if i + 2 < set.len() && set[i + 1] == b'-' {
+                    hit |= set[i] <= c && c <= set[i + 2];
+                    i += 3;
+                } else {
+                    hit |= set[i] == c;
+                    i += 1;
+                }
+            }
+            hit != neg && glob(&p[close + 1..], &s[1..])
+        }
+        Some(b'\\') if p.len() > 1 => s.first() == Some(&p[1]) && glob(&p[2..], &s[1..]),
+        Some(&c) => s.first() == Some(&c) && glob(&p[1..], &s[1..]),
+    }
+}
+
+/// Split an Exec line into words, honouring quotes and backslashes (no shell).
+pub fn split_words(s: &str) -> Result<Vec<String>> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => bail!("unterminated ' in Exec"),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => cur.push(chars.next().unwrap_or('\\')),
+                        Some(c) => cur.push(c),
+                        None => bail!("unterminated \" in Exec"),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                cur.push(chars.next().unwrap_or('\\'));
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globbing() {
+        assert!(glob(b"usr/share/mime/packages/*.xml", b"usr/share/mime/packages/freedesktop.org.xml"));
+        assert!(glob(b"usr/lib/modules/*/", b"usr/lib/modules/7.4.0/"));
+        assert!(glob(b"usr/lib/modules/*/?*", b"usr/lib/modules/7.4.0/kernel/x.ko"));
+        assert!(glob(b"usr/*", b"usr/lib/a/b"), "'*' crosses '/'");
+        assert!(glob(b"lib[0-9].so", b"lib3.so") && !glob(b"lib[!0-9].so", b"lib3.so"));
+        let depmod = vec!["usr/lib/modules/*/".to_string(), "!usr/lib/modules/*/?*".to_string()];
+        assert!(patterns_match(&depmod, "usr/lib/modules/7.4.0/"));
+        assert!(!patterns_match(&depmod, "usr/lib/modules/7.4.0/modules.dep"));
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(split_words("/usr/bin/ldconfig -r .").unwrap(), ["/usr/bin/ldconfig", "-r", "."]);
+        assert_eq!(
+            split_words("/bin/sh -c 'ln -sf a b; ln -sf \"c d\" e'").unwrap(),
+            ["/bin/sh", "-c", "ln -sf a b; ln -sf \"c d\" e"]
+        );
+        assert_eq!(split_words(r#"echo "a \"b\"" c\ d"#).unwrap(), ["echo", "a \"b\"", "c d"]);
+    }
+
+    #[test]
+    fn parses_and_matches() {
+        let h = parse(
+            "60-depmod.hook",
+            "[Trigger]\nType = Path\nOperation = Install\nOperation = Upgrade\nOperation = Remove\nTarget = usr/lib/modules/*/\nTarget = !usr/lib/modules/*/?*\n\n[Action]\nDescription = Updating module dependencies...\nWhen = PostTransaction\nExec = /usr/share/libalpm/scripts/depmod\nNeedsTargets\n",
+        )
+        .unwrap();
+        assert!(!h.pre && h.needs_targets);
+        let c = Changes {
+            packages: vec![],
+            paths: vec![(Op::Install, "usr/lib/modules/7.4.0/".into()), (Op::Install, "usr/lib/modules/7.4.0/vmlinuz".into())],
+        };
+        assert_eq!(h.matches(&c).unwrap(), ["usr/lib/modules/7.4.0/"]);
+        assert!(h.matches(&Changes::default()).is_none());
+    }
+
+    #[test]
+    fn every_hook_on_this_machine_parses() {
+        for dir in ["/usr/share/libalpm/hooks", "/etc/pacman.d/hooks"] {
+            let Ok(rd) = std::fs::read_dir(dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".hook") && !std::fs::read_link(e.path()).is_ok_and(|t| t == Path::new("/dev/null")) {
+                    let text = std::fs::read_to_string(e.path()).unwrap();
+                    parse(&name, &text).unwrap_or_else(|err| panic!("{name}: {err}"));
+                }
+            }
+        }
+    }
+}

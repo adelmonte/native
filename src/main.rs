@@ -2,18 +2,22 @@ mod config;
 mod db;
 mod fetch;
 mod graph;
+mod hooks;
 mod pacman;
 mod pkgfile;
 mod pkginfo;
 mod resolve;
 mod syncdb;
+mod tx;
 mod version;
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use db::Db;
 use graph::Graph;
-use std::path::PathBuf;
+use config::{Config, in_root};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "spm", version, about = "Package manager: notes, history and one CLI over what forge builds")]
@@ -24,6 +28,12 @@ struct Cli {
     /// pacman's local database, mirrored by `sync`
     #[arg(long, default_value = "/var/lib/pacman/local", global = true)]
     pacman_db: PathBuf,
+    /// Act on the system installed under this directory instead of /
+    #[arg(long, default_value = "/", global = true)]
+    root: PathBuf,
+    /// spm's configuration
+    #[arg(long, default_value = "/etc/spm.toml", global = true)]
+    config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -37,6 +47,34 @@ enum Cmd {
         /// pacman's log, read once to fill the history
         #[arg(long, default_value = "/var/log/pacman.log")]
         log: PathBuf,
+    },
+    /// Install packages (and what they need) from the repos
+    Install {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Remove packages and the dependencies only they needed
+    Remove {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Also remove what depends on them
+        #[arg(long)]
+        cascade: bool,
+        /// Allow removing packages the system can't run without
+        #[arg(long)]
+        force: bool,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Refresh the repos and upgrade everything (also take same-version rebuilds)
+    Update {
+        /// Use the repo databases already downloaded
+        #[arg(long)]
+        no_refresh: bool,
+        #[command(flatten)]
+        tx: TxArgs,
     },
     /// List installed packages
     List {
@@ -81,6 +119,16 @@ enum Cmd {
     },
 }
 
+#[derive(clap::Args)]
+struct TxArgs {
+    /// Show the plan and stop
+    #[arg(short = 'n', long)]
+    dry_run: bool,
+    /// Don't ask before going ahead
+    #[arg(short, long)]
+    yes: bool,
+}
+
 fn main() {
     if let Err(e) = run(Cli::parse()) {
         eprintln!("spm: {e:#}");
@@ -88,9 +136,21 @@ fn main() {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
+fn run(mut cli: Cli) -> Result<()> {
+    cli.db = in_root(&cli.root, &cli.db);
+    cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     match cli.cmd {
+        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, |cfg, installed| {
+            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
+            resolve::install(installed, &repo, packages)
+        }),
+        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |_, installed| resolve::remove(installed, packages, cascade, force)),
+        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, installed| {
+            let repo = if no_refresh { fetch::cached(cfg, &cli.root)? } else { fetch::refresh(cfg, &cli.root)? };
+            resolve::update(installed, &repo, &cfg.hold)
+        }),
         Cmd::Sync { quiet, log } => {
+            let log = in_root(&cli.root, &log);
             let pkgs = pacman::read_local(&cli.pacman_db)?;
             let mut db = Db::open_rw(&cli.db)?;
             let logged = match std::fs::read_to_string(&log) {
@@ -269,6 +329,77 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Plan with `make_plan`, show the plan, ask, download, and commit.
+fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<()> {
+    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    if !args.dry_run && !running_as_root() && cli.root == Path::new("/") {
+        bail!("changing the system needs root");
+    }
+    let mut db = if args.dry_run && cli.db.exists() { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
+    // Until spm does all the installing, pick up whatever pacman did since.
+    if cfg.pacman_compat && cli.pacman_db.is_dir() && !args.dry_run {
+        db.sync(&pacman::read_local(&cli.pacman_db)?, "pacman")?;
+    }
+    let installed = if args.dry_run && cfg.pacman_compat && cli.pacman_db.is_dir() { pacman::read_local(&cli.pacman_db)? } else { db.packages()? };
+    let plan = make_plan(&cfg, &installed)?;
+    if plan.is_empty() {
+        println!("nothing to do");
+        return Ok(());
+    }
+    print_plan(&plan);
+    if args.dry_run {
+        return Ok(());
+    }
+    if !args.yes && std::io::stdin().is_terminal() {
+        eprint!("go ahead? [Y/n] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "" | "y" | "Y" | "yes") {
+            bail!("stopped; nothing was changed");
+        }
+    }
+    let mut files = std::collections::HashMap::new();
+    for i in &plan.install {
+        files.insert(i.sp.pkg.name.clone(), fetch::package(&cfg, &cli.root, &i.sp)?);
+    }
+    let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true })?;
+    for c in &out.kept_configs {
+        println!("kept your {c}; the new default is /{}{c}  (spm diff shows the change)", tx::DEFAULTS);
+    }
+    for c in &out.saved_configs {
+        println!("your changed config was kept as {c}");
+    }
+    Ok(())
+}
+
+fn print_plan(plan: &resolve::Plan) {
+    use resolve::Why;
+    for r in &plan.remove {
+        println!("  remove   {} {}  ({})", r.name, r.version, r.why);
+    }
+    for i in &plan.install {
+        let p = &i.sp.pkg;
+        let (verb, why) = match &i.why {
+            Why::Requested => ("install", String::new()),
+            Why::Dependency(by) => ("install", format!("  (needed by {by})")),
+            Why::Upgrade => ("upgrade", String::new()),
+            Why::Rebuild => ("rebuild", "  (same version, new build)".into()),
+            Why::Replaces(names) => ("install", format!("  (replaces {})", names.join(", "))),
+        };
+        match &i.old {
+            Some(o) if o != &p.version => println!("  {verb:8} {} {o} -> {}{why}", p.name, p.version),
+            _ => println!("  {verb:8} {} {}{why}", p.name, p.version),
+        }
+    }
+    let size: u64 = plan.install.iter().map(|i| i.sp.csize).sum();
+    println!("{} to install, {} to remove, {} to download (less what's cached)", plan.install.len(), plan.remove.len(), human(size as i64));
+}
+
+fn running_as_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
 fn human(bytes: i64) -> String {

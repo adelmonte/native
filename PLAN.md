@@ -203,10 +203,10 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
 - **Systemd removed by Artix** (filesystem, pam, polkit, dbus, util-linux,
   networkmanager, pipewire, mesa, …): keep following Artix. They do that work
   every release.
-- **Artix-only, in use:** `elogind`, `udev`, `bootlogd`, keyrings and
-  mirrorlists. bootlogd isn't needed by anything. elogind is needed only by
-  networkmanager (going away with network-tui) and swayidle (can be built
-  without it). udev stays: libinput needs libudev.
+- **Artix-only, in use:** `elogind`, `udev`, keyrings and mirrorlists.
+  bootlogd is gone (init-sv holds service output itself). elogind gets
+  replaced by seat-session: seatd for devices plus the slice of the logind
+  D-Bus API that's actually used. udev stays: libinput needs libudev.
 - **Long term:** recipes become ours (origin `local`), with Arch and Artix kept
   as "advisory" upstreams that forge diffs against and reports on, but never
   merges automatically.

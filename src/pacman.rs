@@ -82,6 +82,76 @@ fn parse_files(text: &str, p: &mut Package) {
         .unwrap_or_default();
 }
 
+/// Write one package into a pacman local database, replacing any other
+/// version of it, so pacman (and anything reading its database) still sees
+/// what spm installed.
+pub fn write_local(dir: &Path, p: &Package) -> Result<()> {
+    remove_local(dir, &p.name)?;
+    // pacman refuses a local database without this.
+    let marker = dir.join("ALPM_DB_VERSION");
+    if !marker.exists() {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(&marker, "9\n")?;
+    }
+    let pdir = dir.join(format!("{}-{}", p.name, p.version));
+    std::fs::create_dir_all(&pdir)?;
+    let mut d = String::new();
+    let mut one = |k: &str, v: &str| {
+        if !v.is_empty() {
+            d += &format!("%{k}%\n{v}\n\n");
+        }
+    };
+    one("NAME", &p.name);
+    one("VERSION", &p.version);
+    one("BASE", &p.base);
+    one("DESC", &p.description);
+    one("URL", &p.url);
+    one("ARCH", &p.arch);
+    one("BUILDDATE", &p.build_date.to_string());
+    one("INSTALLDATE", &p.install_date.to_string());
+    one("PACKAGER", &p.packager);
+    one("SIZE", &p.size.to_string());
+    if !p.explicit {
+        one("REASON", "1");
+    }
+    for (k, list) in [
+        ("LICENSE", &p.licenses),
+        ("GROUPS", &p.groups),
+        ("DEPENDS", &p.depends),
+        ("OPTDEPENDS", &p.optdepends),
+        ("PROVIDES", &p.provides),
+        ("CONFLICTS", &p.conflicts),
+        ("REPLACES", &p.replaces),
+    ] {
+        if !list.is_empty() {
+            d += &format!("%{k}%\n{}\n\n", list.join("\n"));
+        }
+    }
+    d += "%VALIDATION%\npgp\n\n";
+    let mut f = format!("%FILES%\n{}\n\n", p.files.join("\n"));
+    if !p.backup.is_empty() {
+        let b: Vec<String> = p.backup.iter().map(|(path, h)| format!("{path}\t{h}")).collect();
+        f += &format!("%BACKUP%\n{}\n\n", b.join("\n"));
+    }
+    std::fs::write(pdir.join("desc"), d)?;
+    std::fs::write(pdir.join("files"), f)?;
+    Ok(())
+}
+
+/// Remove every version of a package from a pacman local database.
+pub fn remove_local(dir: &Path, name: &str) -> Result<()> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
+    for e in rd.flatten() {
+        let desc = e.path().join("desc");
+        if let Ok(text) = std::fs::read_to_string(&desc)
+            && parse_desc(&text).name == name
+        {
+            std::fs::remove_dir_all(e.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// One package change from pacman.log.
 #[derive(Debug, PartialEq)]
 pub struct LogEntry {
@@ -131,6 +201,35 @@ mod tests {
         assert_eq!(p.depends, ["readline", "libreadline.so=8-64", "glibc"]);
         assert_eq!(p.provides, ["sh"]);
         assert!(parse_desc("%NAME%\nfoo\n\n%VERSION%\n1-1\n").explicit);
+    }
+
+    #[test]
+    fn writes_what_it_reads() {
+        let dir = std::env::temp_dir().join(format!("spm-pacman-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = Package {
+            name: "hello".into(),
+            version: "1.0-1".into(),
+            base: "hello".into(),
+            explicit: false,
+            depends: vec!["glibc".into(), "libfoo.so=1-64".into()],
+            files: vec!["etc/".into(), "etc/hello.conf".into()],
+            backup: vec![("etc/hello.conf".into(), "abc".into())],
+            ..Default::default()
+        };
+        write_local(&dir, &p).unwrap();
+        let back = read_local(&dir).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].depends, p.depends);
+        assert_eq!(back[0].files, p.files);
+        assert_eq!(back[0].backup, p.backup);
+        assert!(!back[0].explicit);
+        let newer = Package { version: "1.1-1".into(), ..p };
+        write_local(&dir, &newer).unwrap();
+        let back = read_local(&dir).unwrap();
+        assert_eq!((back.len(), back[0].version.as_str()), (1, "1.1-1"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

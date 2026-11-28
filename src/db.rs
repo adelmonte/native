@@ -299,6 +299,36 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Record one installed (or upgraded) package and its history entry.
+    pub fn record_install(&mut self, p: &Package, action: &str, old_version: Option<&str>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
+        insert_package(&tx, p)?;
+        tx.execute(
+            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, ?2, ?3, ?4, ?5, 'spm')",
+            params![now(), action, p.name, old_version, p.version],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_remove(&mut self, name: &str, version: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM packages WHERE name = ?1", [name])?;
+        tx.execute(
+            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, 'removed', ?2, ?3, NULL, 'spm')",
+            params![now(), name, version],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every file path and the package that owns it.
+    pub fn file_owners(&self) -> Result<std::collections::HashMap<String, String>> {
+        let mut st = self.conn.prepare("SELECT path, package FROM files")?;
+        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+    }
+
     pub fn last_sync(&self) -> Result<Option<String>> {
         Ok(self
             .conn
