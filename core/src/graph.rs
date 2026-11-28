@@ -1,7 +1,7 @@
 //! The dependency graph of installed packages: who needs what, why a package
 //! is installed, and what nothing needs any more.
 
-use crate::pkginfo::{Package, dep_name, optdep};
+use crate::pkginfo::{Package, dep_name, optdep, parse_dep};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub struct Graph<'a> {
@@ -21,17 +21,21 @@ impl<'a> Graph<'a> {
                 providers.entry(dep_name(prov)).or_default().push(&p.name);
             }
         }
+        let by_name: BTreeMap<&str, &Package> = pkgs.iter().map(|p| (p.name.as_str(), p)).collect();
         let mut needed_by: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for p in pkgs {
             for d in &p.depends {
-                for &q in providers.get(dep_name(d)).map(Vec::as_slice).unwrap_or(&[]) {
-                    if q != p.name {
+                // The name finds the candidates; the version decides
+                // (libcrypto.so=4 isn't met by a package providing libcrypto.so=3).
+                let dep = parse_dep(d);
+                for &q in providers.get(dep.name).map(Vec::as_slice).unwrap_or(&[]) {
+                    if q != p.name && dep.satisfied_by(by_name[q]) {
                         needed_by.entry(q).or_default().insert(&p.name);
                     }
                 }
             }
         }
-        Graph { pkgs: pkgs.iter().map(|p| (p.name.as_str(), p)).collect(), providers, needed_by }
+        Graph { pkgs: by_name, providers, needed_by }
     }
 
     pub fn get(&self, name: &str) -> Option<&'a Package> {
@@ -39,8 +43,9 @@ impl<'a> Graph<'a> {
     }
 
     /// The installed packages that satisfy a dependency string.
-    pub fn resolve(&self, dep: &str) -> &[&'a str] {
-        self.providers.get(dep_name(dep)).map(Vec::as_slice).unwrap_or(&[])
+    pub fn resolve(&self, dep: &str) -> Vec<&'a str> {
+        let d = parse_dep(dep);
+        self.providers.get(d.name).map(Vec::as_slice).unwrap_or(&[]).iter().copied().filter(|q| d.satisfied_by(self.pkgs[q])).collect()
     }
 
     pub fn needed_by(&self, name: &str) -> Vec<&'a str> {
@@ -142,6 +147,8 @@ mod tests {
             pkg("old", false, &["older"], &[]),
             pkg("older", false, &[], &[]),
         ];
+        let mut pkgs = pkgs;
+        pkgs[2].version = "3.24.51-1".into();
         let g = Graph::new(&pkgs);
         assert_eq!(g.needed_by("gtk3"), ["firefox", "thunderbird"]);
         assert_eq!(g.needed_by("foo"), ["firefox"]);
@@ -150,5 +157,25 @@ mod tests {
         assert_eq!(why, [vec!["firefox", "gtk3", "libcups"], vec!["thunderbird", "gtk3", "libcups"]]);
         assert!(g.why("firefox").is_empty());
         assert_eq!(g.orphans(), ["old", "older"]);
+    }
+
+    #[test]
+    fn a_provided_library_must_be_the_version_asked_for() {
+        // openssl provides libcrypto.so=4, openssl-3 provides libcrypto.so=3.
+        let pkgs = vec![
+            pkg("curl", true, &["openssl", "libcrypto.so=4-64"], &[]),
+            pkg("python", true, &["libcrypto.so=3-64"], &[]),
+            pkg("openssl", false, &[], &["libcrypto.so=4-64"]),
+            pkg("openssl-3", false, &[], &["libcrypto.so=3-64"]),
+            pkg("gtk3", false, &[], &[]),
+            pkg("app", true, &["gtk3>=9"], &[]),
+        ];
+        let g = Graph::new(&pkgs);
+        assert_eq!(g.needed_by("openssl"), ["curl"]);
+        assert_eq!(g.needed_by("openssl-3"), ["python"]);
+        assert_eq!(g.resolve("libcrypto.so=3-64"), ["openssl-3"]);
+        assert_eq!(g.resolve("libcrypto.so"), ["openssl", "openssl-3"]);
+        // gtk3 1-1 doesn't meet gtk3>=9: nothing installed needs it.
+        assert!(g.needed_by("gtk3").is_empty());
     }
 }
