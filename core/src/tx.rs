@@ -1229,6 +1229,26 @@ mod tests {
     }
 
     #[test]
+    fn check_finds_what_changed() {
+        use crate::check::{Problem, check};
+        let mut e = env("check");
+        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\nbackup = etc/f.conf\n", None, &[("etc/", None), ("etc/f.conf", Some(b"default")), ("usr/", None), ("usr/bin/", None), ("usr/bin/f", Some(b"bin")), ("usr/bin/g", Some(b"g"))]);
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        let p = e.db.package("f").unwrap().unwrap();
+        assert!(check(&e.cfg, &e.root, &p, Some(&v1)).unwrap().is_empty());
+        std::fs::write(e.root.join("usr/bin/f"), b"tampered").unwrap();
+        std::fs::write(e.root.join("etc/f.conf"), b"mine").unwrap();
+        std::fs::remove_file(e.root.join("usr/bin/g")).unwrap();
+        let quick = check(&e.cfg, &e.root, &p, None).unwrap();
+        assert_eq!(quick, [Problem::Missing("/usr/bin/g".into())]);
+        let mut full = check(&e.cfg, &e.root, &p, Some(&v1)).unwrap();
+        full.sort_by_key(|x| format!("{x:?}"));
+        assert_eq!(full, [Problem::Changed("/usr/bin/f".into()), Problem::Config("/etc/f.conf".into()), Problem::Missing("/usr/bin/g".into())]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
     fn purge_removes_changed_configs_too() {
         let mut e = env("purge");
         let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\nbackup = etc/f.conf\n", None, &[("etc/", None), ("etc/f.conf", Some(b"default"))]);

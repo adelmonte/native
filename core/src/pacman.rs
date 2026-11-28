@@ -164,6 +164,24 @@ pub fn write_local_with(dir: &Path, p: &Package, extra: &[(&str, &[u8])]) -> Res
 }
 
 /// Remove every version of a package from a pacman local database.
+/// Change a package's install reason in its entry, leaving the rest as it is.
+pub fn set_reason(dir: &Path, name: &str, version: &str, explicit: bool) -> Result<()> {
+    let desc = dir.join(format!("{name}-{version}")).join("desc");
+    let text = std::fs::read_to_string(&desc)?;
+    let mut out = String::new();
+    for block in text.split("\n\n").filter(|b| !b.trim().is_empty() && !b.starts_with("%REASON%")) {
+        out += block.trim_matches('\n');
+        out += "\n\n";
+    }
+    if !explicit {
+        out += "%REASON%\n1\n\n";
+    }
+    let tmp = desc.with_extension("native-new");
+    std::fs::write(&tmp, out)?;
+    std::fs::rename(&tmp, &desc)?;
+    Ok(())
+}
+
 pub fn remove_local(dir: &Path, name: &str) -> Result<()> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Ok(()) };
     for e in rd.flatten() {
@@ -308,5 +326,20 @@ mod tests {
         assert_eq!(e[1].old.as_deref(), Some("0.4.2-1"));
         assert_eq!(e[1].new, None);
         assert_eq!(e[2].new.as_deref(), Some("4.14.2-1"));
+    }
+
+    #[test]
+    fn the_install_reason_changes_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("native-reason-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Package { name: "a".into(), version: "1-1".into(), description: "thing".into(), depends: vec!["b".into()], explicit: true, ..Default::default() };
+        write_local(&dir, &p).unwrap();
+        set_reason(&dir, "a", "1-1", false).unwrap();
+        let got = read_local(&dir).unwrap();
+        assert!(!got[0].explicit);
+        assert_eq!((got[0].description.as_str(), got[0].depends.as_slice()), ("thing", ["b".to_string()].as_slice()));
+        set_reason(&dir, "a", "1-1", true).unwrap();
+        assert!(read_local(&dir).unwrap()[0].explicit);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -43,8 +43,18 @@ enum Cmd {
     },
     /// Install packages (and what they need) from the repos, or package files from disk
     Install {
+        /// Packages, groups (every package in the group), or package files
         #[arg(required = true)]
         packages: Vec<String>,
+        /// Skip the ones already installed at the version they'd get
+        #[arg(long)]
+        needed: bool,
+        /// Mark them as installed for something else (orphans once nothing needs them)
+        #[arg(long, conflicts_with = "asexplicit")]
+        asdeps: bool,
+        /// Mark them as installed on purpose, even ones already there as dependencies
+        #[arg(long)]
+        asexplicit: bool,
         #[command(flatten)]
         tx: TxArgs,
     },
@@ -81,6 +91,9 @@ enum Cmd {
         /// Use the repo databases already downloaded
         #[arg(long)]
         no_refresh: bool,
+        /// Leave these as they are this time (`hold` keeps them for good)
+        #[arg(long, value_delimiter = ',', value_name = "PKG")]
+        ignore: Vec<String>,
         #[command(flatten)]
         tx: TxArgs,
     },
@@ -101,6 +114,9 @@ enum Cmd {
         /// One line per package (for fzf and other pickers)
         #[arg(short, long)]
         lines: bool,
+        /// Search what's installed instead of the repos
+        #[arg(short, long)]
+        installed: bool,
     },
     /// Reverse the last transaction, using the cached package files
     Undo {
@@ -153,6 +169,26 @@ enum Cmd {
         /// Only packages without a note
         #[arg(long)]
         unnoted: bool,
+        /// Only packages no repo has (nothing will update them)
+        #[arg(long)]
+        foreign: bool,
+    },
+    /// Change why packages are installed: --dep (removable once nothing needs them) or --explicit
+    Mark {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[arg(long, conflicts_with = "explicit", required_unless_present = "explicit")]
+        dep: bool,
+        #[arg(long)]
+        explicit: bool,
+    },
+    /// Check installed files: missing ones; with --full, changed content, permissions and links too
+    Check {
+        /// Packages to check; none checks everything
+        packages: Vec<String>,
+        /// Compare against the package files in the cache (others are only checked for missing files)
+        #[arg(long)]
+        full: bool,
     },
     /// What a package is, its note, and who needs it
     Info { package: String },
@@ -190,6 +226,9 @@ struct TxArgs {
     /// Don't ask before going ahead
     #[arg(short, long)]
     yes: bool,
+    /// Download what the plan needs and stop
+    #[arg(short = 'w', long)]
+    download_only: bool,
 }
 
 fn main() {
@@ -222,7 +261,7 @@ fn run(mut cli: Cli) -> Result<()> {
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     let Some(cmd) = cli.cmd.take() else { return browser() };
     match cmd {
-        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
+        Cmd::Install { ref packages, needed, asdeps, asexplicit, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
             // the repo's version; their dependencies come from the repos.
             let mut repo = vec![];
@@ -244,14 +283,43 @@ fn run(mut cli: Cli) -> Result<()> {
                 Err(e) if names.len() > repo.len() => return Err(e),
                 Err(_) => {}
             }
-            resolve::install(installed, &repo, &names)
+            // A name no package has or provides, but a group does: the group's packages.
+            let mut notes = vec![];
+            let mut wanted = vec![];
+            for n in names {
+                let known = repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
+                let mut members: Vec<String> = if known { vec![] } else { repo.iter().filter(|sp| sp.pkg.groups.contains(&n)).map(|sp| sp.pkg.name.clone()).collect() };
+                members.sort();
+                members.dedup();
+                if members.is_empty() {
+                    wanted.push(n);
+                } else {
+                    notes.push(format!("group {n}: {}", members.join(" ")));
+                    wanted.extend(members);
+                }
+            }
+            let mut plan = resolve::install(installed, &repo, &wanted)?;
+            if needed {
+                let before = plan.install.len();
+                plan.install.retain(|i| !(wanted.contains(&i.sp.pkg.name) && i.old.as_deref() == Some(i.sp.pkg.version.as_str())));
+                if plan.install.len() < before {
+                    notes.push(format!("{} already up to date, skipped", before - plan.install.len()));
+                }
+            }
+            if asdeps || asexplicit {
+                for i in plan.install.iter_mut().filter(|i| wanted.contains(&i.sp.pkg.name)) {
+                    i.explicit = asexplicit;
+                }
+            }
+            plan.notes.splice(0..0, notes);
+            Ok(plan)
         })
         .map(drop),
         Cmd::Remove { ref packages, cascade, purge, keep_deps, nodeps, force, ref tx } => {
             let how = resolve::RemoveHow { cascade, purge, keep_deps, nodeps, force };
             transact(&cli, tx, false, |cfg, _db, installed| resolve::remove(installed, packages, how, &cfg.protect)).map(drop)
         }
-        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, true, |cfg, db, installed| {
+        Cmd::Update { no_refresh, ref ignore, ref tx } => transact(&cli, tx, true, |cfg, db, installed| {
             let repo = if no_refresh {
                 fetch::cached(cfg, &cli.root)?
             } else if tx.dry_run && !running_as_root() {
@@ -275,6 +343,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let repo = resolve::update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
+            hold.extend(ignore.iter().cloned());
             resolve::update(installed, &repo, &hold)
         })
         .map(drop),
@@ -364,7 +433,25 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Search { ref terms, quiet, lines } => {
+        Cmd::Search { ref terms, quiet, lines, installed: true } => {
+            let db = Db::open(&cli.db)?;
+            let pkgs = db.packages()?;
+            let notes = db.notes()?;
+            let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+            let hit = |p: &pkginfo::Package| {
+                let hay = format!("{} {} {}", p.name, p.description, notes.get(&p.name).map(String::as_str).unwrap_or("")).to_lowercase();
+                terms.iter().all(|t| hay.contains(t.as_str()))
+            };
+            if quiet || lines {
+                for p in pkgs.iter().filter(|p| hit(p)) {
+                    println!("{}", p.name);
+                }
+            } else {
+                show::list(&pkgs, &notes, hit);
+            }
+            Ok(())
+        }
+        Cmd::Search { ref terms, quiet, lines, installed: false } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             let repo = fetch::cached(&cfg, &cli.root).or_else(|_| fetch::refresh(&cfg, &cli.root))?;
             let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
@@ -500,9 +587,15 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::List { explicit, deps, orphans, noted, unnoted } => {
+        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
+            let in_repos: std::collections::HashSet<String> = if foreign {
+                let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+                fetch::cached(&cfg, &cli.root)?.into_iter().map(|sp| sp.pkg.name).collect()
+            } else {
+                Default::default()
+            };
             let notes = db.notes()?;
             let g = Graph::new(&pkgs);
             let orphan_set: Vec<&str> = if orphans { g.orphans() } else { vec![] };
@@ -513,9 +606,33 @@ fn run(mut cli: Cli) -> Result<()> {
                     && (!orphans || orphan_set.contains(&p.name.as_str()))
                     && (!noted || note.is_some())
                     && (!unnoted || note.is_none())
+                    && (!foreign || !in_repos.contains(&p.name))
             });
             Ok(())
         }
+        Cmd::Mark { ref packages, dep, .. } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            if !running_as_root() && cli.root == Path::new("/") {
+                bail!("changing the system needs root");
+            }
+            let _lock = tx::Lock::take(&cfg, &cli.root)?;
+            let mut db = Db::open_rw(&cli.db)?;
+            for name in packages {
+                let Some(p) = db.package(name)? else { bail!("{name} is not installed") };
+                let what = if dep { "a dependency" } else { "explicitly installed" };
+                if p.explicit != dep {
+                    out!("   {} {} already {what}", ui::d("·"), ui::b(name));
+                    continue;
+                }
+                if cfg.pacman_compat && cli.pacman_db.is_dir() {
+                    pacman::set_reason(&cli.pacman_db, &p.name, &p.version, !dep)?;
+                }
+                db.set_explicit(name, !dep)?;
+                ui::ok(format!("{} is now {what}", ui::b(name)));
+            }
+            Ok(())
+        }
+        Cmd::Check { ref packages, full } => check(&cli, packages, full),
         Cmd::Info { package } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
@@ -712,6 +829,10 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
     }
     out!("");
     let files = download_all(&cfg, &cli.root, &plan, to_download)?;
+    if args.download_only {
+        ui::section("Downloaded", &format!("{} files in the cache; nothing installed", files.len()));
+        return Ok(false);
+    }
     let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true, command: std::env::args().skip(1).collect::<Vec<_>>().join(" ") })?;
     for c in &out.kept_configs {
         ui::warn(format!("kept your {c}; the new default is /{}{c}  {}", tx::DEFAULTS, ui::d("(native diff)")));
@@ -968,5 +1089,68 @@ fn human(bytes: i64) -> String {
         b2 if b2 >= 1 << 20 => format!("{:.1} MiB", b / (1u64 << 20) as f64),
         b2 if b2 >= 1 << 10 => format!("{:.1} KiB", b / 1024.0),
         _ => format!("{bytes} B"),
+    }
+}
+
+/// `native check`: each package's files against its record, and with
+/// `full` against its package file. Exits non-zero when something's off.
+fn check(cli: &Cli, names: &[String], full: bool) -> Result<()> {
+    use native_core::check::{Problem, check as check_pkg, package_file};
+    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let db = Db::open(&cli.db)?;
+    let pkgs: Vec<pkginfo::Package> = if names.is_empty() {
+        db.packages()?.iter().filter_map(|p| db.package(&p.name).transpose()).collect::<Result<_>>()?
+    } else {
+        names.iter().map(|n| db.package(n)?.ok_or_else(|| anyhow::anyhow!("{n} is not installed"))).collect::<Result<_>>()?
+    };
+    let (mut bad, mut uncached, mut configs, mut unreadable) = (0, vec![], 0, 0);
+    for p in &pkgs {
+        let file = if full {
+            let f = package_file(&cfg, &cli.root, p);
+            if f.is_none() {
+                uncached.push(p.name.clone());
+            }
+            f
+        } else {
+            None
+        };
+        let problems = check_pkg(&cfg, &cli.root, p, file.as_deref())?;
+        let real: Vec<&Problem> = problems.iter().filter(|x| !matches!(x, Problem::Config(_) | Problem::Unreadable(_))).collect();
+        configs += problems.iter().filter(|x| matches!(x, Problem::Config(_))).count();
+        unreadable += problems.iter().filter(|x| matches!(x, Problem::Unreadable(_))).count();
+        let problems: Vec<&Problem> = problems.iter().filter(|x| !matches!(x, Problem::Unreadable(_))).collect();
+        if real.is_empty() && !(full && problems.iter().any(|x| matches!(x, Problem::Config(_))) && names.len() == 1) {
+            continue;
+        }
+        bad += usize::from(!real.is_empty());
+        out!("{} {}", ui::b(&p.name), ui::d(&p.version));
+        for x in problems {
+            match x {
+                Problem::Missing(f) => out!("   {} {f}", ui::c(ui::RED, "missing ")),
+                Problem::Changed(f) => out!("   {} {f}", ui::c(ui::YELLOW, "changed ")),
+                Problem::Mode(f, have, want) => out!("   {} {f}  {}", ui::c(ui::YELLOW, "mode    "), ui::d(format!("{have:o}, package has {want:o}"))),
+                Problem::Kind(f) => out!("   {} {f}", ui::c(ui::RED, "not the same kind of file:")),
+                Problem::Link(f, have, want) => out!("   {} {f}  {}", ui::c(ui::YELLOW, "link    "), ui::d(format!("→ {have}, package has → {want}"))),
+                Problem::Config(f) => out!("   {} {f}", ui::d("your config")),
+                Problem::Unreadable(_) => {}
+            }
+        }
+    }
+    if !uncached.is_empty() {
+        let few = uncached.iter().take(6).cloned().collect::<Vec<_>>().join(" ");
+        let more = if uncached.len() > 6 { format!(" and {} more", uncached.len() - 6) } else { String::new() };
+        ui::warn(format!("{} not in the package cache, so only checked for missing files: {few}{more}", uncached.len()));
+    }
+    if unreadable > 0 {
+        ui::warn(format!("{unreadable} files couldn't be looked at without root; sudo checks them too"));
+    }
+    out!("");
+    let summary = format!("{} {} checked{}", pkgs.len(), if pkgs.len() == 1 { "package" } else { "packages" }, if configs > 0 { format!(" · {configs} configs you changed") } else { String::new() });
+    if bad == 0 {
+        ui::section("All good", &summary);
+        Ok(())
+    } else {
+        ui::section(&format!("{bad} with problems"), &summary);
+        std::process::exit(1)
     }
 }

@@ -400,6 +400,19 @@ impl Db {
         Ok(())
     }
 
+    /// Change why a package is installed, and say so in the history.
+    pub fn set_explicit(&mut self, name: &str, explicit: bool) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let version: String = tx.query_row("SELECT version FROM packages WHERE name = ?1", [name], |r| r.get(0))?;
+        tx.execute("UPDATE packages SET explicit = ?2 WHERE name = ?1", params![name, explicit])?;
+        tx.execute(
+            "INSERT INTO history (time, action, package, old_version, new_version, source, explicit) VALUES (?1, ?2, ?3, ?4, ?4, 'native', ?5)",
+            params![now(), if explicit { "marked explicit" } else { "marked dependency" }, name, version, explicit],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn record_remove(&mut self, name: &str, version: &str, explicit: bool) -> Result<()> {
         let txid = self.tx;
         let tx = self.conn.transaction()?;

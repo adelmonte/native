@@ -115,7 +115,7 @@ impl View {
     fn hint(self) -> &'static str {
         match self {
             View::Install => "Tab mark · Enter install",
-            View::Remove => "Tab mark · Enter remove",
+            View::Remove => "Tab mark · Enter remove · Ctrl+E explicit/dependency",
             View::Updates => "Enter update everything",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
@@ -798,8 +798,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
 
     if let Some((sel, targets)) = &app.menu {
         let area = f.area();
-        let w = 80.min(area.width.saturating_sub(4));
-        let h = (REMOVE_HOW.len() as u16 + 5).min(area.height);
+        // As wide as the longest choice and its flags, as far as the screen allows.
+        let fw = REMOVE_HOW.iter().map(|(_, f, _)| f.join(" ").len()).max().unwrap_or(0);
+        let lw = REMOVE_HOW.iter().map(|(l, _, _)| l.chars().count()).max().unwrap_or(0);
+        let w = ((4 + lw + 2 + fw + 1 + 2) as u16).min(area.width.saturating_sub(4));
+        let h = (REMOVE_HOW.len() as u16 + 4).min(area.height);
         let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
         let what = if targets.len() == 1 { targets[0].clone() } else { format!("{} packages", targets.len()) };
         let b = block(format!(" Remove {what} "));
@@ -807,10 +810,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         f.render_widget(Clear, r);
         f.render_widget(b, r);
         let mut lines = vec![];
-        let fw = REMOVE_HOW.iter().map(|(_, f, _)| f.join(" ").len()).max().unwrap_or(0);
         for (i, (label, flags, danger)) in REMOVE_HOW.iter().enumerate() {
             let style = if i == *sel { Style::new().bg(SELECT) } else { Style::new() };
             let room = (inner.width as usize).saturating_sub(4 + fw + 1);
+            let label = if label.chars().count() > room.saturating_sub(1) { format!("{}…", label.chars().take(room.saturating_sub(2)).collect::<String>()) } else { label.to_string() };
             lines.push(Line::from(vec![
                 Span::styled(format!(" {}) ", i + 1), style.fg(FROST).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{label:<room$}"), style.fg(if *danger { RED } else { SNOW })),
@@ -818,7 +821,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
             ]));
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled(" ↑↓ or 1-7 · Enter remove · Esc cancel · the plan is shown before anything goes", Style::new().fg(DIM)));
+        lines.push(Line::styled(" ↑↓ or 1-7 · Enter remove · Esc cancel", Style::new().fg(DIM)));
         app.hit.menu = Rect::new(inner.x, inner.y, inner.width, REMOVE_HOW.len() as u16);
         f.render_widget(Paragraph::new(lines), inner);
     }
@@ -880,6 +883,8 @@ fn leave() {
 /// first, so the output can be read; a failure always waits.
 fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     leave();
+    // A clean screen each time, as SPM: one action's output, not the last one's too.
+    eprint!("\x1b[2J\x1b[3J\x1b[H");
     // native beside this program (a build tree), else the installed one.
     let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
     let mut ok = true;
@@ -1017,7 +1022,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             app.refilter();
         }
     }
-    // NATIVE_TUI_DUMP=WxH[:view[:query]] renders one frame as text, for checking the layout.
+    // NATIVE_TUI_DUMP=WxH[:view[:query]] renders one frame as text, for checking the layout
+    // (with NATIVE_TUI_MENU set, the removal menu open over it).
     if let Ok(spec) = std::env::var("NATIVE_TUI_DUMP") {
         let mut parts = spec.splitn(3, ':');
         let (w, h) = parts.next().and_then(|d| d.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((120, 40));
@@ -1027,6 +1033,9 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         if let Some(q) = parts.next() {
             app.query = q.to_string();
             app.refilter();
+        }
+        if std::env::var_os("NATIVE_TUI_MENU").is_some() {
+            app.menu = Some((0, app.targets()));
         }
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
         t.draw(|f| draw(f, &mut app, &data))?;
@@ -1086,6 +1095,27 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),
                 KeyCode::Char('r') if ctrl => action = Some((vec![vec!["refresh".into(), "--quiet".into()]], false)),
+                // As SPM's package menu: flip why it's installed (explicit ↔ dependency).
+                KeyCode::Char('e') if ctrl && app.view == View::Remove => {
+                    let (mut to_dep, mut to_explicit) = (vec![], vec![]);
+                    for n in app.targets() {
+                        match data.installed.iter().find(|p| p.name == n) {
+                            Some(p) if p.explicit => to_dep.push(n),
+                            Some(_) => to_explicit.push(n),
+                            None => {}
+                        }
+                    }
+                    let mut cmds = vec![];
+                    if !to_dep.is_empty() {
+                        cmds.push([vec!["mark".to_string(), "--dep".into()], to_dep].concat());
+                    }
+                    if !to_explicit.is_empty() {
+                        cmds.push([vec!["mark".to_string(), "--explicit".into()], to_explicit].concat());
+                    }
+                    if !cmds.is_empty() {
+                        action = Some((cmds, false));
+                    }
+                }
                 KeyCode::Char(c) if !ctrl && !alt => {
                     app.query.push(c);
                     app.refilter();
