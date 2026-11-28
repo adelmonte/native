@@ -26,6 +26,7 @@ mod pkginfo;
 mod resolve;
 mod syncdb;
 mod show;
+mod tui;
 mod tx;
 mod ui;
 mod version;
@@ -54,8 +55,9 @@ struct Cli {
     /// native's configuration
     #[arg(long, default_value = "/etc/native.toml", global = true)]
     config: PathBuf,
+    /// Leave out for the browser
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -220,7 +222,8 @@ fn main() {
 fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
-    match cli.cmd {
+    let Some(cmd) = cli.cmd.take() else { return tui::run(&cli) };
+    match cmd {
         Cmd::Install { ref packages, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
             // the repo's version; their dependencies come from the repos.
@@ -257,21 +260,7 @@ fn run(mut cli: Cli) -> Result<()> {
             } else {
                 refresh_shown(cfg, &cli.root)?
             };
-            // Upstream only upgrades what came from upstream and forge doesn't
-            // have yet; its replaces never apply.
-            let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
-            let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
-            let repo: Vec<syncdb::SyncPkg> = repo
-                .iter()
-                .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
-                .map(|sp| {
-                    let mut sp = sp.clone();
-                    if cfg.is_upstream(&sp.repo) {
-                        sp.pkg.replaces.clear();
-                    }
-                    sp
-                })
-                .collect();
+            let repo = update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             resolve::update(installed, &repo, &hold)
@@ -561,6 +550,24 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// What `update` may take: everything from forge; from upstream only
+/// upgrades of what came from upstream and forge doesn't have yet, and
+/// never an upstream package's replaces.
+fn update_repo(cfg: &Config, installed: &[pkginfo::Package], repo: &[syncdb::SyncPkg]) -> Vec<syncdb::SyncPkg> {
+    let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
+    let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
+    repo.iter()
+        .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
+        .map(|sp| {
+            let mut sp = sp.clone();
+            if cfg.is_upstream(&sp.repo) {
+                sp.pkg.replaces.clear();
+            }
+            sp
+        })
+        .collect()
 }
 
 /// Refresh every repo, showing each as it's done.

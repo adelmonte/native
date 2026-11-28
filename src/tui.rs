@@ -1,0 +1,688 @@
+//! `native` with no command: a browser in SPM's layout. A filtered list on
+//! the left, the highlighted package on the right, views for installing,
+//! removing, updates, orphans and history. Changes run the same commands
+//! the CLI does, outside the TUI, so their output is the usual one.
+
+use crate::config::{Config, in_root};
+use crate::db::{Db, HistoryRow};
+use crate::graph::Graph;
+use crate::pkginfo::Package;
+use crate::syncdb::SyncPkg;
+use anyhow::Result;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, List, ListItem, ListState, Paragraph, Wrap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+const FROST: Color = Color::Rgb(0x88, 0xc0, 0xd0);
+const BLUE: Color = Color::Rgb(0x81, 0xa1, 0xc1);
+const GREEN: Color = Color::Rgb(0xa3, 0xbe, 0x8c);
+const YELLOW: Color = Color::Rgb(0xeb, 0xcb, 0x8b);
+const ORANGE: Color = Color::Rgb(0xd0, 0x87, 0x70);
+const RED: Color = Color::Rgb(0xbf, 0x61, 0x6a);
+const PURPLE: Color = Color::Rgb(0xb4, 0x8e, 0xad);
+const DIM: Color = Color::Rgb(0x7b, 0x88, 0xa1);
+const SNOW: Color = Color::Rgb(0xd8, 0xde, 0xe9);
+const BORDER: Color = Color::Rgb(0x4c, 0x56, 0x6a);
+const SELECT: Color = Color::Rgb(0x43, 0x4c, 0x5e);
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Install,
+    Remove,
+    Updates,
+    Orphans,
+    History,
+}
+
+const VIEWS: [View; 5] = [View::Install, View::Remove, View::Updates, View::Orphans, View::History];
+
+impl View {
+    fn title(self) -> &'static str {
+        match self {
+            View::Install => "Install",
+            View::Remove => "Installed",
+            View::Updates => "Updates",
+            View::Orphans => "Orphans",
+            View::History => "History",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            View::Install => "Tab mark · Enter install",
+            View::Remove => "Tab mark · Enter remove · Ctrl+D downgrade",
+            View::Updates => "Enter update everything",
+            View::Orphans => "Tab mark · Enter remove",
+            View::History => "Ctrl+Z undo the last change",
+        }
+    }
+}
+
+/// One row of the list, whatever the view.
+struct Row {
+    name: String,
+    version: String,
+    /// Upgrade target, history action, or repo; shown after the version.
+    extra: String,
+    extra_color: Color,
+    installed: bool,
+    desc: String,
+}
+
+struct Data {
+    db: Db,
+    cfg: Config,
+    installed: Vec<Package>,
+    repo: Vec<SyncPkg>,
+    /// The repo package each name would install from.
+    winner: HashMap<String, usize>,
+    notes: BTreeMap<String, String>,
+    history: Vec<HistoryRow>,
+    updates: Vec<(String, String, String)>,
+    cache: u64,
+    last: Option<(String, i64)>,
+}
+
+impl Data {
+    fn load(cli: &crate::Cli) -> Result<Data> {
+        let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+        let db = Db::open(&cli.db)?;
+        let installed = db.packages()?;
+        let repo = crate::fetch::cached(&cfg, &cli.root).unwrap_or_default();
+        let mut winner = HashMap::new();
+        for (i, sp) in repo.iter().enumerate() {
+            winner.entry(sp.pkg.name.clone()).or_insert(i);
+        }
+        let mut hold = cfg.hold.clone();
+        hold.extend(db.holds()?.into_keys());
+        let updates = crate::resolve::update(&installed, &crate::update_repo(&cfg, &installed, &repo), &hold)
+            .map(|plan| plan.install.iter().map(|i| (i.sp.pkg.name.clone(), i.old.clone().unwrap_or_default(), i.sp.pkg.version.clone())).collect())
+            .unwrap_or_default();
+        let cache = std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+        Ok(Data {
+            notes: db.notes()?,
+            history: db.history(None, 500)?,
+            last: db.last_change().ok().flatten().map(|(t, n)| (crate::ui::when(t), n)),
+            cfg,
+            installed,
+            repo,
+            winner,
+            updates,
+            cache,
+            db,
+        })
+    }
+}
+
+struct App {
+    view: View,
+    query: String,
+    rows: Vec<Row>,
+    /// Indexes into rows that match the query, best first.
+    shown: Vec<usize>,
+    state: ListState,
+    marked: BTreeSet<String>,
+    preview_pct: u16,
+    preview_scroll: u16,
+}
+
+/// How well `name` matches `q`: lower is better; None if it doesn't.
+fn score(name: &str, q: &str) -> Option<usize> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let n = name.to_lowercase();
+    if n == q {
+        return Some(0);
+    }
+    if n.starts_with(q) {
+        return Some(1);
+    }
+    if let Some(i) = n.find(q) {
+        return Some(10 + i);
+    }
+    // Every character in order, gaps cost.
+    let mut gaps = 0;
+    let mut chars = n.chars();
+    for qc in q.chars() {
+        let mut skipped = 0;
+        loop {
+            match chars.next() {
+                Some(c) if c == qc => break,
+                Some(_) => skipped += 1,
+                None => return None,
+            }
+        }
+        gaps += skipped;
+    }
+    Some(100 + gaps)
+}
+
+impl App {
+    fn rows_for(view: View, data: &Data) -> Vec<Row> {
+        let have: HashMap<&str, &Package> = data.installed.iter().map(|p| (p.name.as_str(), p)).collect();
+        let repo_color = |r: &str| match r {
+            "forge" => FROST,
+            "local" | "" => PURPLE,
+            _ if data.cfg.is_upstream(r) => YELLOW,
+            _ => BLUE,
+        };
+        match view {
+            View::Install => {
+                let mut seen = BTreeSet::new();
+                data.repo
+                    .iter()
+                    .filter(|sp| seen.insert(sp.pkg.name.as_str()))
+                    .map(|sp| Row {
+                        name: sp.pkg.name.clone(),
+                        version: sp.pkg.version.clone(),
+                        extra: sp.repo.clone(),
+                        extra_color: repo_color(&sp.repo),
+                        installed: have.contains_key(sp.pkg.name.as_str()),
+                        desc: sp.pkg.description.clone(),
+                    })
+                    .collect()
+            }
+            View::Remove => data
+                .installed
+                .iter()
+                .map(|p| Row {
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    extra: if p.explicit { "explicit".into() } else { "dependency".into() },
+                    extra_color: if p.explicit { FROST } else { DIM },
+                    installed: true,
+                    desc: data.notes.get(&p.name).cloned().unwrap_or_else(|| p.description.clone()),
+                })
+                .collect(),
+            View::Updates => data
+                .updates
+                .iter()
+                .map(|(n, old, new)| Row {
+                    name: n.clone(),
+                    version: old.clone(),
+                    extra: if old == new { "rebuild".into() } else { format!("→ {new}") },
+                    extra_color: GREEN,
+                    installed: true,
+                    desc: have.get(n.as_str()).map(|p| p.description.clone()).unwrap_or_default(),
+                })
+                .collect(),
+            View::Orphans => {
+                let g = Graph::new(&data.installed);
+                g.orphans()
+                    .into_iter()
+                    .filter_map(|n| have.get(n))
+                    .map(|p| Row { name: p.name.clone(), version: p.version.clone(), extra: "orphan".into(), extra_color: YELLOW, installed: true, desc: p.description.clone() })
+                    .collect()
+            }
+            View::History => data
+                .history
+                .iter()
+                .map(|h| Row {
+                    name: h.package.clone(),
+                    version: match (&h.old_version, &h.new_version) {
+                        (Some(o), Some(n)) if o != n => format!("{o} → {n}"),
+                        (_, Some(n)) => n.clone(),
+                        (Some(o), None) => o.clone(),
+                        _ => String::new(),
+                    },
+                    extra: h.action.clone(),
+                    extra_color: match h.action.as_str() {
+                        "installed" => GREEN,
+                        "removed" => RED,
+                        "downgraded" => ORANGE,
+                        "upgraded" => FROST,
+                        _ => DIM,
+                    },
+                    installed: have.contains_key(h.package.as_str()),
+                    desc: h.time.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn refilter(&mut self) {
+        let q = self.query.to_lowercase();
+        let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(&r.name, &q).map(|s| (s, i))).collect();
+        // History keeps its order (newest first); the rest go best match, then shortest name.
+        if self.view != View::History {
+            hits.sort_by_key(|&(s, i)| (s, self.rows[i].name.len(), i));
+        }
+        self.shown = hits.into_iter().map(|(_, i)| i).collect();
+        self.state.select(if self.shown.is_empty() { None } else { Some(0) });
+        self.preview_scroll = 0;
+    }
+
+    fn switch(&mut self, view: View, data: &Data) {
+        self.view = view;
+        self.rows = App::rows_for(view, data);
+        self.marked.clear();
+        self.query.clear();
+        self.refilter();
+    }
+
+    fn current(&self) -> Option<&Row> {
+        self.state.selected().and_then(|i| self.shown.get(i)).map(|&i| &self.rows[i])
+    }
+
+    fn targets(&self) -> Vec<String> {
+        if self.marked.is_empty() { self.current().map(|r| vec![r.name.clone()]).unwrap_or_default() } else { self.marked.iter().cloned().collect() }
+    }
+
+    fn step(&mut self, by: isize) {
+        if self.shown.is_empty() {
+            return;
+        }
+        let cur = self.state.selected().unwrap_or(0) as isize;
+        let next = (cur + by).clamp(0, self.shown.len() as isize - 1);
+        self.state.select(Some(next as usize));
+        self.preview_scroll = 0;
+    }
+}
+
+const ART: [&str; 4] = [
+    "             _    _            ",
+    " _ _   __ _ | |_ (_)__ __  ___ ",
+    "| ' \\ / _` ||  _|| |\\ V / / -_)",
+    "|_||_|\\__,_| \\__||_| \\_/  \\___|",
+];
+
+fn header(data: &Data) -> Text<'static> {
+    let kv = |k: &str, v: String| vec![Span::styled(format!("{k} "), Style::new().fg(DIM)), Span::styled(v, Style::new().fg(SNOW).add_modifier(Modifier::BOLD))];
+    let g = Graph::new(&data.installed);
+    let upstream = data.cfg.upstream.len();
+    let mut lines = vec![];
+    let rows: [Vec<Span>; 4] = [
+        vec![
+            Span::styled("native ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{} · forge{}", env!("CARGO_PKG_VERSION"), if upstream > 0 { format!(" + {upstream} upstream") } else { String::new() }), Style::new().fg(DIM)),
+        ],
+        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
+        [
+            kv("cache", crate::ui::human(data.cache)),
+            vec![Span::raw("  ")],
+            if data.updates.is_empty() {
+                vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
+            } else {
+                vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(" updates", Style::new().fg(DIM))]
+            },
+        ]
+        .concat(),
+        match &data.last {
+            Some((when, n)) => vec![Span::styled("last change ", Style::new().fg(DIM)), Span::styled(when.clone(), Style::new().fg(SNOW)), Span::styled(format!(" ({n})"), Style::new().fg(DIM))],
+            None => vec![Span::styled("no changes by native yet", Style::new().fg(DIM))],
+        },
+    ];
+    for (art, r) in ART.iter().zip(rows) {
+        let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(BLUE))];
+        spans.extend(r);
+        lines.push(Line::from(spans));
+    }
+    Text::from(lines)
+}
+
+const KEY: usize = 14;
+
+fn kv_line(k: &str, v: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(format!("{k:<KEY$}"), Style::new().fg(DIM))];
+    spans.extend(v);
+    Line::from(spans)
+}
+
+/// A key with a list of words, wrapped to `width` and indented under the key.
+/// Nothing at all when the list is empty.
+fn kv_words(lines: &mut Vec<Line<'static>>, k: &str, items: Vec<(String, Color)>, width: usize) {
+    if items.is_empty() {
+        return;
+    }
+    let room = width.saturating_sub(KEY).max(10);
+    let mut cur: Vec<Span<'static>> = vec![];
+    let mut used = 0;
+    let mut first = true;
+    let mut flush = |cur: &mut Vec<Span<'static>>, first: &mut bool| {
+        let key = if *first { k } else { "" };
+        lines.push(kv_line(key, std::mem::take(cur)));
+        *first = false;
+    };
+    for (w, color) in items {
+        let n = w.chars().count();
+        if used > 0 && used + 2 + n > room {
+            flush(&mut cur, &mut first);
+            used = 0;
+        }
+        if used > 0 {
+            cur.push(Span::raw("  "));
+            used += 2;
+        }
+        cur.push(Span::styled(w, Style::new().fg(color)));
+        used += n;
+    }
+    flush(&mut cur, &mut first);
+}
+
+fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
+    items.iter().map(|i| (i.clone(), color)).collect()
+}
+
+fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
+    let Some(row) = app.current() else { return Text::from(Span::styled("nothing matches", Style::new().fg(DIM))) };
+    let installed = data.installed.iter().find(|p| p.name == row.name);
+    let sp = data.winner.get(&row.name).map(|&i| &data.repo[i]);
+    let mut lines: Vec<Line> = vec![];
+    let title_repo = installed.map(|p| p.repo.clone()).filter(|r| !r.is_empty()).or_else(|| sp.map(|s| s.repo.clone())).unwrap_or_default();
+    let version = installed.map(|p| p.version.clone()).or_else(|| sp.map(|s| s.pkg.version.clone())).unwrap_or_default();
+    lines.push(Line::from(vec![
+        Span::styled(row.name.clone(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        Span::styled(version, Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
+        Span::raw(" "),
+        Span::styled(title_repo.clone(), Style::new().fg(if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
+    ]));
+    let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).unwrap_or_default();
+    lines.push(Line::styled(desc, Style::new().fg(SNOW)));
+    lines.push(Line::raw(""));
+    let g = Graph::new(&data.installed);
+    match installed {
+        Some(p) => {
+            lines.push(kv_line("status", vec![Span::styled("● installed", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)), Span::styled(if p.explicit { "  explicitly" } else { "  as a dependency" }, Style::new().fg(DIM))]));
+            if let Some(n) = data.notes.get(&p.name) {
+                lines.push(kv_line("note", vec![Span::styled(n.clone(), Style::new().fg(GREEN))]));
+            }
+            if let Some(s) = sp
+                && s.pkg.version != p.version
+            {
+                lines.push(kv_line("repo has", vec![Span::styled(format!("{} ({})", s.pkg.version, s.repo), Style::new().fg(YELLOW))]));
+            }
+            lines.push(kv_line("size", vec![Span::raw(crate::ui::human(p.size.max(0) as u64))]));
+            lines.push(kv_line("url", vec![Span::styled(p.url.clone(), Style::new().fg(BLUE))]));
+            kv_words(&mut lines, "depends on", plain(&p.depends, SNOW), width);
+            let needed: Vec<String> = g.needed_by(&p.name).iter().map(|s| s.to_string()).collect();
+            kv_words(&mut lines, "needed by", plain(&needed, FROST), width);
+            let chains = g.why(&p.name);
+            if !p.explicit && !chains.is_empty() {
+                let c = chains.iter().min_by_key(|c| c.len()).unwrap();
+                lines.push(kv_line("pulled in by", vec![Span::styled(c[..c.len() - 1].join(" → "), Style::new().fg(FROST))]));
+            }
+            let cfgs: Vec<String> = p.backup.iter().map(|(f, _)| format!("/{f}")).collect();
+            kv_words(&mut lines, "config", plain(&cfgs, SNOW), width);
+            lines.push(kv_line("packager", vec![Span::styled(p.packager.clone(), Style::new().fg(DIM))]));
+            let all = data.db.package(&p.name).ok().flatten().map(|p| p.files).unwrap_or_default();
+            let files: Vec<&String> = all.iter().filter(|f| !f.ends_with('/')).collect();
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!("files ({})", files.len()), Style::new().fg(DIM)));
+            for f in files.iter().take(60) {
+                lines.push(Line::styled(format!("  /{f}"), Style::new().fg(SNOW)));
+            }
+        }
+        None => match sp {
+            Some(s) => {
+                lines.push(kv_line("status", vec![Span::styled("○ not installed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
+                if data.cfg.is_upstream(&s.repo) {
+                    lines.push(kv_line("source", vec![Span::styled("upstream", Style::new().fg(YELLOW)), Span::styled("  forge adopts it once installed", Style::new().fg(DIM))]));
+                }
+                lines.push(kv_line("download", vec![Span::raw(crate::ui::human(s.csize))]));
+                lines.push(kv_line("size", vec![Span::raw(crate::ui::human(s.pkg.size.max(0) as u64))]));
+                lines.push(kv_line("url", vec![Span::styled(s.pkg.url.clone(), Style::new().fg(BLUE))]));
+                let deps: Vec<(String, Color)> = s.pkg.depends.iter().map(|d| (d.clone(), if g.get(crate::pkginfo::parse_dep(d).name).is_some() { GREEN } else { YELLOW })).collect();
+                if !deps.is_empty() {
+                    kv_words(&mut lines, "depends on", deps, width);
+                    lines.push(kv_line("", vec![Span::styled("green: you have it · yellow: comes along", Style::new().fg(DIM))]));
+                }
+                if !s.pkg.optdepends.is_empty() {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled("optional", Style::new().fg(DIM)));
+                    for o in &s.pkg.optdepends {
+                        lines.push(Line::styled(format!("  {o}"), Style::new().fg(SNOW)));
+                    }
+                }
+                lines.push(kv_line("packager", vec![Span::styled(s.pkg.packager.clone(), Style::new().fg(DIM))]));
+            }
+            None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
+        },
+    }
+    Text::from(lines)
+}
+
+fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
+    let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(5), Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
+    f.render_widget(Paragraph::new(header(data)), top);
+
+    let mut tab_spans = vec![Span::raw(" ")];
+    for v in VIEWS {
+        let count = match v {
+            View::Updates if !data.updates.is_empty() => format!(" {}", data.updates.len()),
+            _ => String::new(),
+        };
+        let label = format!(" {}{count} ", v.title());
+        tab_spans.push(if v == app.view {
+            Span::styled(label, Style::new().fg(Color::Rgb(0x2e, 0x34, 0x40)).bg(FROST).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(label, Style::new().fg(DIM))
+        });
+        tab_spans.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(tab_spans)), tabs);
+
+    let [left, right] = Layout::horizontal([Constraint::Percentage(100 - app.preview_pct), Constraint::Percentage(app.preview_pct)]).areas(body);
+    let block = |title: String| Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(title, Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
+
+    let lb = block(format!(" {} ", app.view.title()));
+    let inner = lb.inner(left);
+    f.render_widget(lb, left);
+    let [qa, la] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    let count = format!("{}/{}{} ", app.shown.len(), app.rows.len(), if app.marked.is_empty() { String::new() } else { format!(" · {} marked", app.marked.len()) });
+    let qw = qa.width as usize;
+    let qline = Line::from(vec![
+        Span::styled(" › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
+        Span::styled(app.query.clone(), Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
+        Span::styled("▏", Style::new().fg(FROST)),
+        Span::raw(" ".repeat(qw.saturating_sub(4 + app.query.chars().count() + count.chars().count()))),
+        Span::styled(count, Style::new().fg(DIM)),
+    ]);
+    f.render_widget(Paragraph::new(vec![qline, Line::styled("─".repeat(qw), Style::new().fg(BORDER))]), qa);
+
+    let width = la.width as usize;
+    // Columns sized to what's on screen, the description gets what's left.
+    let visible = app.shown.iter().skip(app.state.offset()).take(la.height as usize);
+    let (mut nw, mut vw, mut ew) = (8, 6, 5);
+    for &i in visible {
+        let r = &app.rows[i];
+        nw = nw.max(r.name.chars().count());
+        vw = vw.max(r.version.chars().count());
+        ew = ew.max(r.extra.chars().count());
+    }
+    let room = width.saturating_sub(4 + 3);
+    let ew = ew.min(16);
+    let vw = vw.min(16).min(room / 4);
+    let nw = nw.min(room.saturating_sub(vw + ew).max(8)).min(32);
+    let fit = |s: &str, w: usize| -> String {
+        let n = s.chars().count();
+        if n > w { format!("{}…", s.chars().take(w.saturating_sub(1)).collect::<String>()) } else { format!("{s:<w$}") }
+    };
+    let items: Vec<ListItem> = app
+        .shown
+        .iter()
+        .map(|&i| {
+            let r = &app.rows[i];
+            let mark = if app.marked.contains(&r.name) { Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+            let dot = if r.installed { Span::styled("● ", Style::new().fg(GREEN)) } else { Span::styled("○ ", Style::new().fg(DIM)) };
+            let used = 4 + nw + 1 + vw + 1 + ew + 1;
+            let desc = fit(&r.desc, width.saturating_sub(used));
+            ListItem::new(Line::from(vec![
+                mark,
+                dot,
+                Span::styled(fit(&r.name, nw), Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(fit(&r.version, vw), Style::new().fg(DIM)),
+                Span::raw(" "),
+                Span::styled(fit(&r.extra, ew), Style::new().fg(r.extra_color)),
+                Span::raw(" "),
+                Span::styled(desc, Style::new().fg(DIM)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::new().bg(SELECT)).highlight_symbol("");
+    f.render_stateful_widget(list, la, &mut app.state);
+
+    let title = app.current().map(|r| format!(" {} ", r.name)).unwrap_or_else(|| " details ".into());
+    let rb = block(title);
+    let pw = rb.inner(right).width as usize;
+    f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
+
+    let keys = format!(" {} · type to filter · ←/→ views · PgUp/PgDn details · Alt+[ ] width · Esc quit", app.view.hint());
+    f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
+}
+
+/// Leave the TUI, run native with these arguments (through sudo when it
+/// changes the system), wait for Enter, come back.
+fn run_outside(args: &[String], sudo: bool) -> Result<()> {
+    ratatui::restore();
+    let exe = std::env::current_exe().unwrap_or_else(|_| "native".into());
+    let mut cmd = if sudo && !crate::running_as_root() {
+        let mut c = std::process::Command::new("sudo");
+        c.arg(exe);
+        c
+    } else {
+        std::process::Command::new(exe)
+    };
+    let status = cmd.args(args).status();
+    if let Err(e) = status {
+        eprintln!("native: {e}");
+    }
+    eprint!("\n{} press Enter to go back ", crate::ui::cb(crate::ui::FROST, "::"));
+    let mut s = String::new();
+    let _ = std::io::stdin().read_line(&mut s);
+    Ok(())
+}
+
+pub fn run(cli: &crate::Cli) -> Result<()> {
+    let mut data = Data::load(cli)?;
+    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: 45, preview_scroll: 0 };
+    if !data.updates.is_empty() {
+        app.view = View::Updates;
+    }
+    app.switch(app.view, &data);
+    // NATIVE_TUI_DUMP=WxH[:view[:query]] renders one frame as text, for checking the layout.
+    if let Ok(spec) = std::env::var("NATIVE_TUI_DUMP") {
+        let mut parts = spec.splitn(3, ':');
+        let (w, h) = parts.next().and_then(|d| d.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).unwrap_or((120, 40));
+        if let Some(v) = parts.next().and_then(|v| VIEWS.iter().find(|x| x.title().eq_ignore_ascii_case(v))) {
+            app.switch(*v, &data);
+        }
+        if let Some(q) = parts.next() {
+            app.query = q.to_string();
+            app.refilter();
+        }
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
+        t.draw(|f| draw(f, &mut app, &data))?;
+        let buf = t.backend().buffer();
+        for y in 0..h {
+            let line: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            println!("{}", line.trim_end());
+        }
+        return Ok(());
+    }
+    let mut term = ratatui::init();
+    let result = (|| -> Result<()> {
+        loop {
+            term.draw(|f| draw(f, &mut app, &data))?;
+            let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = event::read()? else { continue };
+            let ctrl = modifiers.contains(KeyModifiers::CONTROL);
+            let alt = modifiers.contains(KeyModifiers::ALT);
+            let mut action: Option<(Vec<String>, bool)> = None;
+            match code {
+                KeyCode::Char('c') if ctrl => return Ok(()),
+                KeyCode::Esc if app.query.is_empty() && app.marked.is_empty() => return Ok(()),
+                KeyCode::Esc => {
+                    app.query.clear();
+                    app.marked.clear();
+                    app.refilter();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    app.query.clear();
+                    app.refilter();
+                }
+                KeyCode::Char('[') if alt => app.preview_pct = (app.preview_pct + 10).min(80),
+                KeyCode::Char(']') if alt => app.preview_pct = app.preview_pct.saturating_sub(10).max(20),
+                KeyCode::Char('d') if ctrl && app.view == View::Remove => {
+                    if let Some(r) = app.current() {
+                        action = Some((vec!["downgrade".into(), r.name.clone()], true));
+                    }
+                }
+                KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec!["undo".into()], true)),
+                KeyCode::Char(c) if !ctrl && !alt => {
+                    app.query.push(c);
+                    app.refilter();
+                }
+                KeyCode::Backspace => {
+                    app.query.pop();
+                    app.refilter();
+                }
+                KeyCode::Down => app.step(1),
+                KeyCode::Up => app.step(-1),
+                KeyCode::PageDown if ctrl => app.step(20),
+                KeyCode::PageUp if ctrl => app.step(-20),
+                KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_add(10),
+                KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_sub(10),
+                KeyCode::Home => app.state.select(if app.shown.is_empty() { None } else { Some(0) }),
+                KeyCode::End => app.state.select(app.shown.len().checked_sub(1)),
+                KeyCode::Right | KeyCode::Left => {
+                    let i = VIEWS.iter().position(|v| *v == app.view).unwrap_or(0) as isize;
+                    let n = VIEWS.len() as isize;
+                    let next = if code == KeyCode::Right { (i + 1) % n } else { (i - 1 + n) % n };
+                    app.switch(VIEWS[next as usize], &data);
+                }
+                KeyCode::Tab => {
+                    if app.view != View::Updates
+                        && app.view != View::History
+                        && let Some(r) = app.current()
+                    {
+                        let name = r.name.clone();
+                        if !app.marked.remove(&name) {
+                            app.marked.insert(name);
+                        }
+                        app.step(1);
+                    }
+                }
+                KeyCode::Enter => {
+                    let t = app.targets();
+                    action = match app.view {
+                        View::Install if !t.is_empty() => Some(([vec!["install".to_string()], t].concat(), true)),
+                        View::Remove | View::Orphans if !t.is_empty() => Some(([vec!["remove".to_string()], t].concat(), true)),
+                        View::Updates if !data.updates.is_empty() => Some((vec!["update".into()], true)),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+            if let Some((args, sudo)) = action {
+                run_outside(&args, sudo)?;
+                term = ratatui::init();
+                data = Data::load(cli)?;
+                let view = app.view;
+                app.switch(view, &data);
+            }
+        }
+    })();
+    ratatui::restore();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::score;
+
+    #[test]
+    fn closer_names_score_better() {
+        let s = |n| score(n, "firefox");
+        assert!(s("firefox") < s("firefoxpwa"));
+        assert_eq!(s("firefoxpwa"), s("firefox-esr"));
+        assert!(s("firefox-esr") < s("librewolf-firefox"));
+        assert!(s("librewolf-firefox") < s("fiorefox"));
+        assert_eq!(score("thunderbird", "firefox"), None);
+        assert_eq!(score("anything", ""), Some(0));
+    }
+}
