@@ -203,6 +203,9 @@ fn main() {
     // `native list | head` ends quietly; a commit holds SIGPIPE itself.
     // SAFETY: restoring the default disposition.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    // As pacman: files and directories native creates aren't shaped by the caller's umask.
+    // SAFETY: umask has no failure mode.
+    unsafe { libc::umask(0o022) };
     if let Err(e) = run(Cli::parse()) {
         eprintln!("native: {e:#}");
         std::process::exit(1);
