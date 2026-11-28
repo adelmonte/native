@@ -246,18 +246,20 @@ everything still comes through forge.
 
 ## Switch-over checklist
 
-1. Every installed package comes from forge (today 609 of 612; the rest are
-   init-sv, init-sv-init and idle-daemon, waiting on their forge packaging).
+1. Every installed package comes from the forge repo (or is a local build
+   that's about to be).
 2. forge's public key in /etc/native/keys/forge.gpg.
 3. `native import-pacman-conf > /etc/native.toml`, reviewed.
 4. `native sync` (database taken from pacman's), then
    `native update --dry-run` matches `checkupdates`.
-5. Rehearsal: copy the root filesystem, `native --root <copy> update` and
-   install/remove a few packages there; `pacman --root <copy> -Qkk` clean.
+5. Rehearsals in a copy of the root filesystem (contrib/rehearse.sh):
+   update; install, reinstall and remove; every package reinstalled by
+   native with `pacman -Qkk` clean; native killed mid-transaction and
+   recovering; undo and downgrade; the copy booted in a VM.
 6. Backup of /var/lib/pacman, /etc and /var/lib/native.
-7. The `update` fish function calls `native update`; yay goes.
-8. pacman stays installed (its database is kept valid) as the fallback until
-   nothing reads it.
+7. Scripts that call pacman or yay moved over; yay removed.
+8. pacman stays installed (native keeps its database valid) as the
+   fallback until nothing reads it.
 
 ## Phases
 

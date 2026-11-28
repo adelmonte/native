@@ -78,6 +78,11 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
+    /// Search the repos by name and description
+    Search {
+        #[arg(required = true)]
+        terms: Vec<String>,
+    },
     /// Reverse the last transaction, using the cached package files
     Undo {
         #[command(flatten)]
@@ -246,6 +251,33 @@ fn run(mut cli: Cli) -> Result<()> {
             })?;
             if done {
                 hold_after(&cli, std::slice::from_ref(package), "downgraded")?;
+            }
+            Ok(())
+        }
+        Cmd::Search { ref terms } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let repo = fetch::cached(&cfg, &cli.root)?;
+            let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
+                Ok(db) => db.packages()?.into_iter().map(|p| (p.name, p.version)).collect(),
+                Err(_) => Default::default(),
+            };
+            let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+            let mut hits: Vec<&syncdb::SyncPkg> = repo
+                .iter()
+                .filter(|sp| {
+                    let hay = format!("{} {}", sp.pkg.name, sp.pkg.description).to_lowercase();
+                    terms.iter().all(|t| hay.contains(t.as_str()))
+                })
+                .collect();
+            // Name matches first, then alphabetical.
+            hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
+            for sp in hits {
+                let mark = match installed.get(&sp.pkg.name) {
+                    Some(v) if v == &sp.pkg.version => " [installed]".to_string(),
+                    Some(v) => format!(" [installed {v}]"),
+                    None => String::new(),
+                };
+                println!("{}/{} {}{mark}\n    {}", sp.repo, sp.pkg.name, sp.pkg.version, sp.pkg.description);
             }
             Ok(())
         }
