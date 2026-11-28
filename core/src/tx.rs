@@ -982,7 +982,7 @@ mod tests {
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
         let db = Db::open_rw(&root.join("var/lib/native/native.db")).unwrap();
-        Env { dir, root, cfg: Config { verify: false, ..Default::default() }, db }
+        Env { dir, root, cfg: Config { verify: false, pacman_compat: true, ..Default::default() }, db }
     }
 
     fn sp(path: &Path) -> SyncPkg {

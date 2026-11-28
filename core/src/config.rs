@@ -26,7 +26,7 @@ pub struct Upstream {
 pub struct Config {
     pub repos: Vec<Repo>,
     pub upstream: Vec<Upstream>,
-    /// Keys the upstream repos sign with: pacman's keyring.
+    /// Keys the upstream repos sign with (native-keyring installs it).
     pub upstream_keyring: PathBuf,
     /// Downloaded packages.
     pub cache_dir: PathBuf,
@@ -62,15 +62,15 @@ impl Default for Config {
         Config {
             repos: vec![],
             upstream: vec![],
-            upstream_keyring: "/etc/pacman.d/gnupg/pubring.gpg".into(),
+            upstream_keyring: "/etc/native/keys/upstream.gpg".into(),
             cache_dir: "/var/cache/native/pkg".into(),
             repo_dir: "/var/cache/native/repos".into(),
             keyring: "/etc/native/keys/forge.gpg".into(),
             verify: true,
-            hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/native/hooks", "/etc/pacman.d/hooks", "/etc/native/hooks"]
+            hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/native/hooks", "/etc/native/hooks"]
                 .map(PathBuf::from)
                 .to_vec(),
-            pacman_compat: true,
+            pacman_compat: false,
             hold: vec![],
             protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
             skip: vec![],

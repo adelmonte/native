@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn every_hook_on_this_machine_parses() {
-        for dir in ["/usr/share/libalpm/hooks", "/etc/pacman.d/hooks"] {
+        for dir in ["/usr/share/libalpm/hooks", "/etc/native/hooks"] {
             let Ok(rd) = std::fs::read_dir(dir) else { continue };
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().to_string();
