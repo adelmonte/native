@@ -1,0 +1,12 @@
+# Keep spm's database in step with pacman until spm does the installing itself.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Updating the spm database...
+When = PostTransaction
+Exec = /usr/bin/spm sync --quiet
