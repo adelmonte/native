@@ -9,6 +9,7 @@ pub struct PacmanConf {
     pub ignore_pkg: Vec<String>,
     pub no_extract: Vec<String>,
     pub no_upgrade: Vec<String>,
+    pub parallel_downloads: Option<i64>,
     /// Repos with a direct Server line, in order.
     pub servers: Vec<(String, String)>,
     /// Repos that come from a mirrorlist (Include): not install sources for native.
@@ -41,6 +42,7 @@ pub fn parse(text: &str) -> PacmanConf {
                 "IgnorePkg" => c.ignore_pkg.extend(words()),
                 "NoExtract" => c.no_extract.extend(paths()),
                 "NoUpgrade" => c.no_upgrade.extend(paths()),
+                "ParallelDownloads" => c.parallel_downloads = value.parse().ok(),
                 _ => {}
             }
         } else if !section.is_empty() {
@@ -74,6 +76,9 @@ pub fn to_native(c: &PacmanConf) -> Result<String> {
     t.insert("hold".into(), arr(&c.ignore_pkg));
     t.insert("skip".into(), arr(&c.no_extract));
     t.insert("keep".into(), arr(&c.no_upgrade));
+    if let Some(n) = c.parallel_downloads {
+        t.insert("downloads".into(), toml::Value::Integer(n.clamp(1, 64)));
+    }
     let repos: Vec<toml::Value> = c
         .servers
         .iter()

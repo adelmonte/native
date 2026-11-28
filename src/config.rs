@@ -39,6 +39,8 @@ pub struct Config {
     /// Paths that stay yours once they exist: never replaced by an upgrade.
     /// The package's version goes to /usr/share/defaults.
     pub keep: Vec<String>,
+    /// Packages downloaded at once.
+    pub downloads: usize,
 }
 
 impl Default for Config {
@@ -57,6 +59,7 @@ impl Default for Config {
             protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
             skip: vec![],
             keep: vec![],
+            downloads: 8,
         }
     }
 }

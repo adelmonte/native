@@ -228,7 +228,7 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
 | `SigLevel` | (none) | Always required: forge signs everything. |
 | `Architecture`, `DBPath`, `CacheDir`, `LogFile`, `Include` | (none) | forge decides the architecture; paths are fixed. |
 | `Color`, `VerbosePkgLists`, `CheckSpace`, `ILoveCandy` | (none) | Color when on a terminal; plans always list versions. |
-| `ParallelDownloads` | `downloads` | Not yet. |
+| `ParallelDownloads` | `downloads` | At most 64; default 8. |
 
 ## TUI
 

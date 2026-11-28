@@ -150,6 +150,24 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
     complete(&ctx, plan)
 }
 
+/// Put exact packages back (older versions, usually from the cache) and
+/// remove others: what undo and downgrade do. Still completed and checked
+/// like any plan.
+pub fn revert(installed: &[Package], repo: &[SyncPkg], installs: Vec<(SyncPkg, bool)>, removes: &[String]) -> Result<Plan> {
+    let ctx = Ctx::new(installed, repo);
+    let mut plan = Plan::default();
+    for name in removes {
+        if let Some(p) = ctx.installed.get(name.as_str()) {
+            plan.remove.push(Remove { name: p.name.clone(), version: p.version.clone(), why: "undo".into() });
+        }
+    }
+    for (sp, explicit) in installs {
+        let old = ctx.installed.get(sp.pkg.name.as_str()).map(|p| p.version.clone());
+        plan.install.push(Install { sp, explicit, old, why: Why::Requested });
+    }
+    complete(&ctx, plan)
+}
+
 /// Remove `targets` and the dependencies only they needed. With `cascade`,
 /// also remove what depends on the targets.
 pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: bool, protect: &[String]) -> Result<Plan> {

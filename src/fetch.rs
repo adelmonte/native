@@ -12,7 +12,7 @@ use std::process::Command;
 /// Fetch `url` to `dest` (via a temporary file, so a failed download never
 /// leaves a partial file under the real name).
 fn download(url: &str, dest: &Path) -> Result<()> {
-    let tmp = dest.with_extension("part");
+    let tmp = PathBuf::from(format!("{}.part", dest.display()));
     if let Some(path) = url.strip_prefix("file://") {
         std::fs::copy(path, &tmp).with_context(|| format!("copying {path}"))?;
     } else {
@@ -108,4 +108,51 @@ pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
         verify_sig(cfg, root, &file, &sig)?;
     }
     Ok(file)
+}
+
+/// A package file in a cache directory.
+#[derive(Debug, Clone)]
+pub struct Cached {
+    pub name: String,
+    pub version: String,
+    pub path: PathBuf,
+}
+
+/// Split "name-ver-rel-arch.pkg.tar.zst" into name and "ver-rel".
+pub fn parse_filename(file: &str) -> Option<(String, String)> {
+    let stem = [".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"].iter().find_map(|ext| file.strip_suffix(ext))?;
+    let mut parts = stem.rsplitn(4, '-');
+    let _arch = parts.next()?;
+    let rel = parts.next()?;
+    let ver = parts.next()?;
+    let name = parts.next()?;
+    Some((name.to_string(), format!("{ver}-{rel}")))
+}
+
+/// Every package file in native's cache, and pacman's (for versions
+/// downloaded before the switch).
+pub fn cache_index(cfg: &Config, root: &Path) -> Vec<Cached> {
+    let mut out = vec![];
+    for dir in [in_root(root, &cfg.cache_dir), in_root(root, Path::new("/var/cache/pacman/pkg"))] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let file = e.file_name().to_string_lossy().to_string();
+            if let Some((name, version)) = parse_filename(&file) {
+                out.push(Cached { name, version, path: e.path() });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filenames() {
+        assert_eq!(parse_filename("libgit2-1:1.9.7-3-x86_64.pkg.tar.zst"), Some(("libgit2".into(), "1:1.9.7-3".into())));
+        assert_eq!(parse_filename("sdrpp-brown-git-v1.17.r689.c4535db9-1-x86_64.pkg.tar.zst"), Some(("sdrpp-brown-git".into(), "v1.17.r689.c4535db9-1".into())));
+        assert_eq!(parse_filename("x.pkg.tar.zst.sig"), None);
+    }
 }

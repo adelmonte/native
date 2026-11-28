@@ -24,6 +24,8 @@ pub struct Options {
     /// Run install scripts and hooks. Off only in tests, where they'd act on
     /// the host instead of the test root.
     pub run_scripts: bool,
+    /// What was asked for, recorded with the transaction.
+    pub command: String,
 }
 
 /// What the transaction wants you to know afterwards.
@@ -106,13 +108,24 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
 
     let leaving: BTreeSet<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
     let upgrading: BTreeSet<&str> = plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect();
-    check_conflicts(root, db, &pkgs, &leaving, &upgrading, &cfg.skip)?;
+    // After an interrupted transaction its packages may have files on disk
+    // that no record owns yet; those may be written again.
+    let recovering: BTreeSet<String> = match db.interrupted()? {
+        Some(t) => {
+            eprintln!("note: transaction {} ({}) was interrupted; finishing what it left", t.id, t.command);
+            t.planned.into_iter().collect()
+        }
+        None => BTreeSet::new(),
+    };
+    check_conflicts(root, db, &pkgs, &leaving, &upgrading, &cfg.skip, &recovering)?;
 
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
     // That hook mirrors pacman's transactions; native records its own.
     hook_list.retain(|h| h.name != "native-sync.hook");
     hooks::run(&hook_list, true, &changes, root)?;
+    let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
+    db.begin_tx(&opts.command, &planned)?;
 
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     for r in removal_order(db, plan)? {
@@ -123,7 +136,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
         let owners = db.file_owners()?;
         remove_files(root, &old, &BTreeSet::new(), &owners, &mut outcome)?;
-        db.record_remove(&old.name, &old.version)?;
+        db.record_remove(&old.name, &old.version, old.explicit)?;
         if cfg.pacman_compat {
             pacman::remove_local(&pacman_db, &old.name)?;
         }
@@ -192,6 +205,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
     }
 
+    db.finish_tx()?;
     hooks::run(&hook_list, false, &changes, root)?;
     Ok(outcome)
 }
@@ -262,7 +276,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
 
 /// Stop before any change if a new file would overwrite one that belongs to
 /// another package, or an unowned file already on disk.
-fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String]) -> Result<()> {
+fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String], recovering: &BTreeSet<String>) -> Result<()> {
     let owners = db.file_owners()?;
     let mut claimed: HashMap<&str, &str> = HashMap::new();
     let mut problems = vec![];
@@ -290,7 +304,7 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
                 Some(owner) if upgrading.contains(owner.as_str()) => {}
                 Some(owner) => problems.push(format!("{name}: /{} belongs to {owner}", e.path)),
                 None => {
-                    if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) {
+                    if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) && !recovering.contains(name) {
                         problems.push(format!("{name}: /{} exists and isn't owned by any package", e.path));
                     }
                 }
@@ -565,7 +579,7 @@ mod tests {
 
     fn apply(e: &mut Env, plan: &Plan, pkgs: &[&Path]) -> Outcome {
         let files: HashMap<String, PathBuf> = pkgs.iter().map(|p| (PkgFile::read(p).unwrap().info.name, p.to_path_buf())).collect();
-        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false }).unwrap()
+        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into() }).unwrap()
     }
 
     #[test]
@@ -662,12 +676,38 @@ mod tests {
         for (p, msg) in [(&b, "belongs to a"), (&c, "isn't owned by any package")] {
             let plan = resolve::install(&installed, &[sp(p)], &[sp(p).pkg.name]).unwrap();
             let files: HashMap<String, PathBuf> = [(sp(p).pkg.name, p.to_path_buf())].into();
-            let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false }).unwrap_err().to_string();
+            let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "test".into() }).unwrap_err().to_string();
             assert!(err.contains(msg), "{err}");
         }
         assert!(!e.root.join("usr/bin/b").exists(), "nothing of b was written");
         assert_eq!(std::fs::read(e.root.join("usr/bin/tool")).unwrap(), b"a");
         assert!(!e.root.join("var/lib/native/lock").exists(), "lock released after a failure");
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn interrupted_transaction_is_finished_by_the_next() {
+        let mut e = env("crash");
+        let p = make_pkg(&e.dir, "pkgname = p\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/p", Some(b"p")), ("usr/bin/q", Some(b"q"))]);
+        // A transaction for p started, wrote one file, and the power went.
+        e.db.begin_tx("install p", &["p".into()]).unwrap();
+        std::fs::create_dir_all(e.root.join("usr/bin")).unwrap();
+        std::fs::write(e.root.join("usr/bin/p"), b"half").unwrap();
+        let mut fresh = Db::open_rw(&e.root.join("var/lib/native/native.db")).unwrap();
+        assert!(fresh.interrupted().unwrap().is_some());
+        let plan = resolve::install(&[], &[sp(&p)], &["p".into()]).unwrap();
+        let files: HashMap<String, PathBuf> = [("p".to_string(), p.clone())].into();
+        commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install p".into() }).unwrap();
+        assert_eq!(std::fs::read(e.root.join("usr/bin/p")).unwrap(), b"p");
+        assert!(fresh.interrupted().unwrap().is_none());
+        let t = fresh.last_tx().unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.changes.len()), ("done", 1));
+        // A stray file with no interrupted transaction behind it is still a conflict.
+        std::fs::write(e.root.join("usr/bin/stray"), b"x").unwrap();
+        let s = make_pkg(&e.dir, "pkgname = s\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"s"))]);
+        let plan = resolve::install(&fresh.packages().unwrap(), &[sp(&s)], &["s".into()]).unwrap();
+        let files: HashMap<String, PathBuf> = [("s".to_string(), s.clone())].into();
+        assert!(commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install s".into() }).is_err());
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

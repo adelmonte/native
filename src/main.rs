@@ -17,6 +17,7 @@ use clap::{Parser, Subcommand};
 use db::Db;
 use graph::Graph;
 use config::{Config, in_root};
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +50,7 @@ enum Cmd {
         #[arg(long, default_value = "/var/log/pacman.log")]
         log: PathBuf,
     },
-    /// Install packages (and what they need) from the repos
+    /// Install packages (and what they need) from the repos, or package files from disk
     Install {
         #[arg(required = true)]
         packages: Vec<String>,
@@ -76,6 +77,35 @@ enum Cmd {
         no_refresh: bool,
         #[command(flatten)]
         tx: TxArgs,
+    },
+    /// Reverse the last transaction, using the cached package files
+    Undo {
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Go back to an older cached version of a package, and hold it there
+    Downgrade {
+        package: String,
+        /// The version; leave out for the newest older one
+        version: Option<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Keep a package at its version through updates; no package lists the holds
+    Hold {
+        package: Option<String>,
+        /// Why, for later
+        reason: Vec<String>,
+    },
+    /// Let a held package update again
+    Unhold { package: String },
+    /// Remove cached package files, keeping installed versions and a few older ones
+    Clean {
+        /// Older versions to keep for each package (what undo and downgrade use)
+        #[arg(long, default_value_t = 2)]
+        keep: usize,
+        #[arg(short = 'n', long)]
+        dry_run: bool,
     },
     /// Print /etc/pacman.conf converted to native.toml
     ImportPacmanConf {
@@ -125,6 +155,9 @@ enum Cmd {
     },
 }
 
+/// The repo name for package files installed from disk.
+const LOCAL: &str = "local";
+
 #[derive(clap::Args)]
 struct TxArgs {
     /// Show the plan and stop
@@ -146,15 +179,98 @@ fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     match cli.cmd {
-        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, |cfg, installed| {
-            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
-            resolve::install(installed, &repo, packages)
-        }),
-        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |cfg, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)),
-        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, installed| {
+        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, |cfg, _db, installed| {
+            // Package files given on the command line come first, so they win over
+            // the repo's version; their dependencies come from the repos.
+            let mut repo = vec![];
+            let mut names = vec![];
+            for t in packages {
+                let path = Path::new(t);
+                if t.contains(".pkg.tar") && path.is_file() {
+                    let path = std::fs::canonicalize(path)?;
+                    let pf = pkgfile::PkgFile::read(&path)?;
+                    names.push(pf.info.name.clone());
+                    let csize = path.metadata()?.len();
+                    repo.push(syncdb::SyncPkg { repo: LOCAL.into(), filename: path.to_string_lossy().into(), csize, sha256: String::new(), pkg: pf.info });
+                } else {
+                    names.push(t.clone());
+                }
+            }
+            match fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root)) {
+                Ok(r) => repo.extend(r),
+                Err(e) if names.len() > repo.len() => return Err(e),
+                Err(_) => {}
+            }
+            resolve::install(installed, &repo, &names)
+        })
+        .map(drop),
+        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |cfg, _db, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)).map(drop),
+        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, db, installed| {
             let repo = if no_refresh { fetch::cached(cfg, &cli.root)? } else { fetch::refresh(cfg, &cli.root)? };
-            resolve::update(installed, &repo, &cfg.hold)
-        }),
+            let mut hold = cfg.hold.clone();
+            hold.extend(db.holds()?.into_keys());
+            resolve::update(installed, &repo, &hold)
+        })
+        .map(drop),
+        Cmd::Undo { ref tx } => {
+            let mut to_hold = vec![];
+            let done = transact(&cli, tx, |cfg, db, installed| {
+                let (plan, hold) = undo_plan(cfg, &cli.root, db, installed)?;
+                to_hold = hold;
+                Ok(plan)
+            })?;
+            if done {
+                hold_after(&cli, &to_hold, "put back by undo")?;
+            }
+            Ok(())
+        }
+        Cmd::Downgrade { ref package, ref version, ref tx } => {
+            let done = transact(&cli, tx, |cfg, _db, installed| {
+                let Some(cur) = installed.iter().find(|p| &p.name == package) else { bail!("{package} is not installed") };
+                let mut older: Vec<fetch::Cached> = fetch::cache_index(cfg, &cli.root)
+                    .into_iter()
+                    .filter(|c| &c.name == package && version::vercmp(&c.version, &cur.version).is_lt())
+                    .collect();
+                older.sort_by(|a, b| version::vercmp(&b.version, &a.version));
+                older.dedup_by(|a, b| a.version == b.version);
+                let pick = match version {
+                    Some(v) => older.iter().find(|c| &c.version == v),
+                    None => older.first(),
+                };
+                let Some(pick) = pick else {
+                    let have: Vec<&str> = older.iter().map(|c| c.version.as_str()).collect();
+                    bail!("no cached {package} {}; cached older versions: {}", version.as_deref().unwrap_or("older than the installed one"), if have.is_empty() { "none".into() } else { have.join(", ") });
+                };
+                let repo = fetch::cached(cfg, &cli.root).unwrap_or_default();
+                resolve::revert(installed, &repo, vec![(local_sp(&pick.path)?, cur.explicit)], &[])
+            })?;
+            if done {
+                hold_after(&cli, std::slice::from_ref(package), "downgraded")?;
+            }
+            Ok(())
+        }
+        Cmd::Hold { ref package, ref reason } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            match package {
+                Some(p) => Db::open_rw(&cli.db)?.hold(p, &reason.join(" ")),
+                None => {
+                    for h in &cfg.hold {
+                        println!("{h}  (native.toml)");
+                    }
+                    for (p, r) in Db::open(&cli.db)?.holds()? {
+                        println!("{p}{}", if r.is_empty() { String::new() } else { format!("  {r}") });
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Cmd::Unhold { ref package } => {
+            if !Db::open_rw(&cli.db)?.unhold(package)? {
+                println!("{package} wasn't held (holds in native.toml stay until you edit it)");
+            }
+            Ok(())
+        }
+        Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
         Cmd::ImportPacmanConf { ref path } => {
             let text = std::fs::read_to_string(in_root(&cli.root, path))?;
             print!("{}", pacconf::to_native(&pacconf::parse(&text))?);
@@ -343,7 +459,7 @@ fn run(mut cli: Cli) -> Result<()> {
 }
 
 /// Plan with `make_plan`, show the plan, ask, download, and commit.
-fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<()> {
+fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
     let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
     if !args.dry_run && !running_as_root() && cli.root == Path::new("/") {
         bail!("changing the system needs root");
@@ -354,14 +470,14 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo:
         db.sync(&pacman::read_local(&cli.pacman_db)?, "pacman")?;
     }
     let installed = if args.dry_run && cfg.pacman_compat && cli.pacman_db.is_dir() { pacman::read_local(&cli.pacman_db)? } else { db.packages()? };
-    let plan = make_plan(&cfg, &installed)?;
+    let plan = make_plan(&cfg, &db, &installed)?;
     if plan.is_empty() {
         println!("nothing to do");
-        return Ok(());
+        return Ok(false);
     }
     print_plan(&plan);
     if args.dry_run {
-        return Ok(());
+        return Ok(false);
     }
     if !args.yes && std::io::stdin().is_terminal() {
         eprint!("go ahead? [Y/n] ");
@@ -371,17 +487,160 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo:
             bail!("stopped; nothing was changed");
         }
     }
-    let mut files = std::collections::HashMap::new();
-    for i in &plan.install {
-        files.insert(i.sp.pkg.name.clone(), fetch::package(&cfg, &cli.root, &i.sp)?);
-    }
-    let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true })?;
+    let files = download_all(&cfg, &cli.root, &plan)?;
+    let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true, command: std::env::args().skip(1).collect::<Vec<_>>().join(" ") })?;
     for c in &out.kept_configs {
         println!("kept your {c}; the new default is /{}{c}  (native diff shows the change)", tx::DEFAULTS);
     }
     for c in &out.saved_configs {
         println!("your changed config was kept as {c}");
     }
+    Ok(true)
+}
+
+/// Fetch every package in the plan, `cfg.downloads` at a time.
+fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan) -> Result<std::collections::HashMap<String, PathBuf>> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let queue: Vec<&syncdb::SyncPkg> = plan.install.iter().map(|i| &i.sp).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let results = Mutex::new(std::collections::HashMap::new());
+    let errors = Mutex::new(vec![]);
+    let tty = std::io::stderr().is_terminal();
+    std::thread::scope(|s| {
+        for _ in 0..cfg.downloads.clamp(1, 64) {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(sp) = queue.get(i) else { break };
+                    let r = if sp.repo == LOCAL { Ok(PathBuf::from(&sp.filename)) } else { fetch::package(cfg, root, sp) };
+                    match r {
+                        Ok(p) => {
+                            results.lock().unwrap().insert(sp.pkg.name.clone(), p);
+                        }
+                        Err(e) => errors.lock().unwrap().push(format!("{}: {e:#}", sp.pkg.name)),
+                    }
+                    let n = done.fetch_add(1, Ordering::SeqCst) + 1;
+                    if tty {
+                        eprint!("\rdownloading {n}/{}", queue.len());
+                    }
+                }
+            });
+        }
+    });
+    if tty && !queue.is_empty() {
+        eprintln!();
+    }
+    let errors = errors.into_inner().unwrap();
+    if !errors.is_empty() {
+        bail!("downloads failed, nothing was changed:\n  {}", errors.join("\n  "));
+    }
+    Ok(results.into_inner().unwrap())
+}
+
+/// A package file on disk, as something a plan can install.
+fn local_sp(path: &Path) -> Result<syncdb::SyncPkg> {
+    let pf = pkgfile::PkgFile::read(path)?;
+    Ok(syncdb::SyncPkg { repo: LOCAL.into(), filename: path.to_string_lossy().into(), csize: path.metadata()?.len(), sha256: String::new(), pkg: pf.info })
+}
+
+/// The plan that reverses the last transaction, and the packages it takes
+/// back to older versions (to hold, so the next update doesn't redo it).
+fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package]) -> Result<(resolve::Plan, Vec<String>)> {
+    let Some(t) = db.last_tx()? else { bail!("native hasn't made any changes yet") };
+    println!("undoing transaction {} ({}){}", t.id, t.command, if t.status == "done" { String::new() } else { format!(", which was {}", t.status) });
+    let index = fetch::cache_index(cfg, root);
+    let find = |name: &str, ver: &str| index.iter().find(|c| c.name == name && c.version == ver).map(|c| c.path.clone());
+    let mut installs = vec![];
+    let mut removes = vec![];
+    let mut hold = vec![];
+    let mut missing = vec![];
+    let mut skipped = vec![];
+    for (action, pkg, old, _new, explicit) in t.changes.iter().rev() {
+        let old = old.as_deref().unwrap_or("");
+        match action.as_str() {
+            "installed" => removes.push(pkg.clone()),
+            "removed" | "upgraded" | "downgraded" => match find(pkg, old) {
+                Some(path) => {
+                    let explicit = installed.iter().find(|p| &p.name == pkg).map(|p| p.explicit).unwrap_or(*explicit);
+                    installs.push((local_sp(&path)?, explicit));
+                    if action != "removed" {
+                        hold.push(pkg.clone());
+                    }
+                }
+                None => missing.push(format!("{pkg} {old}")),
+            },
+            _ => skipped.push(pkg.clone()),
+        }
+    }
+    if !missing.is_empty() {
+        bail!("can't undo: these versions aren't cached any more: {}", missing.join(", "));
+    }
+    if !skipped.is_empty() {
+        println!("(reinstalls can't be undone, the same version is all there is: {})", skipped.join(", "));
+    }
+    let repo = fetch::cached(cfg, root).unwrap_or_default();
+    Ok((resolve::revert(installed, &repo, installs, &removes)?, hold))
+}
+
+fn hold_after(cli: &Cli, packages: &[String], why: &str) -> Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let mut db = Db::open_rw(&cli.db)?;
+    for p in packages {
+        db.hold(p, why)?;
+    }
+    println!("held so updates leave them: {}  (native unhold <name> when you're ready)", packages.join(" "));
+    Ok(())
+}
+
+/// Remove cached package files: never an installed version, and `keep`
+/// older versions of each package stay for undo and downgrade.
+fn clean(cli: &Cli, keep: usize, dry_run: bool) -> Result<()> {
+    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
+        Ok(db) => db.packages()?.into_iter().map(|p| (p.name, p.version)).collect(),
+        Err(_) => Default::default(),
+    };
+    let dir = in_root(&cli.root, &cfg.cache_dir);
+    let mut by_name: BTreeMap<String, Vec<fetch::Cached>> = BTreeMap::new();
+    let mut doomed: Vec<PathBuf> = vec![];
+    for c in fetch::cache_index(&cfg, &cli.root).into_iter().filter(|c| c.path.starts_with(&dir)) {
+        by_name.entry(c.name.clone()).or_default().push(c);
+    }
+    for (name, mut list) in by_name {
+        list.sort_by(|a, b| version::vercmp(&b.version, &a.version));
+        let current = installed.get(&name);
+        let mut older_kept = 0;
+        for c in list {
+            if Some(&c.version) == current {
+                continue;
+            }
+            // Versions newer than the installed one (not installed yet) stay too.
+            if current.is_some_and(|cur| version::vercmp(&c.version, cur).is_gt()) {
+                continue;
+            }
+            if older_kept < keep && current.is_some() {
+                older_kept += 1;
+                continue;
+            }
+            doomed.push(c.path);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        doomed.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "part")));
+    }
+    let mut freed = 0u64;
+    for p in &doomed {
+        freed += p.metadata().map(|m| m.len()).unwrap_or(0);
+        if !dry_run {
+            std::fs::remove_file(p)?;
+            let _ = std::fs::remove_file(format!("{}.sig", p.display()));
+        }
+    }
+    println!("{} {} files, {}", if dry_run { "would remove" } else { "removed" }, doomed.len(), human(freed as i64));
     Ok(())
 }
 

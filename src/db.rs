@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -63,7 +63,47 @@ CREATE TABLE history (
 CREATE INDEX history_package ON history(package);
 ";
 
+/// Each step from one schema version to the next, applied in order.
+const MIGRATIONS: &[(i64, &str)] = &[(
+    2,
+    "
+ALTER TABLE history ADD COLUMN tx INTEGER;
+-- For removals: whether it had been installed explicitly, so undo can restore that.
+ALTER TABLE history ADD COLUMN explicit INTEGER;
+-- One row per native transaction; 'running' left behind means it was interrupted.
+CREATE TABLE transactions (
+    id INTEGER PRIMARY KEY,
+    started INTEGER NOT NULL,
+    finished INTEGER,
+    status TEXT NOT NULL,
+    command TEXT NOT NULL,
+    planned TEXT NOT NULL
+);
+CREATE TABLE holds (
+    package TEXT PRIMARY KEY,
+    reason TEXT NOT NULL,
+    since INTEGER NOT NULL
+);
+",
+)];
+
+/// (action, package, old version, new version, was explicit)
+pub type Change = (String, String, Option<String>, Option<String>, bool);
+
+/// One native transaction and what it changed.
+#[derive(Debug)]
+pub struct TxRecord {
+    pub id: i64,
+    pub status: String,
+    pub command: String,
+    pub planned: Vec<String>,
+    /// In order.
+    pub changes: Vec<Change>,
+}
+
 pub struct Db {
+    /// The transaction being recorded, if any.
+    tx: Option<i64>,
     conn: Connection,
 }
 
@@ -105,7 +145,7 @@ impl Db {
             bail!("no native database at {} yet; run `sudo native sync` first", path.display());
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let db = Db { conn };
+        let db = Db { conn, tx: None };
         db.check_version()?;
         Ok(db)
     }
@@ -122,9 +162,19 @@ impl Db {
             conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'meta'", [], |r| r.get::<_, i64>(0))? > 0;
         if !has_meta {
             conn.execute_batch(SCHEMA)?;
-            conn.execute("INSERT INTO meta VALUES ('schema', ?1)", [SCHEMA_VERSION.to_string()])?;
+            conn.execute("INSERT INTO meta VALUES ('schema', '1')", [])?;
         }
-        let db = Db { conn };
+        let mut v: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get::<_, String>(0))?.parse().unwrap_or(0);
+        for (to, sql) in MIGRATIONS {
+            if v < *to {
+                let tx = conn.unchecked_transaction()?;
+                tx.execute_batch(sql)?;
+                tx.execute("UPDATE meta SET value = ?1 WHERE key = 'schema'", [to.to_string()])?;
+                tx.commit()?;
+                v = *to;
+            }
+        }
+        let db = Db { conn, tx: None };
         db.check_version()?;
         Ok(db)
     }
@@ -305,25 +355,80 @@ impl Db {
         tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
         insert_package(&tx, p)?;
         tx.execute(
-            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, ?2, ?3, ?4, ?5, 'native')",
-            params![now(), action, p.name, old_version, p.version],
+            "INSERT INTO history (time, action, package, old_version, new_version, source, tx, explicit) VALUES (?1, ?2, ?3, ?4, ?5, 'native', ?6, ?7)",
+            params![now(), action, p.name, old_version, p.version, self.tx, p.explicit],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn record_remove(&mut self, name: &str, version: &str) -> Result<()> {
+    pub fn record_remove(&mut self, name: &str, version: &str, explicit: bool) -> Result<()> {
+        let txid = self.tx;
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM packages WHERE name = ?1", [name])?;
         tx.execute(
-            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, 'removed', ?2, ?3, NULL, 'native')",
-            params![now(), name, version],
+            "INSERT INTO history (time, action, package, old_version, new_version, source, tx, explicit) VALUES (?1, 'removed', ?2, ?3, NULL, 'native', ?4, ?5)",
+            params![now(), name, version, txid, explicit],
         )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Every file path and the package that owns it.
+    /// Start recording a transaction. Any earlier one still marked running
+    /// was interrupted.
+    pub fn begin_tx(&mut self, command: &str, planned: &[String]) -> Result<()> {
+        self.conn.execute("UPDATE transactions SET status = 'interrupted' WHERE status = 'running'", [])?;
+        self.conn.execute(
+            "INSERT INTO transactions (started, status, command, planned) VALUES (?1, 'running', ?2, ?3)",
+            params![now(), command, planned.join(" ")],
+        )?;
+        self.tx = Some(self.conn.last_insert_rowid());
+        Ok(())
+    }
+
+    pub fn finish_tx(&mut self) -> Result<()> {
+        if let Some(id) = self.tx.take() {
+            self.conn.execute("UPDATE transactions SET status = 'done', finished = ?1 WHERE id = ?2", params![now(), id])?;
+        }
+        Ok(())
+    }
+
+    /// A transaction that started and never finished (power loss, a crash).
+    pub fn interrupted(&self) -> Result<Option<TxRecord>> {
+        let id: Option<i64> = self.conn.query_row("SELECT id FROM transactions WHERE status = 'running' ORDER BY id DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        id.map(|id| self.transaction(id)).transpose()
+    }
+
+    /// The most recent transaction, finished or not.
+    pub fn last_tx(&self) -> Result<Option<TxRecord>> {
+        let id: Option<i64> = self.conn.query_row("SELECT max(id) FROM transactions", [], |r| r.get(0))?;
+        id.map(|id| self.transaction(id)).transpose()
+    }
+
+    fn transaction(&self, id: i64) -> Result<TxRecord> {
+        let (status, command, planned): (String, String, String) =
+            self.conn.query_row("SELECT status, command, planned FROM transactions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut st = self.conn.prepare("SELECT action, package, old_version, new_version, coalesce(explicit, 1) FROM history WHERE tx = ?1 ORDER BY id")?;
+        let changes = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?;
+        Ok(TxRecord { id, status, command, planned: planned.split_whitespace().map(String::from).collect(), changes })
+    }
+
+    pub fn holds(&self) -> Result<BTreeMap<String, String>> {
+        let mut st = self.conn.prepare("SELECT package, reason FROM holds")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn hold(&mut self, package: &str, reason: &str) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO holds VALUES (?1, ?2, ?3)", params![package, reason, now()])?;
+        Ok(())
+    }
+
+    pub fn unhold(&mut self, package: &str) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM holds WHERE package = ?1", [package])? > 0)
+    }
+
     pub fn file_owners(&self) -> Result<std::collections::HashMap<String, String>> {
         let mut st = self.conn.prepare("SELECT path, package FROM files")?;
         Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
