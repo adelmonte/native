@@ -214,6 +214,51 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
   as "advisory" upstreams that forge diffs against and reports on, but never
   merges automatically.
 
+## Configuration: /etc/native.toml replaces pacman.conf
+
+`native import-pacman-conf` writes it from the current pacman.conf.
+
+| pacman.conf | native.toml | |
+|---|---|---|
+| `[repo]` + `Server` | `[[repos]]` name, server | Only forge. Artix, Arch and CachyOS stop being install sources; their recipes reach you as forge origins. No mirrorlists. |
+| `HoldPkg` | `protect` | Never removed without `--force`. Defaults: glibc, bash, native, init-sv. |
+| `IgnorePkg` | `hold` | Never upgraded. |
+| `NoExtract` | `skip` | Same globs, `!` to bring a path back, last match wins. A leading `/` is stripped (pacman silently never matches those, so three of today's Firefox rules don't work). |
+| `NoUpgrade` | `keep` | The package's version goes to /usr/share/defaults instead of a .pacnew. |
+| `SigLevel` | (none) | Always required: forge signs everything. |
+| `Architecture`, `DBPath`, `CacheDir`, `LogFile`, `Include` | (none) | forge decides the architecture; paths are fixed. |
+| `Color`, `VerbosePkgLists`, `CheckSpace`, `ILoveCandy` | (none) | Color when on a terminal; plans always list versions. |
+| `ParallelDownloads` | `downloads` | Not yet. |
+
+## TUI
+
+ratatui 0.30 and crossterm 0.29, like the other TUIs. Keeps the bash SPM's
+layout: a filterable list on the left with multi-select, a live preview on
+the right (Alt+[ and Alt+] resize it), the title in the border and key hints
+in the header. Screens: installed (with notes), updates, orphans, history,
+config files that differ from their defaults, hooks.
+
+Browsing for new packages searches forge's repo first, then Arch's repos and
+the AUR, read-only. Picking something forge doesn't have yet adds it to the
+tree with that origin (`forge set`), and it installs once built. That's the
+Arch compatibility: Arch's whole catalogue stays one keypress away, but
+everything still comes through forge.
+
+## Switch-over checklist
+
+1. Every installed package comes from forge (today 609 of 612; the rest are
+   init-sv, init-sv-init and idle-daemon, waiting on their forge packaging).
+2. forge's public key in /etc/native/keys/forge.gpg.
+3. `native import-pacman-conf > /etc/native.toml`, reviewed.
+4. `native sync` (database taken from pacman's), then
+   `native update --dry-run` matches `checkupdates`.
+5. Rehearsal: copy the root filesystem, `native --root <copy> update` and
+   install/remove a few packages there; `pacman --root <copy> -Qkk` clean.
+6. Backup of /var/lib/pacman, /etc and /var/lib/native.
+7. The `update` fish function calls `native update`; yay goes.
+8. pacman stays installed (its database is kept valid) as the fallback until
+   nothing reads it.
+
 ## Phases
 
 Everything below is built and tested first. The laptop then switches over
@@ -236,7 +281,7 @@ side for installing.
    compatibility copy until nothing reads it. `native undo` works.
 5. **forge moves in:** `native-forge`, the remote commands, `native serve`.
 6. **`native add <url>`:** the git PKGBUILD builder.
-7. **TUI:** today's SPM screens over the library.
+7. **TUI:** see above.
 8. **Tree soundness and self-hosting:** `native tree check` green, then the
    chroot builds from forge's own repo only.
 

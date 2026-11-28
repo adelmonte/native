@@ -9,8 +9,6 @@ use crate::version::vercmp;
 use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Removing these needs `--force`: the system doesn't run without them.
-pub const PROTECTED: &[&str] = &["glibc", "bash", "native", "init-sv"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Why {
@@ -154,12 +152,12 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
 
 /// Remove `targets` and the dependencies only they needed. With `cascade`,
 /// also remove what depends on the targets.
-pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: bool) -> Result<Plan> {
+pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: bool, protect: &[String]) -> Result<Plan> {
     let g = Graph::new(installed);
     let mut set: BTreeSet<&str> = BTreeSet::new();
     for t in targets {
         let Some(p) = g.get(t) else { bail!("{t} is not installed") };
-        if PROTECTED.contains(&p.name.as_str()) && !force {
+        if protect.contains(&p.name) && !force {
             bail!("{t} is needed to run the system; use --force if you really mean it");
         }
         set.insert(&p.name);
@@ -345,6 +343,9 @@ mod tests {
     fn sp(p: Package) -> SyncPkg {
         SyncPkg { repo: "forge".into(), filename: format!("{}-{}.pkg.tar.zst", p.name, p.version), csize: 0, sha256: String::new(), pkg: p }
     }
+    fn prot() -> Vec<String> {
+        crate::config::Config::default().protect
+    }
     fn names(plan: &Plan) -> Vec<&str> {
         plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect()
     }
@@ -427,13 +428,13 @@ mod tests {
         let mut shared = pkg("shared", "1-1", &[]);
         shared.explicit = false;
         let installed = vec![pkg("glibc", "1-1", &[]), pkg("app", "1-1", &["lib", "shared"]), pkg("other", "1-1", &["shared"]), lib, shared];
-        let plan = remove(&installed, &["app".into()], false, false).unwrap();
+        let plan = remove(&installed, &["app".into()], false, false, &prot()).unwrap();
         let n: Vec<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(n, ["app", "lib"]);
-        let e = remove(&installed, &["shared".into()], false, false).unwrap_err().to_string();
+        let e = remove(&installed, &["shared".into()], false, false, &prot()).unwrap_err().to_string();
         assert!(e.contains("needed by app, other"), "{e}");
-        let plan = remove(&installed, &["shared".into()], true, false).unwrap();
+        let plan = remove(&installed, &["shared".into()], true, false, &prot()).unwrap();
         assert_eq!(plan.remove.len(), 4);
-        assert!(remove(&installed, &["glibc".into()], false, false).is_err());
+        assert!(remove(&installed, &["glibc".into()], false, false, &prot()).is_err());
     }
 }

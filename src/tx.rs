@@ -106,7 +106,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
 
     let leaving: BTreeSet<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
     let upgrading: BTreeSet<&str> = plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect();
-    check_conflicts(root, db, &pkgs, &leaving, &upgrading)?;
+    check_conflicts(root, db, &pkgs, &leaving, &upgrading, &cfg.skip)?;
 
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
@@ -151,7 +151,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
                 None => scriptlet(root, &pf.info.name, script, "pre_install", &[new_ver])?,
             }
         }
-        let mut info = extract(root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &mut outcome)?;
+        let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &mut outcome)?;
         if let Some(o) = &old {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
             let owners = db.file_owners()?;
@@ -262,7 +262,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
 
 /// Stop before any change if a new file would overwrite one that belongs to
 /// another package, or an unowned file already on disk.
-fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>) -> Result<()> {
+fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String]) -> Result<()> {
     let owners = db.file_owners()?;
     let mut claimed: HashMap<&str, &str> = HashMap::new();
     let mut problems = vec![];
@@ -274,6 +274,9 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
                 if dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) && !dest.is_dir() {
                     problems.push(format!("{name}: /{} is a file, but the package has a directory there", e.path));
                 }
+                continue;
+            }
+            if hooks::patterns_match(skip, &e.path) {
                 continue;
             }
             if let Some(other) = claimed.insert(&e.path, name)
@@ -334,7 +337,7 @@ fn changes(db: &Db, plan: &Plan, pkgs: &[(usize, PkgFile)]) -> Result<Changes> {
 
 /// Write a package's files into the root. Returns its metadata with the file
 /// list (including the defaults it placed) and config file hashes.
-fn extract(root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcome: &mut Outcome) -> Result<Package> {
+fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcome: &mut Outcome) -> Result<Package> {
     let as_root = running_as_root();
     let backups: BTreeSet<&str> = pf.info.backup.iter().map(|(p, _)| p.as_str()).collect();
     let mut info = pf.info.clone();
@@ -351,6 +354,9 @@ fn extract(root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcom
         let h = e.header().clone();
         let mode = h.mode()? & 0o7777;
         let rel = name.trim_end_matches('/');
+        if h.entry_type() != tar::EntryType::Directory && hooks::patterns_match(&cfg.skip, rel) {
+            continue;
+        }
         match h.entry_type() {
             tar::EntryType::Directory => {
                 let dest = root.join(rel);
@@ -368,15 +374,18 @@ fn extract(root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcom
                     let def_rel = format!("{DEFAULTS}/{rel}");
                     let def = root.join(&def_rel);
                     write_file(&def, &mut e, mode, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
-                    let mut dir = Path::new(&def_rel).parent();
-                    while let Some(d) = dir.filter(|d| d.as_os_str().len() > DEFAULTS.len()) {
-                        extra_files.push(format!("{}/", d.display()));
-                        dir = d.parent();
-                    }
                     extra_files.push(def_rel);
                     let hash = md5_file(&def)?;
                     place_config(root, rel, &def, &hash, old, outcome)?;
                     new_backup.push((rel.to_string(), hash));
+                } else if hooks::patterns_match(&cfg.keep, rel) && root.join(rel).symlink_metadata().is_ok() {
+                    // Yours to keep: the package's version only goes to the defaults.
+                    let def_rel = format!("{DEFAULTS}/{rel}");
+                    write_file(&root.join(&def_rel), &mut e, mode, None, h.mtime().ok())?;
+                    extra_files.push(def_rel);
+                    if md5_file(&root.join(rel)).ok() != md5_file(&root.join(format!("{DEFAULTS}/{rel}"))).ok() {
+                        outcome.kept_configs.push(format!("/{rel}"));
+                    }
                 } else {
                     write_file(&root.join(rel), &mut e, mode, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
                 }
@@ -403,6 +412,13 @@ fn extract(root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcom
                 std::fs::rename(&tmp, &dest).with_context(|| format!("placing /{rel}"))?;
             }
             t => bail!("{}: unsupported entry {t:?} for /{rel}", pf.info.name),
+        }
+    }
+    for f in extra_files.clone() {
+        let mut dir = Path::new(&f).parent();
+        while let Some(d) = dir.filter(|d| d.as_os_str().len() > DEFAULTS.len()) {
+            extra_files.push(format!("{}/", d.display()));
+            dir = d.parent();
         }
     }
     extra_files.sort();
@@ -592,7 +608,7 @@ mod tests {
         assert!(e.root.join("var/lib/pacman/local/hello-2.0-1").exists());
 
         let installed = e.db.packages().unwrap();
-        let plan = resolve::remove(&installed, &["hello".into()], false, false).unwrap();
+        let plan = resolve::remove(&installed, &["hello".into()], false, false, &[]).unwrap();
         let out = apply(&mut e, &plan, &[]);
         assert!(!e.root.join("usr/bin/hello").exists());
         assert!(!e.root.join("etc/other.conf").exists());
@@ -602,6 +618,34 @@ mod tests {
         assert!(e.db.package("hello").unwrap().is_none());
         let h = e.db.history(Some("hello"), 10).unwrap();
         assert_eq!(h.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["removed", "upgraded", "installed"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn skip_and_keep() {
+        let mut e = env("skip");
+        e.cfg.skip = vec!["usr/share/fonts/noto/*".into(), "!*NotoMono-*".into()];
+        e.cfg.keep = vec!["etc/thing".into()];
+        let files = |v: &'static [u8]| -> Vec<(&'static str, Option<&'static [u8]>)> {
+            vec![("etc/", None), ("etc/thing", Some(v)), ("usr/", None), ("usr/share/", None), ("usr/share/fonts/", None), ("usr/share/fonts/noto/", None), ("usr/share/fonts/noto/NotoSans-A.ttf", Some(b"a")), ("usr/share/fonts/noto/NotoMono-A.ttf", Some(b"m"))]
+        };
+        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &files(b"1"));
+        // An unowned file where a skipped one would go is no conflict.
+        std::fs::create_dir_all(e.root.join("usr/share/fonts/noto")).unwrap();
+        std::fs::write(e.root.join("usr/share/fonts/noto/NotoSans-A.ttf"), b"mine").unwrap();
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        assert_eq!(std::fs::read(e.root.join("usr/share/fonts/noto/NotoSans-A.ttf")).unwrap(), b"mine");
+        assert!(e.root.join("usr/share/fonts/noto/NotoMono-A.ttf").exists());
+        assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"1", "first install writes it");
+        std::fs::write(e.root.join("etc/thing"), b"edited").unwrap();
+        let v2 = make_pkg(&e.dir, "pkgname = f\npkgver = 2-1\n", None, &files(b"2"));
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::update(&installed, &[sp(&v2)], &[]).unwrap();
+        let out = apply(&mut e, &plan, &[&v2]);
+        assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"edited");
+        assert_eq!(std::fs::read(e.root.join("usr/share/defaults/etc/thing")).unwrap(), b"2");
+        assert_eq!(out.kept_configs, ["/etc/thing"]);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

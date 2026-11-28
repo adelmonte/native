@@ -31,6 +31,14 @@ pub struct Config {
     pub pacman_compat: bool,
     /// Never upgrade these.
     pub hold: Vec<String>,
+    /// Never remove these without --force: the system doesn't run without them.
+    pub protect: Vec<String>,
+    /// Paths never written to disk (globs; a leading '!' brings a path back,
+    /// the last matching pattern wins).
+    pub skip: Vec<String>,
+    /// Paths that stay yours once they exist: never replaced by an upgrade.
+    /// The package's version goes to /usr/share/defaults.
+    pub keep: Vec<String>,
 }
 
 impl Default for Config {
@@ -46,6 +54,9 @@ impl Default for Config {
                 .to_vec(),
             pacman_compat: true,
             hold: vec![],
+            protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
+            skip: vec![],
+            keep: vec![],
         }
     }
 }

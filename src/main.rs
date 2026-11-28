@@ -3,6 +3,7 @@ mod db;
 mod fetch;
 mod graph;
 mod hooks;
+mod pacconf;
 mod pacman;
 mod pkgfile;
 mod pkginfo;
@@ -76,6 +77,11 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
+    /// Print /etc/pacman.conf converted to native.toml
+    ImportPacmanConf {
+        #[arg(default_value = "/etc/pacman.conf")]
+        path: PathBuf,
+    },
     /// List installed packages
     List {
         /// Only packages installed on purpose
@@ -144,11 +150,16 @@ fn run(mut cli: Cli) -> Result<()> {
             let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
             resolve::install(installed, &repo, packages)
         }),
-        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |_, installed| resolve::remove(installed, packages, cascade, force)),
+        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |cfg, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)),
         Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, installed| {
             let repo = if no_refresh { fetch::cached(cfg, &cli.root)? } else { fetch::refresh(cfg, &cli.root)? };
             resolve::update(installed, &repo, &cfg.hold)
         }),
+        Cmd::ImportPacmanConf { ref path } => {
+            let text = std::fs::read_to_string(in_root(&cli.root, path))?;
+            print!("{}", pacconf::to_native(&pacconf::parse(&text))?);
+            Ok(())
+        }
         Cmd::Sync { quiet, log } => {
             let log = in_root(&cli.root, &log);
             let pkgs = pacman::read_local(&cli.pacman_db)?;
