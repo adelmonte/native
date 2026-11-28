@@ -17,6 +17,7 @@ pub const RED: Rgb = (0xbf, 0x61, 0x6a);
 pub const PURPLE: Rgb = (0xb4, 0x8e, 0xad);
 pub const DIM: Rgb = (0x7b, 0x88, 0xa1);
 pub const SNOW: Rgb = (0xd8, 0xde, 0xe9);
+pub const WHITE: Rgb = (0xec, 0xef, 0xf4);
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -135,7 +136,7 @@ pub fn header(s: &Stats) {
         last,
     ];
     for (art, r) in ART.iter().zip(right) {
-        out!("{} {r}", c(BLUE, art));
+        out!("{} {r}", c(WHITE, art));
     }
     out!("");
 }

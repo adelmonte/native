@@ -25,6 +25,7 @@ const RED: Color = Color::Rgb(0xbf, 0x61, 0x6a);
 const PURPLE: Color = Color::Rgb(0xb4, 0x8e, 0xad);
 const DIM: Color = Color::Rgb(0x7b, 0x88, 0xa1);
 const SNOW: Color = Color::Rgb(0xd8, 0xde, 0xe9);
+const WHITE: Color = Color::Rgb(0xec, 0xef, 0xf4);
 const BORDER: Color = Color::Rgb(0x4c, 0x56, 0x6a);
 const SELECT: Color = Color::Rgb(0x43, 0x4c, 0x5e);
 
@@ -33,19 +34,33 @@ enum View {
     Install,
     Remove,
     Updates,
+    Downgrade,
     Orphans,
     History,
 }
 
-const VIEWS: [View; 5] = [View::Install, View::Remove, View::Updates, View::Orphans, View::History];
+const VIEWS: [View; 6] = [View::Install, View::Remove, View::Updates, View::Downgrade, View::Orphans, View::History];
 
 impl View {
+    /// The tab, as SPM's menu names it.
     fn title(self) -> &'static str {
         match self {
             View::Install => "Install",
-            View::Remove => "Installed",
-            View::Updates => "Updates",
+            View::Remove => "Remove",
+            View::Updates => "Update",
+            View::Downgrade => "Downgrade",
             View::Orphans => "Orphans",
+            View::History => "History",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            View::Install => "Install Packages",
+            View::Remove => "Remove Packages",
+            View::Updates => "Update Packages",
+            View::Downgrade => "Downgrade Packages",
+            View::Orphans => "Clean Orphans",
             View::History => "History",
         }
     }
@@ -53,8 +68,9 @@ impl View {
     fn hint(self) -> &'static str {
         match self {
             View::Install => "Tab mark · Enter install",
-            View::Remove => "Tab mark · Enter remove · Ctrl+D downgrade",
+            View::Remove => "Tab mark · Enter remove",
             View::Updates => "Enter update everything",
+            View::Downgrade => "Enter go back to the newest older version (held there)",
             View::Orphans => "Tab mark · Enter remove",
             View::History => "Ctrl+Z undo the last change",
         }
@@ -84,6 +100,8 @@ struct Data {
     updates: Vec<(String, String, String)>,
     cache: u64,
     last: Option<(String, i64)>,
+    /// Cached versions older than the installed one, newest first.
+    older: BTreeMap<String, Vec<String>>,
 }
 
 impl Data {
@@ -101,6 +119,21 @@ impl Data {
         let updates = crate::resolve::update(&installed, &crate::update_repo(&cfg, &installed, &repo), &hold)
             .map(|plan| plan.install.iter().map(|i| (i.sp.pkg.name.clone(), i.old.clone().unwrap_or_default(), i.sp.pkg.version.clone())).collect())
             .unwrap_or_default();
+        let mut older: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        {
+            let have: HashMap<&str, &str> = installed.iter().map(|p| (p.name.as_str(), p.version.as_str())).collect();
+            for c in crate::fetch::cache_index(&cfg, &cli.root) {
+                if let Some(cur) = have.get(c.name.as_str())
+                    && crate::version::vercmp(&c.version, cur).is_lt()
+                {
+                    older.entry(c.name).or_default().push(c.version);
+                }
+            }
+            for v in older.values_mut() {
+                v.sort_by(|a, b| crate::version::vercmp(b, a));
+                v.dedup();
+            }
+        }
         let cache = std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
         Ok(Data {
             notes: db.notes()?,
@@ -112,6 +145,7 @@ impl Data {
             winner,
             updates,
             cache,
+            older,
             db,
         })
     }
@@ -211,6 +245,19 @@ impl App {
                     extra_color: GREEN,
                     installed: true,
                     desc: have.get(n.as_str()).map(|p| p.description.clone()).unwrap_or_default(),
+                })
+                .collect(),
+            View::Downgrade => data
+                .older
+                .iter()
+                .filter_map(|(n, vs)| have.get(n.as_str()).map(|p| (p, vs)))
+                .map(|(p, vs)| Row {
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    extra: format!("{} older", vs.len()),
+                    extra_color: ORANGE,
+                    installed: true,
+                    desc: format!("back to {}", vs.join(", ")),
                 })
                 .collect(),
             View::Orphans => {
@@ -320,7 +367,7 @@ fn header(data: &Data) -> Text<'static> {
         },
     ];
     for (art, r) in ART.iter().zip(rows) {
-        let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(BLUE))];
+        let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(WHITE))];
         spans.extend(r);
         lines.push(Line::from(spans));
     }
@@ -472,7 +519,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let [left, right] = Layout::horizontal([Constraint::Percentage(100 - app.preview_pct), Constraint::Percentage(app.preview_pct)]).areas(body);
     let block = |title: String| Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(title, Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
 
-    let lb = block(format!(" {} ", app.view.title()));
+    let lb = block(format!(" {} ", app.view.heading()));
     let inner = lb.inner(left);
     f.render_widget(lb, left);
     let [qa, la] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
@@ -539,10 +586,58 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 }
 
+/// The details pane's share of the width, kept between runs as SPM does
+/// (and taken from SPM's setting the first time).
+fn width_file() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state"));
+    base.join("native/preview_width")
+}
+
+fn load_width() -> u16 {
+    let f = width_file();
+    let spm = f.parent().and_then(|p| p.parent()).map(|p| p.join("spm/preview_width"));
+    [Some(f), spm]
+        .into_iter()
+        .flatten()
+        .find_map(|p| std::fs::read_to_string(p).ok()?.trim().parse::<u16>().ok())
+        .map(|w| w.clamp(10, 90))
+        .unwrap_or(60)
+}
+
+fn save_width(w: u16) {
+    let f = width_file();
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(f, format!("{w}\n"));
+}
+
+static ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Into the TUI. Where the terminal supports it (kitty and others), keys
+/// come unambiguous: Alt+[ isn't mistaken for the start of an escape code.
+fn enter() -> ratatui::DefaultTerminal {
+    let term = ratatui::init();
+    use crossterm::event::{KeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+        && crossterm::execute!(std::io::stdout(), PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)).is_ok()
+    {
+        ENHANCED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    term
+}
+
+fn leave() {
+    if ENHANCED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
+    }
+    ratatui::restore();
+}
+
 /// Leave the TUI, run native with these arguments (through sudo when it
 /// changes the system), wait for Enter, come back.
 fn run_outside(args: &[String], sudo: bool) -> Result<()> {
-    ratatui::restore();
+    leave();
     let exe = std::env::current_exe().unwrap_or_else(|_| "native".into());
     let mut cmd = if sudo && !crate::running_as_root() {
         let mut c = std::process::Command::new("sudo");
@@ -563,7 +658,7 @@ fn run_outside(args: &[String], sudo: bool) -> Result<()> {
 
 pub fn run(cli: &crate::Cli) -> Result<()> {
     let mut data = Data::load(cli)?;
-    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: 45, preview_scroll: 0 };
+    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: load_width(), preview_scroll: 0 };
     if !data.updates.is_empty() {
         app.view = View::Updates;
     }
@@ -588,7 +683,7 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
         }
         return Ok(());
     }
-    let mut term = ratatui::init();
+    let mut term = enter();
     let result = (|| -> Result<()> {
         loop {
             term.draw(|f| draw(f, &mut app, &data))?;
@@ -608,12 +703,14 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                     app.query.clear();
                     app.refilter();
                 }
-                KeyCode::Char('[') if alt => app.preview_pct = (app.preview_pct + 10).min(80),
-                KeyCode::Char(']') if alt => app.preview_pct = app.preview_pct.saturating_sub(10).max(20),
-                KeyCode::Char('d') if ctrl && app.view == View::Remove => {
-                    if let Some(r) = app.current() {
-                        action = Some((vec!["downgrade".into(), r.name.clone()], true));
-                    }
+                // As SPM: Alt+[ widens the details, Alt+] narrows them, 10 at a time, kept.
+                KeyCode::Char('[') if alt => {
+                    app.preview_pct = (app.preview_pct + 10).min(90);
+                    save_width(app.preview_pct);
+                }
+                KeyCode::Char(']') if alt => {
+                    app.preview_pct = app.preview_pct.saturating_sub(10).max(10);
+                    save_width(app.preview_pct);
                 }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec!["undo".into()], true)),
                 KeyCode::Char(c) if !ctrl && !alt => {
@@ -639,8 +736,7 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                     app.switch(VIEWS[next as usize], &data);
                 }
                 KeyCode::Tab => {
-                    if app.view != View::Updates
-                        && app.view != View::History
+                    if matches!(app.view, View::Install | View::Remove | View::Orphans)
                         && let Some(r) = app.current()
                     {
                         let name = r.name.clone();
@@ -656,6 +752,7 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                         View::Install if !t.is_empty() => Some(([vec!["install".to_string()], t].concat(), true)),
                         View::Remove | View::Orphans if !t.is_empty() => Some(([vec!["remove".to_string()], t].concat(), true)),
                         View::Updates if !data.updates.is_empty() => Some((vec!["update".into()], true)),
+                        View::Downgrade => app.current().map(|r| (vec!["downgrade".to_string(), r.name.clone()], true)),
                         _ => None,
                     };
                 }
@@ -663,14 +760,14 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
             }
             if let Some((args, sudo)) = action {
                 run_outside(&args, sudo)?;
-                term = ratatui::init();
+                term = enter();
                 data = Data::load(cli)?;
                 let view = app.view;
                 app.switch(view, &data);
             }
         }
     })();
-    ratatui::restore();
+    leave();
     result
 }
 
