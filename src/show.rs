@@ -98,6 +98,44 @@ pub fn info(p: &Package, g: &Graph, note: Option<String>) {
     row("packager", d(&p.packager));
 }
 
+/// A package the repos have that isn't installed.
+pub fn repo_info(sp: &SyncPkg, g: &Graph, upstream: bool) {
+    let p = &sp.pkg;
+    out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&sp.repo, upstream));
+    if !p.description.is_empty() {
+        out!("{}", c(SNOW, &p.description));
+    }
+    out!("");
+    let k = 14;
+    let row = |key: &str, v: String| {
+        if vis(&v) > 0 {
+            out!("{}{v}", pad(&d(key), k));
+        }
+    };
+    let list = |items: Vec<String>| wrapped(&items, k);
+    row("installed", c(YELLOW, "no"));
+    if upstream {
+        row("source", format!("{} {}", c(YELLOW, "upstream"), d("(forge adopts it once installed)")));
+    }
+    row("download", ui::human(sp.csize));
+    row("size", ui::human(p.size.max(0) as u64));
+    row("url", c(BLUE, &p.url));
+    row("license", p.licenses.join(" "));
+    let deps: Vec<String> = p
+        .depends
+        .iter()
+        .map(|dep| {
+            let name = crate::pkginfo::parse_dep(dep).name.to_string();
+            if g.get(&name).is_some() { c(GREEN, dep) } else { c(YELLOW, dep) }
+        })
+        .collect();
+    row("depends on", list(deps));
+    row("optional", list(p.optdepends.clone()));
+    row("provides", list(p.provides.clone()));
+    row("conflicts", list(p.conflicts.clone()));
+    row("packager", d(&p.packager));
+}
+
 pub fn why(name: &str, p: &Package, g: &Graph, note: Option<String>) {
     let how = if p.explicit { c(FROST, "installed explicitly") } else { d("installed as a dependency") };
     out!("{} {} {how}", cb(FROST, name), d(&p.version));
@@ -184,6 +222,24 @@ pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: 
     if ui::on() {
         out!("");
         out!("{}", d(format!("{} found", hits.len())));
+    }
+}
+
+/// One line each: name, version, repo, installed mark, description.
+pub fn search_lines(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: impl Fn(&str) -> bool) {
+    let nw = hits.iter().map(|sp| sp.pkg.name.len()).max().unwrap_or(0).min(36);
+    let vw = hits.iter().map(|sp| sp.pkg.version.len()).max().unwrap_or(0).min(20);
+    let rw = hits.iter().map(|sp| sp.repo.len()).max().unwrap_or(0);
+    for sp in hits {
+        let mark = if installed.contains_key(&sp.pkg.name) { cb(GREEN, "●") } else { d("○") };
+        out!(
+            "{} {} {} {} {}",
+            pad(&b(&sp.pkg.name), nw),
+            pad(&d(&sp.pkg.version), vw),
+            pad(&repo_tag(&sp.repo, upstream(&sp.repo)), rw),
+            mark,
+            d(&sp.pkg.description)
+        );
     }
 }
 

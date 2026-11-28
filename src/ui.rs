@@ -20,7 +20,8 @@ pub const SNOW: Rgb = (0xd8, 0xde, 0xe9);
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
+    // CLICOLOR_FORCE: colors in fzf previews and other pipes that render them.
+    *ON.get_or_init(|| std::env::var_os("NO_COLOR").is_none() && (std::io::stdout().is_terminal() || std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| v != "0")))
 }
 
 pub fn c(rgb: Rgb, s: impl Display) -> String {

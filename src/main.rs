@@ -110,6 +110,9 @@ enum Cmd {
         /// Names only
         #[arg(short, long)]
         quiet: bool,
+        /// One line per package (for fzf and other pickers)
+        #[arg(short, long)]
+        lines: bool,
     },
     /// Reverse the last transaction, using the cached package files
     Undo {
@@ -360,7 +363,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Search { ref terms, quiet } => {
+        Cmd::Search { ref terms, quiet, lines } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             let repo = fetch::cached(&cfg, &cli.root).or_else(|_| fetch::refresh(&cfg, &cli.root))?;
             let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
@@ -384,6 +387,8 @@ fn run(mut cli: Cli) -> Result<()> {
                 for sp in hits {
                     println!("{}", sp.pkg.name);
                 }
+            } else if lines {
+                show::search_lines(&hits, &installed, |r| cfg.is_upstream(r));
             } else {
                 show::search(&hits, &installed, |r| cfg.is_upstream(r));
             }
@@ -475,8 +480,16 @@ fn run(mut cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let g = Graph::new(&pkgs);
-            let Some(p) = db.package(&package)? else { bail!("{package} is not installed") };
-            show::info(&p, &g, db.note(&p.name)?);
+            match db.package(&package)? {
+                Some(p) => show::info(&p, &g, db.note(&p.name)?),
+                None => {
+                    // Not installed: what the repos offer under that name.
+                    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+                    let repo = fetch::cached(&cfg, &cli.root)?;
+                    let Some(sp) = repo.iter().find(|sp| sp.pkg.name == package) else { bail!("{package} is not installed, and no repo has it") };
+                    show::repo_info(sp, &g, cfg.is_upstream(&sp.repo));
+                }
+            }
             Ok(())
         }
         Cmd::Why { package } => {
