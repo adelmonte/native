@@ -17,7 +17,7 @@ struct Cli {
     /// The native database
     #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db", global = true)]
     db: PathBuf,
-    /// pacman's local database, mirrored by `sync`
+    /// pacman's local database, read by `import`
     #[arg(long, default_value = "/var/lib/pacman/local", global = true)]
     pacman_db: PathBuf,
     /// Act on the system installed under this directory instead of /
@@ -33,11 +33,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Mirror what pacman has installed into native's database (the pacman hook runs this)
-    Sync {
+    /// Take over a system pacman installed: read its database (and log, for the history) once
+    Import {
         #[arg(long)]
         quiet: bool,
-        /// pacman's log, read once to fill the history
+        /// pacman's log
         #[arg(long, default_value = "/var/log/pacman.log")]
         log: PathBuf,
     },
@@ -62,16 +62,16 @@ enum Cmd {
     Remove {
         #[arg(required = true)]
         packages: Vec<String>,
-        /// Also remove what depends on them (pacman's -c)
+        /// Also remove what depends on them
         #[arg(short, long)]
         cascade: bool,
-        /// Delete their config files too, even ones you changed (pacman's -n; otherwise kept as .saved)
+        /// Delete their config files too, even ones you changed (otherwise kept as .saved)
         #[arg(short, long)]
         purge: bool,
-        /// Leave the dependencies only they needed (pacman's plain -R)
+        /// Leave the dependencies only they needed
         #[arg(short, long)]
         keep_deps: bool,
-        /// Remove them even though other packages need them (pacman's -dd; can break those)
+        /// Remove them even though other packages need them (can break those)
         #[arg(long)]
         nodeps: bool,
         /// Allow removing packages the system can't run without
@@ -556,16 +556,11 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Sync { quiet, log } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
-            // With pacman's database not kept, pacman's view is out of date.
-            if !cfg.pacman_compat {
-                if !quiet {
-                    println!("pacman_compat is off: not taking anything from pacman's database");
-                }
-                return Ok(());
+        Cmd::Import { quiet, log } => {
+            if !cli.pacman_db.is_dir() {
+                bail!("no pacman database at {}", cli.pacman_db.display());
             }
-            let _lock = tx::Lock::native_only(&cli.root)?;
+            let _lock = tx::Lock::take_root(&cli.root)?;
             let log = in_root(&cli.root, &log);
             let pkgs = pacman::read_local(&cli.pacman_db)?;
             let mut db = Db::open_rw(&cli.db)?;
@@ -575,6 +570,11 @@ fn run(mut cli: Cli) -> Result<()> {
             };
             let first = db.last_sync()?.is_none();
             let r = db.sync(&pkgs, "pacman")?;
+            for p in &pkgs {
+                if let Ok(s) = std::fs::read_to_string(cli.pacman_db.join(format!("{}-{}", p.name, p.version)).join("install")) {
+                    tx::keep_install_script(&cli.root, &p.name, &s)?;
+                }
+            }
             if !quiet {
                 println!("{} packages{}", pkgs.len(), if first { " (first sync: taken as a snapshot)" } else { "" });
                 if logged > 0 {
@@ -664,9 +664,6 @@ fn run(mut cli: Cli) -> Result<()> {
                 if p.explicit != dep {
                     out!("   {} {} already {what}", ui::d("·"), ui::b(name));
                     continue;
-                }
-                if cfg.pacman_compat && cli.pacman_db.is_dir() {
-                    pacman::set_reason(&cli.pacman_db, &p.name, &p.version, !dep)?;
                 }
                 db.set_explicit(name, !dep)?;
                 ui::ok(format!("{} is now {what}", ui::b(name)));
@@ -829,11 +826,7 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
     // Held from before planning through the commit, so the plan can't go stale.
     let _lock = if args.dry_run { None } else { Some(tx::Lock::take(&cfg, &cli.root)?) };
     let mut db = if args.dry_run && cli.db.exists() { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
-    // Until native does all the installing, pick up whatever pacman did since.
-    if cfg.pacman_compat && cli.pacman_db.is_dir() && !args.dry_run {
-        db.sync(&pacman::read_local(&cli.pacman_db)?, "pacman")?;
-    }
-    let installed = if args.dry_run && cfg.pacman_compat && cli.pacman_db.is_dir() { pacman::read_local(&cli.pacman_db)? } else { db.packages()? };
+    let installed = db.packages()?;
     if header {
         ui::header(&header_stats(&cfg, &cli.root, &db, &installed));
     }

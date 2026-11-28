@@ -114,8 +114,8 @@ impl View {
 
     fn hint(self) -> &'static str {
         match self {
-            View::Install => "Tab mark · Enter install",
-            View::Remove => "Tab mark · Enter remove · Ctrl+E explicit/dependency",
+            View::Install => "Tab mark · Enter install · Ctrl+N note",
+            View::Remove => "Tab mark · Enter remove · Ctrl+E explicit/dependency · Ctrl+N note",
             View::Updates => "Enter update everything",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
@@ -236,6 +236,8 @@ struct App {
     last_click: Option<(std::time::Instant, usize)>,
     /// The removal menu, when open: the highlighted choice and the packages.
     menu: Option<(usize, Vec<String>)>,
+    /// The note being written, when the box is open: the package and the text.
+    note: Option<(String, String)>,
     /// The first row on screen.
     top: usize,
 }
@@ -455,6 +457,16 @@ impl App {
 
     fn current(&self) -> Option<&Row> {
         self.state.selected().and_then(|i| self.shown.get(i)).map(|&i| &self.rows[i])
+    }
+
+    /// Open the note box on the highlighted package, if it's installed,
+    /// with its note to edit.
+    fn open_note(&mut self, data: &Data) {
+        let Some(name) = self.current().map(|r| r.name.clone()) else { return };
+        if data.installed.iter().any(|p| p.name == name) {
+            let text = data.notes.get(&name).cloned().unwrap_or_default();
+            self.note = Some((name, text));
+        }
     }
 
     fn targets(&self) -> Vec<String> {
@@ -825,6 +837,26 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         app.hit.menu = Rect::new(inner.x, inner.y, inner.width, REMOVE_HOW.len() as u16);
         f.render_widget(Paragraph::new(lines), inner);
     }
+
+    if let Some((name, text)) = &app.note {
+        let area = f.area();
+        let w = 64.min(area.width.saturating_sub(4));
+        let h = 5.min(area.height);
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
+        let b = block(format!(" Note on {name} "));
+        let inner = b.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(b, r);
+        // The end of a long note stays in view as you type.
+        let room = (inner.width as usize).saturating_sub(3);
+        let shown: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
+        let lines = vec![
+            Line::from(vec![Span::raw(" "), Span::styled(shown, Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))]),
+            Line::raw(""),
+            Line::styled(" Enter save (empty clears it) · Esc cancel", Style::new().fg(DIM)),
+        ];
+        f.render_widget(Paragraph::new(lines), inner);
+    }
 }
 
 /// The details pane's share of the width, kept between runs as SPM does
@@ -925,6 +957,27 @@ fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
 
 /// A key while the removal menu is open: move, pick (Enter or 1-7), or
 /// close (Esc). Picking gives the removal to run.
+/// A key while the note box is open: Enter saves (an empty note clears it),
+/// Esc leaves it as it was.
+fn note_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
+    let (name, text) = app.note.as_mut()?;
+    match code {
+        KeyCode::Esc => app.note = None,
+        KeyCode::Backspace => {
+            text.pop();
+        }
+        KeyCode::Char(c) => text.push(c),
+        KeyCode::Enter => {
+            let text = text.trim().to_string();
+            let cmd = if text.is_empty() { vec!["note".to_string(), name.clone(), "--clear".into()] } else { vec!["note".to_string(), name.clone(), text] };
+            app.note = None;
+            return Some((vec![cmd], false));
+        }
+        _ => {}
+    }
+    None
+}
+
 fn menu_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
     let (sel, targets) = app.menu.clone()?;
     let n = REMOVE_HOW.len();
@@ -949,6 +1002,9 @@ fn menu_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
 /// Returns a key to handle when the click amounts to one.
 fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     let at = Position::new(m.column, m.row);
+    if app.note.is_some() {
+        return None;
+    }
     if app.menu.is_some() {
         if m.kind == MouseEventKind::Down(MouseButton::Left) && app.hit.menu.contains(at) {
             return char::from_digit((m.row - app.hit.menu.y) as u32 + 1, 10).map(KeyCode::Char);
@@ -1009,6 +1065,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         hit: Hit::default(),
         last_click: None,
         menu: None,
+        note: None,
         top: 0,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
@@ -1036,6 +1093,9 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         }
         if std::env::var_os("NATIVE_TUI_MENU").is_some() {
             app.menu = Some((0, app.targets()));
+        }
+        if std::env::var_os("NATIVE_TUI_NOTE").is_some() {
+            app.open_note(&data);
         }
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
         t.draw(|f| draw(f, &mut app, &data))?;
@@ -1065,8 +1125,10 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             let mut action: Option<(Vec<Vec<String>>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
-                // The removal menu takes the keys while it's open.
+                // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
+                _ if app.note.is_some() => action = note_key(&mut app, code),
+                KeyCode::Char('n') if ctrl => app.open_note(&data),
                 KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
                     let at = app.versions_of.clone();
                     app.switch(View::Downgrade, &data);

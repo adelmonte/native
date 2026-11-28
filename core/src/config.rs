@@ -38,9 +38,6 @@ pub struct Config {
     pub verify: bool,
     /// Hook directories; a file in a later one replaces one of the same name.
     pub hook_dirs: Vec<PathBuf>,
-    /// Also keep pacman's local database up to date, so pacman and anything
-    /// that reads its database keep working.
-    pub pacman_compat: bool,
     /// Never upgrade these.
     pub hold: Vec<String>,
     /// Never remove these without --force: the system doesn't run without them.
@@ -70,7 +67,6 @@ impl Default for Config {
             hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/native/hooks", "/etc/native/hooks"]
                 .map(PathBuf::from)
                 .to_vec(),
-            pacman_compat: false,
             hold: vec![],
             protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
             skip: vec![],

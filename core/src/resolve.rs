@@ -50,7 +50,7 @@ pub struct Plan {
     pub purge: bool,
 }
 
-/// How `remove` goes about it, as pacman's -R flags.
+/// How `remove` goes about it.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RemoveHow {
     /// -c: also remove what depends on them.

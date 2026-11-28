@@ -366,11 +366,10 @@ pub fn parse_filename(file: &str) -> Option<(String, String)> {
     Some((name.to_string(), format!("{ver}-{rel}")))
 }
 
-/// Every package file in native's cache, and pacman's (for versions
-/// downloaded before the switch).
+/// Every package file in native's cache.
 pub fn cache_index(cfg: &Config, root: &Path) -> Vec<Cached> {
     let mut out = vec![];
-    for dir in [in_root(root, &cfg.cache_dir), in_root(root, Path::new("/var/cache/pacman/pkg"))] {
+    for dir in [in_root(root, &cfg.cache_dir)] {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
             let file = e.file_name().to_string_lossy().to_string();

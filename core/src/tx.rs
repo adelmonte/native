@@ -7,7 +7,6 @@
 use crate::config::{Config, in_root};
 use crate::db::Db;
 use crate::hooks::{self, Changes, Op};
-use crate::pacman;
 use crate::pkgfile::{self, Kind, PkgFile};
 use crate::pkginfo::Package;
 use crate::resolve::{Plan, Why};
@@ -41,29 +40,22 @@ thread_local! {
     static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
 }
 
-/// native's lock, and pacman's while its database is kept, held from before
-/// planning to the end of a commit, so nothing changes the system under a
-/// plan. Taking it again where it's already held does nothing.
+/// native's lock, held from before planning to the end of a commit, so
+/// nothing changes the system under a plan. Taking it again where it's
+/// already held does nothing.
 pub struct Lock {
     root: Option<PathBuf>,
     _file: Option<std::fs::File>,
-    _pacman: Option<PacmanLock>,
 }
 
 impl Lock {
-    pub fn take(cfg: &Config, root: &Path) -> Result<Lock> {
-        Lock::take_with(root, cfg.pacman_compat)
+    pub fn take(_cfg: &Config, root: &Path) -> Result<Lock> {
+        Lock::take_root(root)
     }
 
-    /// native's lock alone, for `sync`, which pacman's hook runs while
-    /// pacman holds its own.
-    pub fn native_only(root: &Path) -> Result<Lock> {
-        Lock::take_with(root, false)
-    }
-
-    fn take_with(root: &Path, pacman_too: bool) -> Result<Lock> {
+    pub fn take_root(root: &Path) -> Result<Lock> {
         if HELD.with(|h| h.borrow().iter().any(|r| r == root)) {
-            return Ok(Lock { root: None, _file: None, _pacman: None });
+            return Ok(Lock { root: None, _file: None });
         }
         use std::io::{Seek, Write};
         use std::os::fd::AsRawFd;
@@ -79,9 +71,8 @@ impl Lock {
         f.set_len(0)?;
         f.rewind()?;
         writeln!(f, "{}", std::process::id())?;
-        let pacman = if pacman_too { Some(PacmanLock::take(root)?) } else { None };
         HELD.with(|h| h.borrow_mut().push(root.to_path_buf()));
-        Ok(Lock { root: Some(root.to_path_buf()), _file: Some(f), _pacman: pacman })
+        Ok(Lock { root: Some(root.to_path_buf()), _file: Some(f) })
     }
 }
 
@@ -93,54 +84,6 @@ impl Drop for Lock {
     }
 }
 
-/// pacman's own lock, so pacman and native never change the system at the
-/// same time. native writes its pid into it; a lock left by a native that's
-/// gone is taken over, anyone else's never is.
-struct PacmanLock(PathBuf);
-
-impl PacmanLock {
-    fn take(root: &Path) -> Result<PacmanLock> {
-        let path = in_root(root, Path::new("/var/lib/pacman/db.lck"));
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    writeln!(f, "native {}", std::process::id())?;
-                    return Ok(PacmanLock(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    let ours = text.trim().strip_prefix("native ").and_then(|p| p.parse::<u32>().ok());
-                    match ours {
-                        Some(pid) if !Path::new(&format!("/proc/{pid}")).exists() => {
-                            err!("note: taking over pacman's lock from a native that's no longer running");
-                            std::fs::remove_file(&path)?;
-                        }
-                        _ if pacman_running() => bail!("pacman is running; wait for it to finish"),
-                        _ => bail!(
-                            "pacman's database is locked ({}). If no pacman or other package tool is running, remove that file",
-                            path.display()
-                        ),
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        bail!("couldn't take {}", path.display())
-    }
-}
-
-impl Drop for PacmanLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn pacman_running() -> bool {
-    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
-    rd.flatten().any(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "pacman"))
-}
 
 extern "C" fn hold_signal(_: libc::c_int) {}
 
@@ -267,11 +210,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
     let _signals = SignalGuard::new();
     db.begin_tx(&opts.command, &planned)?;
-    if cfg.pacman_compat {
-        pacman::log(root, "NATIVE", &format!("Running 'native {}'", opts.command));
-    }
 
-    let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     // Files the incoming packages have stay on disk when the package that had
     // them is removed (a package replaced by another): no gap without them,
     // and your edits to shared config files carry over.
@@ -305,15 +244,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
         remove_files(cfg, root, db, &old, &incoming, plan.purge, &mut outcome)?;
         removed_backups.extend(old.backup.iter().cloned());
-        // pacman's entry first: a crash in between leaves both saying the
-        // package is gone (its files are), never pacman bringing it back.
-        if cfg.pacman_compat {
-            pacman::remove_local(&pacman_db, &old.name)?;
-        }
         db.record_remove(&old.name, &old.version, old.explicit)?;
-        if cfg.pacman_compat {
-            pacman::log(root, "ALPM", &format!("removed {} ({})", old.name, old.version));
-        }
         if run_scripts {
             scriptlet(root, &old.name, script.as_deref(), "post_remove", &[&old.version])?;
         }
@@ -353,31 +284,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             "upgrading" => "upgraded",
             _ => "installed",
         };
-        // pacman's entry first: if a crash comes in between, the next sync
-        // takes the new version from it, which is what's on disk.
-        if cfg.pacman_compat {
-            let mut extra: Vec<(&str, &[u8])> = vec![];
-            if let Some(m) = &pf.mtree {
-                extra.push(("mtree", m));
-            }
-            if let Some(s) = script {
-                extra.push(("install", s.as_bytes()));
-            }
-            pacman::write_local_with(&pacman_db, &info, &extra)?;
-            // As pacman extracts it, with the package's time (pacman -Qkk checks).
-            if let Some(t) = pf.install_mtime {
-                let f = std::fs::File::options().write(true).open(pacman_db.join(format!("{}-{}/install", info.name, info.version)));
-                let _ = f.and_then(|f| f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)));
-            }
-        }
         db.record_install(&info, action, old.as_ref().map(|o| o.version.as_str()))?;
-        if cfg.pacman_compat {
-            let vers = match &old {
-                Some(o) if action != "reinstalled" => format!("{} -> {}", o.version, info.version),
-                _ => info.version.clone(),
-            };
-            pacman::log(root, "ALPM", &format!("{action} {} ({vers})", info.name));
-        }
         // Keep the install script for this package's eventual removal.
         let sdir = script_dir(root, &pf.info.name);
         let _ = std::fs::remove_dir_all(&sdir);
@@ -394,9 +301,6 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     }
 
     db.finish_tx()?;
-    if cfg.pacman_compat {
-        pacman::log(root, "ALPM", "transaction completed");
-    }
     hooks::run(&hook_list, false, &changes, root)?;
     Ok(outcome)
 }
@@ -427,7 +331,6 @@ fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::
 /// left none there). `items` pairs each package with its package file.
 pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, PathBuf)]) -> Result<usize> {
     let _lock = Lock::take(cfg, root)?;
-    let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     let as_root = running_as_root();
     let mut count = 0;
     for (p, file) in items {
@@ -464,13 +367,6 @@ pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, P
         info.files.sort();
         info.files.dedup();
         db.update_record(&info)?;
-        if cfg.pacman_compat {
-            let pdir = pacman_db.join(format!("{}-{}", info.name, info.version));
-            // Keep pacman's mtree and install script, which write_local would drop.
-            let keep: Vec<(&str, Vec<u8>)> = ["mtree", "install"].iter().filter_map(|n| std::fs::read(pdir.join(n)).ok().map(|b| (*n, b))).collect();
-            let extra: Vec<(&str, &[u8])> = keep.iter().map(|(n, b)| (*n, b.as_slice())).collect();
-            pacman::write_local_with(&pacman_db, &info, &extra)?;
-        }
         count += 1;
     }
     Ok(count)
@@ -480,12 +376,18 @@ fn script_dir(root: &Path, name: &str) -> PathBuf {
     in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
 
-/// The install script kept for an installed package: native's copy, or
-/// pacman's for packages pacman installed.
-fn db_install_script(root: &Path, name: &str, version: &str) -> Option<String> {
-    std::fs::read_to_string(script_dir(root, name).join("install"))
-        .or_else(|_| std::fs::read_to_string(in_root(root, Path::new("/var/lib/pacman/local")).join(format!("{name}-{version}")).join("install")))
-        .ok()
+/// The install script kept for an installed package (`import` copies
+/// pacman's in for packages pacman installed).
+fn db_install_script(root: &Path, name: &str, _version: &str) -> Option<String> {
+    std::fs::read_to_string(script_dir(root, name).join("install")).ok()
+}
+
+/// Keep a package's install script for its removal, replacing any kept one.
+pub fn keep_install_script(root: &Path, name: &str, script: &str) -> Result<()> {
+    let dir = script_dir(root, name);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("install"), script)?;
+    Ok(())
 }
 
 /// Run one function of an install script, if the script defines it.
@@ -1005,7 +907,7 @@ mod tests {
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
         let db = Db::open_rw(&root.join("var/lib/native/native.db")).unwrap();
-        Env { dir, root, cfg: Config { verify: false, pacman_compat: true, ..Default::default() }, db }
+        Env { dir, root, cfg: Config { verify: false, ..Default::default() }, db }
     }
 
     fn sp(path: &Path) -> SyncPkg {
@@ -1032,7 +934,6 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("usr/bin/hello")).unwrap(), b"v1");
         assert_eq!(std::fs::read(e.root.join("etc/hello.conf")).unwrap(), b"greeting=hi\n");
         assert_eq!(std::fs::read(e.root.join("usr/share/defaults/etc/hello.conf")).unwrap(), b"greeting=hi\n");
-        assert!(e.root.join("var/lib/pacman/local/hello-1.0-1/desc").exists());
         let rec = e.db.package("hello").unwrap().unwrap();
         assert!(rec.explicit);
         assert!(rec.files.contains(&"usr/share/defaults/etc/hello.conf".to_string()));
@@ -1054,8 +955,6 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("etc/other.conf")).unwrap(), b"a=2\n", "unchanged config follows the package");
         assert_eq!(out.kept_configs, ["/etc/hello.conf"]);
         assert!(!e.root.join("usr/share/hello").exists(), "files dropped by the new version are gone");
-        assert!(!e.root.join("var/lib/pacman/local/hello-1.0-1").exists());
-        assert!(e.root.join("var/lib/pacman/local/hello-2.0-1").exists());
 
         let installed = e.db.packages().unwrap();
         let plan = resolve::remove(&installed, &["hello".into()], Default::default(), &[]).unwrap();
@@ -1347,22 +1246,14 @@ mod tests {
     #[test]
     fn the_lock_is_exclusive_and_reentrant() {
         let e = env("lock");
-        let cfg = Config { pacman_compat: true, ..Default::default() };
+        let cfg = Config::default();
         let held = Lock::take(&cfg, &e.root).unwrap();
         let again = Lock::take(&cfg, &e.root).unwrap();
         drop(again);
         let root = e.root.clone();
-        let other = std::thread::spawn(move || Lock::take(&Config { pacman_compat: true, ..Default::default() }, &root).map(|_| ()).unwrap_err().to_string()).join().unwrap();
+        let other = std::thread::spawn(move || Lock::take(&Config::default(), &root).map(|_| ()).unwrap_err().to_string()).join().unwrap();
         assert!(other.contains("another native is running"), "{other}");
-        assert!(e.root.join("var/lib/pacman/db.lck").exists());
         drop(held);
-        assert!(!e.root.join("var/lib/pacman/db.lck").exists());
-        // A db.lck that isn't native's is never taken over.
-        std::fs::write(e.root.join("var/lib/pacman/db.lck"), "").unwrap();
-        let err = Lock::take(&cfg, &e.root).map(|_| ()).unwrap_err().to_string();
-        assert!(err.contains("locked") || err.contains("pacman is running"), "{err}");
-        // One a dead native left is.
-        std::fs::write(e.root.join("var/lib/pacman/db.lck"), "native 999999999\n").unwrap();
         drop(Lock::take(&cfg, &e.root).unwrap());
         let _ = std::fs::remove_dir_all(&e.dir);
     }

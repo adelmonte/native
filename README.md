@@ -5,16 +5,18 @@ A package manager for systems whose packages are built by
 updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and no `.pacnew` files.
 
-It installs the same `.pkg.tar.zst` packages pacman does, runs the same ALPM
-hooks and install scripts, and keeps pacman's database up to date alongside
-its own, so pacman keeps working as a fallback.
+It replaces pacman. It installs the same `.pkg.tar.zst` packages and runs
+the same ALPM hooks and install scripts, from forge's repo and, for what
+forge doesn't build, the distro repos. `makepkg` keeps working: the
+`makepkg` package asks native wherever it used to ask pacman.
 
 ## Commands
 
 ```
 native update [-n]              refresh, upgrade, take same-version rebuilds
+native refresh                  check the repos for updates without installing
 native install <pkg|file>...    from the repo, or package files from disk
-native remove <pkg>... [--cascade]
+native remove <pkg>...          [--cascade] [--purge] [--keep-deps]
 native undo                     reverse the last transaction
 native downgrade <pkg> [ver]    an older cached version, held there
 native hold [<pkg> [why]]       keep a package at its version; no args lists holds
@@ -22,7 +24,10 @@ native unhold <pkg>
 native clean [--keep N]         cached packages, keeping installed and N older versions
 native search [words] [-q]
 
-native list [--explicit|--deps|--orphans|--noted|--unnoted]
+native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--upgradable]
+native mark <pkg>... --dep|--explicit
+native missing <dep>...         which dependencies nothing installed satisfies
+native check [<pkg>] [--full]   installed files against the packages
 native info <pkg>               details, note, who needs it
 native why <pkg>                your note, and the chain of packages that pulled it in
 native note <pkg> "text"        attach a note; `--clear` removes it
@@ -33,7 +38,7 @@ native history [<pkg>] [-n N]
 native diff [<path>]            your config files against the package defaults
 native defaults                 defaults for packages installed before native
 native import-pacman-conf       print pacman.conf as native.toml
-native sync                     take in changes pacman made (its hook does this)
+native import                   take over a system pacman installed (once)
 ```
 
 `-n` shows the plan and stops. `--root <dir>` acts on a system installed
@@ -53,9 +58,9 @@ when a package's default moves on under your changes, native says so.
   under a temporary name, then renamed into place.
 - Ctrl-C and a closed terminal don't interrupt a commit. A transaction cut
   short by a crash or power loss is finished by the next one.
-- Repo databases and packages are checked against forge's signing key.
+- Repo databases and packages are checked against forge's signing key, and
+  upstream packages against the distros' (`native-keyring` installs both).
 - Installing by name never goes backwards; `downgrade` does that on purpose.
-- native and pacman share pacman's lock: they never run at the same time.
 
 ## Configuration
 
@@ -76,12 +81,16 @@ server = "http://forge.lan:8081/forge"
 
 ## Moving a pacman system over
 
-`contrib/switchover.sh check` says whether a system is ready without changing
-anything; `run` backs up `/etc`, pacman's database and `/usr/local`, installs
-native and hands over; `rollback` puts pacman back in charge; `finalize`
-deletes the backup once the switch has proven itself. `contrib/rehearse.sh`
-copies the running system into a scratch directory so the whole thing can be
-tried there first (`ROOT=<copy> switchover.sh run`).
+1. Install native, then `native import-pacman-conf > /etc/native.toml` and
+   check it.
+2. `native import` reads pacman's database and log into native's, along
+   with the install scripts native needs for later removals.
+3. Move your own hooks from `/etc/pacman.d/hooks` to `/etc/native/hooks`.
+4. `native update` with forge's repo listing `makepkg`, `native-keyring` and
+   `native-base`: they replace pacman, the distro keyrings and `base`.
+5. Archive `/var/lib/pacman`, `/etc/pacman.conf` and `/etc/pacman.d/gnupg`,
+   then delete them. The mirrorlists in `/etc/pacman.d` stay; native reads
+   them.
 
 ## Building
 
