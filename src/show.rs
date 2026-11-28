@@ -7,6 +7,7 @@ use crate::pkginfo::Package;
 use crate::resolve::{Plan, Why};
 use crate::syncdb::SyncPkg;
 use crate::ui::{self, BLUE, DIM, FROST, GREEN, ORANGE, PURPLE, RED, SNOW, TEAL, YELLOW, b, c, cb, d, pad, vis};
+use native_core::out;
 use std::collections::{BTreeMap, HashMap};
 
 pub fn repo_tag(repo: &str, upstream: bool) -> String {

@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "core", "tui"]
+
 [package]
 name = "native"
 version = "0.1.0"
@@ -6,20 +9,10 @@ license = "GPL-3.0-or-later"
 description = "Package manager: installs what forge builds; notes, history, one CLI"
 
 [dependencies]
+native-core = { path = "core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
-rusqlite = "0.37"
-flate2 = "1"
-md-5 = "0.10"
-serde = { version = "1", features = ["derive"] }
-sha2 = "0.10"
-tar = "0.4"
-toml = "0.9"
-ureq = "2"
-zstd = { version = "0.13", features = ["pkg-config"] }
 libc = "0.2"
-ratatui = "0.30"
-crossterm = "0.29"
 
 [profile.release]
 lto = true

@@ -1,14 +1,15 @@
-//! `native` with no command: a browser in SPM's layout. A filtered list on
+//! native-tui (also `native` with no command): a browser in SPM's layout. A filtered list on
 //! the left, the highlighted package on the right, views for installing,
 //! removing, updates, orphans and history. Changes run the same commands
 //! the CLI does, outside the TUI, so their output is the usual one.
 
-use crate::config::{Config, in_root};
-use crate::db::{Db, HistoryRow};
-use crate::graph::Graph;
-use crate::pkginfo::Package;
-use crate::syncdb::SyncPkg;
+use native_core::config::{Config, in_root};
+use native_core::db::{Db, HistoryRow};
+use native_core::graph::Graph;
+use native_core::pkginfo::Package;
+use native_core::syncdb::SyncPkg;
 use anyhow::Result;
+use clap::Parser;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -29,8 +30,41 @@ const WHITE: Color = Color::Rgb(0xec, 0xef, 0xf4);
 const BORDER: Color = Color::Rgb(0x61, 0x6e, 0x88);
 const SELECT: Color = Color::Rgb(0x4c, 0x56, 0x6a);
 
+#[derive(Parser)]
+#[command(name = "native-tui", version, about = "Browse, install, remove and downgrade packages with native")]
+struct Cli {
+    /// The view to open: install, remove, update, downgrade, orphans or history
+    view: Option<String>,
+    /// A search to start with; with downgrade, a package goes straight to its versions
+    query: Vec<String>,
+    #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db")]
+    db: std::path::PathBuf,
+    #[arg(long, default_value = "/")]
+    root: std::path::PathBuf,
+    #[arg(long, default_value = "/etc/native.toml")]
+    config: std::path::PathBuf,
+}
+
+fn main() {
+    let mut cli = Cli::parse();
+    cli.db = in_root(&cli.root, &cli.db);
+    let start = match cli.view.as_deref().map(|v| (v, View::named(v))) {
+        None => None,
+        Some((_, Some(v))) => Some(v),
+        Some((v, None)) => {
+            eprintln!("native-tui: no view called {v}: install, remove, update, downgrade, orphans or history");
+            std::process::exit(2);
+        }
+    };
+    let query = cli.query.join(" ");
+    if let Err(e) = run(&cli, start, &query) {
+        eprintln!("native-tui: {e:#}");
+        std::process::exit(1);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-pub enum View {
+enum View {
     Install,
     Remove,
     Updates,
@@ -43,7 +77,7 @@ const VIEWS: [View; 6] = [View::Install, View::Remove, View::Updates, View::Down
 
 impl View {
     /// The view a name on the command line means: its tab name or SPM's word for it.
-    pub fn named(s: &str) -> Option<View> {
+    fn named(s: &str) -> Option<View> {
         Some(match s.to_lowercase().as_str() {
             "install" | "i" => View::Install,
             "remove" | "r" => View::Remove,
@@ -118,32 +152,32 @@ struct Data {
 }
 
 impl Data {
-    fn load(cli: &crate::Cli) -> Result<Data> {
+    fn load(cli: &Cli) -> Result<Data> {
         let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let repo = crate::fetch::cached(&cfg, &cli.root).unwrap_or_default();
+        let repo = native_core::fetch::cached(&cfg, &cli.root).unwrap_or_default();
         let mut winner = HashMap::new();
         for (i, sp) in repo.iter().enumerate() {
             winner.entry(sp.pkg.name.clone()).or_insert(i);
         }
         let mut hold = cfg.hold.clone();
         hold.extend(db.holds()?.into_keys());
-        let updates = crate::resolve::update(&installed, &crate::update_repo(&cfg, &installed, &repo), &hold)
+        let updates = native_core::resolve::update(&installed, &native_core::resolve::update_repo(&cfg, &installed, &repo), &hold)
             .map(|plan| plan.install.iter().map(|i| (i.sp.pkg.name.clone(), i.old.clone().unwrap_or_default(), i.sp.pkg.version.clone())).collect())
             .unwrap_or_default();
         let mut older: BTreeMap<String, Vec<String>> = BTreeMap::new();
         {
             let have: HashMap<&str, &str> = installed.iter().map(|p| (p.name.as_str(), p.version.as_str())).collect();
-            for c in crate::fetch::cache_index(&cfg, &cli.root) {
+            for c in native_core::fetch::cache_index(&cfg, &cli.root) {
                 if let Some(cur) = have.get(c.name.as_str())
-                    && crate::version::vercmp(&c.version, cur).is_lt()
+                    && native_core::version::vercmp(&c.version, cur).is_lt()
                 {
                     older.entry(c.name).or_default().push(c.version);
                 }
             }
             for v in older.values_mut() {
-                v.sort_by(|a, b| crate::version::vercmp(b, a));
+                v.sort_by(|a, b| native_core::version::vercmp(b, a));
                 v.dedup();
             }
         }
@@ -151,7 +185,7 @@ impl Data {
         Ok(Data {
             notes: db.notes()?,
             history: db.history(None, 500)?,
-            last: db.last_change().ok().flatten().map(|(t, n)| (crate::ui::when(t), n)),
+            last: db.last_change().ok().flatten().map(|(t, n)| (native_core::ui::when(t), n)),
             cfg,
             installed,
             repo,
@@ -407,7 +441,7 @@ fn header(data: &Data) -> Text<'static> {
         ],
         [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
         [
-            kv("cache", crate::ui::human(data.cache)),
+            kv("cache", native_core::ui::human(data.cache)),
             vec![Span::raw("  ")],
             if data.updates.is_empty() {
                 vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
@@ -509,7 +543,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             {
                 lines.push(kv_line("repo has", vec![Span::styled(format!("{} ({})", s.pkg.version, s.repo), Style::new().fg(YELLOW))]));
             }
-            lines.push(kv_line("size", vec![Span::raw(crate::ui::human(p.size.max(0) as u64))]));
+            lines.push(kv_line("size", vec![Span::raw(native_core::ui::human(p.size.max(0) as u64))]));
             lines.push(kv_line("url", vec![Span::styled(p.url.clone(), Style::new().fg(BLUE))]));
             kv_words(&mut lines, "depends on", plain(&p.depends, SNOW), width);
             let needed: Vec<String> = g.needed_by(&p.name).iter().map(|s| s.to_string()).collect();
@@ -536,10 +570,10 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 if data.cfg.is_upstream(&s.repo) {
                     lines.push(kv_line("source", vec![Span::styled("upstream", Style::new().fg(YELLOW)), Span::styled("  forge adopts it once installed", Style::new().fg(DIM))]));
                 }
-                lines.push(kv_line("download", vec![Span::raw(crate::ui::human(s.csize))]));
-                lines.push(kv_line("size", vec![Span::raw(crate::ui::human(s.pkg.size.max(0) as u64))]));
+                lines.push(kv_line("download", vec![Span::raw(native_core::ui::human(s.csize))]));
+                lines.push(kv_line("size", vec![Span::raw(native_core::ui::human(s.pkg.size.max(0) as u64))]));
                 lines.push(kv_line("url", vec![Span::styled(s.pkg.url.clone(), Style::new().fg(BLUE))]));
-                let deps: Vec<(String, Color)> = s.pkg.depends.iter().map(|d| (d.clone(), if g.get(crate::pkginfo::parse_dep(d).name).is_some() { GREEN } else { YELLOW })).collect();
+                let deps: Vec<(String, Color)> = s.pkg.depends.iter().map(|d| (d.clone(), if g.get(native_core::pkginfo::parse_dep(d).name).is_some() { GREEN } else { YELLOW })).collect();
                 if !deps.is_empty() {
                     kv_words(&mut lines, "depends on", deps, width);
                     lines.push(kv_line("", vec![Span::styled("green: you have it · yellow: comes along", Style::new().fg(DIM))]));
@@ -717,8 +751,9 @@ fn leave() {
 /// changes the system), wait for Enter, come back.
 fn run_outside(args: &[String], sudo: bool) -> Result<()> {
     leave();
-    let exe = std::env::current_exe().unwrap_or_else(|_| "native".into());
-    let mut cmd = if sudo && !crate::running_as_root() {
+    // native beside this program (a build tree), else the installed one.
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
+    let mut cmd = if sudo && !native_core::running_as_root() {
         let mut c = std::process::Command::new("sudo");
         c.arg(exe);
         c
@@ -729,7 +764,7 @@ fn run_outside(args: &[String], sudo: bool) -> Result<()> {
     if let Err(e) = status {
         eprintln!("native: {e}");
     }
-    eprint!("\n{} press Enter to go back ", crate::ui::cb(crate::ui::FROST, "::"));
+    eprint!("\n{} press Enter to go back ", native_core::ui::cb(native_core::ui::FROST, "::"));
     let mut s = String::new();
     let _ = std::io::stdin().read_line(&mut s);
     Ok(())
@@ -778,7 +813,7 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
 
 /// Open the browser: on `start` with `query` typed in, or (no view given)
 /// on the updates when there are some, else on installing.
-pub fn run(cli: &crate::Cli, start: Option<View>, query: &str) -> Result<()> {
+fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
     let mut data = Data::load(cli)?;
     let mut app = App {
         view: View::Install,

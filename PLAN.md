@@ -37,7 +37,7 @@ native history [<pkg>]                   every transaction, with notes
 native undo [<txn>]                      roll a transaction back from forge's kept versions
 native diff [<path>]                     your /etc changes against the package defaults
 native clean                             cache, orphans
-native tui                               the interactive browser (today's bash SPM, rebuilt)
+native-tui                               the interactive browser (today's bash SPM, rebuilt); `native` alone opens it
 ```
 
 forge's commands move in under the same binary. On the laptop they run on the
@@ -69,7 +69,7 @@ program.
 ```
                  build server                          laptop
  ┌─────────────────────────────────────┐   ┌──────────────────────────────┐
- │ native serve (forge daemon)            │   │ native (CLI and TUI)            │
+ │ native serve (forge daemon)            │   │ native (CLI) + native-tui       │
  │  tree/ PKGBUILDs + trim patches     │   │  /var/lib/native/native.db         │
  │  origins: Arch, Artix, git, local   │   │    packages, files, deps,    │
  │  builds in a clean chroot           │   │    notes, history            │
@@ -87,7 +87,8 @@ One Cargo workspace:
 | `native-pkg` | reading `.pkg.tar.zst`: `.PKGINFO`, `.MTREE`, `.INSTALL`, file list |
 | `native-tx` | the transaction engine: resolve, download, verify, extract, hooks, undo |
 | `native-forge` | today's forge, moved in |
-| `native` | the CLI and TUI binary |
+| `native` | the CLI binary, the only one that changes the system |
+| `native-tui` | the browser; reads the database, runs `sudo native` for changes |
 
 Phase 1 starts as one crate with modules (`version`, `pkginfo`, `db`,
 `pacman`), split into the workspace once the transaction engine exists.

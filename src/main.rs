@@ -1,35 +1,6 @@
-/// println! that never fails: a closed pipe mustn't stop a transaction half way.
-macro_rules! out {
-    ($($t:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($t)*);
-    }};
-}
-
-/// eprintln! that never fails.
-macro_rules! err {
-    ($($t:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($t)*);
-    }};
-}
-
-mod config;
-mod db;
-mod fetch;
-mod graph;
-mod hooks;
-mod pacconf;
-mod pacman;
-mod pkgfile;
-mod pkginfo;
-mod resolve;
-mod syncdb;
 mod show;
-mod tui;
-mod tx;
-mod ui;
-mod version;
+
+use native_core::{config, db, fetch, graph, out, err, pacconf, pacman, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -55,7 +26,7 @@ struct Cli {
     /// native's configuration
     #[arg(long, default_value = "/etc/native.toml", global = true)]
     config: PathBuf,
-    /// Leave out for the browser
+    /// Leave out for the browser (native-tui)
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -70,20 +41,16 @@ enum Cmd {
         #[arg(long, default_value = "/var/log/pacman.log")]
         log: PathBuf,
     },
-    /// Open the browser on a view (install, remove, update, downgrade, orphans, history) with a search typed in
-    #[command(visible_alias = "b")]
-    Browse {
-        view: Option<String>,
-        query: Vec<String>,
-    },
-    /// Install packages (and what they need) from the repos, or package files from disk; none opens the browser
+    /// Install packages (and what they need) from the repos, or package files from disk
     Install {
+        #[arg(required = true)]
         packages: Vec<String>,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Remove packages and the dependencies only they needed; none opens the browser
+    /// Remove packages and the dependencies only they needed
     Remove {
+        #[arg(required = true)]
         packages: Vec<String>,
         /// Also remove what depends on them
         #[arg(long)]
@@ -125,9 +92,9 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Go back to an older cached version of a package, and hold it there; no package opens the browser
+    /// Go back to an older cached version of a package, and hold it there
     Downgrade {
-        package: Option<String>,
+        package: String,
         /// The version; leave out for the newest older one
         version: Option<String>,
         #[command(flatten)]
@@ -223,26 +190,22 @@ fn main() {
     }
 }
 
+/// No command: hand over to the browser, a separate program so the one
+/// that changes the system stays small. The same options go along.
+fn browser() -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let here = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native-tui"))).filter(|p| p.exists());
+    let e = std::process::Command::new(here.unwrap_or_else(|| "native-tui".into())).args(std::env::args_os().skip(1)).exec();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        bail!("the browser is native-tui, which isn't installed; `native --help` lists the commands");
+    }
+    Err(e.into())
+}
+
 fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
-    let Some(cmd) = cli.cmd.take() else { return tui::run(&cli, None, "") };
-    let browse = match &cmd {
-        Cmd::Browse { view, query } => {
-            let start = match view.as_deref() {
-                None => None,
-                Some(v) => Some(tui::View::named(v).ok_or_else(|| anyhow::anyhow!("no view called {v}: install, remove, update, downgrade, orphans or history"))?),
-            };
-            Some((start, query.join(" ")))
-        }
-        Cmd::Install { packages, .. } if packages.is_empty() => Some((Some(tui::View::Install), String::new())),
-        Cmd::Remove { packages, .. } if packages.is_empty() => Some((Some(tui::View::Remove), String::new())),
-        Cmd::Downgrade { package: None, .. } => Some((Some(tui::View::Downgrade), String::new())),
-        _ => None,
-    };
-    if let Some((start, query)) = browse {
-        return tui::run(&cli, start, &query);
-    }
+    let Some(cmd) = cli.cmd.take() else { return browser() };
     match cmd {
         Cmd::Install { ref packages, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
@@ -291,7 +254,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     let _ = db.set_repo(&p.name, &sp.repo);
                 }
             }
-            let repo = update_repo(cfg, installed, &repo);
+            let repo = resolve::update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             resolve::update(installed, &repo, &hold)
@@ -309,8 +272,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Browse { .. } => unreachable!(),
-        Cmd::Downgrade { package: Some(ref package), ref version, ref tx } => {
+        Cmd::Downgrade { ref package, ref version, ref tx } => {
             let done = transact(&cli, tx, false, |cfg, _db, installed| {
                 let Some(cur) = installed.iter().find(|p| &p.name == package) else { bail!("{package} is not installed") };
                 let mut older: Vec<fetch::Cached> = fetch::cache_index(cfg, &cli.root)
@@ -335,7 +297,6 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Downgrade { package: None, .. } => unreachable!(),
         Cmd::Diff { ref path } => diff(&cli, path.as_deref()),
         Cmd::Defaults { dry_run } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
@@ -583,24 +544,6 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
     }
-}
-
-/// What `update` may take: everything from forge; from upstream only
-/// upgrades of what came from upstream and forge doesn't have yet, and
-/// never an upstream package's replaces.
-fn update_repo(cfg: &Config, installed: &[pkginfo::Package], repo: &[syncdb::SyncPkg]) -> Vec<syncdb::SyncPkg> {
-    let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
-    let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
-    repo.iter()
-        .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
-        .map(|sp| {
-            let mut sp = sp.clone();
-            if cfg.is_upstream(&sp.repo) {
-                sp.pkg.replaces.clear();
-            }
-            sp
-        })
-        .collect()
 }
 
 /// Refresh every repo, showing each as it's done.
@@ -959,11 +902,6 @@ fn clean(cli: &Cli, keep: usize, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-
-fn running_as_root() -> bool {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
-}
 
 fn human(bytes: i64) -> String {
     let b = bytes as f64;

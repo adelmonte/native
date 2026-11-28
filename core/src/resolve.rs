@@ -367,6 +367,25 @@ fn order(install: Vec<Install>) -> Vec<Install> {
     out.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
+
+/// What `update` may take: everything from forge; from upstream only
+/// upgrades of what came from upstream and forge doesn't have yet, and
+/// never an upstream package's replaces.
+pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[SyncPkg]) -> Vec<SyncPkg> {
+    let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
+    let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
+    repo.iter()
+        .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
+        .map(|sp| {
+            let mut sp = sp.clone();
+            if cfg.is_upstream(&sp.repo) {
+                sp.pkg.replaces.clear();
+            }
+            sp
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

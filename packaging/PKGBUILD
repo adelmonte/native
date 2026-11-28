@@ -1,6 +1,7 @@
 # Maintainer: adelmonte
 # Package for this checkout. Build with: cd packaging && makepkg
-pkgname=native
+pkgbase=native
+pkgname=('native' 'native-tui')
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="Package manager for packages built by forge: notes, history, undo, no .pacnew"
@@ -16,19 +17,28 @@ _src=$(cd "$startdir/.." && pwd)
 
 build() {
     cd "$_src"
-    cargo build --release --locked
+    cargo build --release --locked --workspace
 }
 
 check() {
     cd "$_src"
-    cargo test --release --locked -q
+    cargo test --release --locked -q --workspace
 }
 
-package() {
+package_native() {
+    optdepends=('native-tui: the browser `native` opens with no command')
     cd "$_src"
     install -Dm755 target/release/native "$pkgdir/usr/bin/native"
     install -Dm644 contrib/native-sync.hook "$pkgdir/usr/share/libalpm/hooks/native-sync.hook"
     install -Dm755 contrib/rehearse.sh "$pkgdir/usr/share/native/rehearse.sh"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native/LICENSE"
+}
+
+package_native-tui() {
+    pkgdesc="A browser for native in SPM's layout: install, remove, update, downgrade"
+    depends=('native' 'glibc' 'gcc-libs')
+    cd "$_src"
+    install -Dm755 target/release/native-tui "$pkgdir/usr/bin/native-tui"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native-tui/LICENSE"
 }

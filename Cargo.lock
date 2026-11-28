@@ -1022,11 +1022,18 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "crossterm",
+ "libc",
+ "native-core",
+]
+
+[[package]]
+name = "native-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "flate2",
  "libc",
  "md-5",
- "ratatui",
  "rusqlite",
  "serde",
  "sha2",
@@ -1034,6 +1041,17 @@ dependencies = [
  "toml",
  "ureq",
  "zstd",
+]
+
+[[package]]
+name = "native-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "crossterm",
+ "native-core",
+ "ratatui",
 ]
 
 [[package]]
