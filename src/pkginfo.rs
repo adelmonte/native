@@ -39,7 +39,8 @@ pub struct Dep<'a> {
 }
 
 pub fn parse_dep(dep: &str) -> Dep<'_> {
-    let dep = dep.split(':').next().unwrap_or(dep).trim();
+    // An optdepend's description follows ": "; a bare ':' is an epoch.
+    let dep = dep.split(": ").next().unwrap_or(dep).trim();
     for op in [">=", "<=", "=", "<", ">"] {
         if let Some(i) = dep.find(op) {
             // "a>=1": make sure ">=" isn't read as ">" then "=".
@@ -124,5 +125,9 @@ mod tests {
         assert!(parse_dep("sh").satisfied_by(&bash));
         assert!(parse_dep("libreadline.so=8-64").satisfied_by(&bash));
         assert!(!parse_dep("sh>=1").satisfied_by(&bash));
+        let pw = Package { name: "libpipewire".into(), version: "1:1.6.12-1".into(), ..Default::default() };
+        assert_eq!(parse_dep("libpipewire=1:1.6.12-1").version, Some("1:1.6.12-1"));
+        assert!(parse_dep("libpipewire=1:1.6.12-1").satisfied_by(&pw));
+        assert!(!parse_dep("libpipewire>=2:1.0").satisfied_by(&pw));
     }
 }

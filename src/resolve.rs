@@ -133,8 +133,10 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
             .replaces
             .iter()
             .flat_map(|r| {
+                // By name only, as in pacman: replacing whatever merely
+                // provides the name would take out unrelated packages.
                 let d = parse_dep(r);
-                ctx.installed.values().filter(move |p| d.satisfied_by(p)).copied()
+                ctx.installed.values().filter(move |p| p.name == d.name && d.allows(&p.version)).copied()
             })
             .filter(|p| !hold.contains(&p.name))
             .collect();
@@ -382,6 +384,17 @@ mod tests {
         let nl = plan.install.iter().find(|i| i.sp.pkg.name == "newlib").unwrap();
         assert!(!nl.explicit, "inherits the replaced package's reason");
         assert_eq!(plan.remove[0].name, "lib");
+    }
+
+    #[test]
+    fn replaces_matches_names_not_provides() {
+        // booster-git replaces booster; ukigen only provides booster.
+        let mut ukigen = pkg("ukigen", "0.1.5-1", &[]);
+        ukigen.provides = vec!["booster".into()];
+        let mut booster = pkg("booster-git", "0.13-1", &[]);
+        booster.replaces = vec!["booster".into()];
+        let plan = update(&[ukigen.clone()], &[sp(ukigen), sp(booster)], &[]).unwrap();
+        assert!(plan.is_empty(), "ukigen must stay");
     }
 
     #[test]
