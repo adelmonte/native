@@ -1,0 +1,426 @@
+//! Turning a request (install these, remove those, update everything) into a
+//! plan: which packages to install, upgrade and remove, in what order, with
+//! every dependency met and no conflicts left. Nothing here touches the system.
+
+use crate::graph::Graph;
+use crate::pkginfo::{Package, parse_dep};
+use crate::syncdb::SyncPkg;
+use crate::version::vercmp;
+use anyhow::{Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Removing these needs `--force`: the system doesn't run without them.
+pub const PROTECTED: &[&str] = &["glibc", "bash", "spm", "init-sv"];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Why {
+    Requested,
+    /// Needed by this package.
+    Dependency(String),
+    Upgrade,
+    /// Same version, rebuilt by forge.
+    Rebuild,
+    /// Takes the place of these installed packages.
+    Replaces(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Install {
+    pub sp: SyncPkg,
+    pub explicit: bool,
+    /// The installed version this replaces, for upgrades and rebuilds.
+    pub old: Option<String>,
+    pub why: Why,
+}
+
+#[derive(Debug, Clone)]
+pub struct Remove {
+    pub name: String,
+    pub version: String,
+    pub why: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Plan {
+    /// In dependency order: dependencies before the packages that need them.
+    pub install: Vec<Install>,
+    pub remove: Vec<Remove>,
+}
+
+impl Plan {
+    pub fn is_empty(&self) -> bool {
+        self.install.is_empty() && self.remove.is_empty()
+    }
+}
+
+struct Ctx<'a> {
+    installed: BTreeMap<&'a str, &'a Package>,
+    /// The first repo offering a name wins (repos are in priority order).
+    repo: BTreeMap<&'a str, &'a SyncPkg>,
+    repo_list: &'a [SyncPkg],
+}
+
+impl<'a> Ctx<'a> {
+    fn new(installed: &'a [Package], repo: &'a [SyncPkg]) -> Ctx<'a> {
+        let mut by_name = BTreeMap::new();
+        for sp in repo {
+            by_name.entry(sp.pkg.name.as_str()).or_insert(sp);
+        }
+        Ctx { installed: installed.iter().map(|p| (p.name.as_str(), p)).collect(), repo: by_name, repo_list: repo }
+    }
+
+    /// The repo package for a dependency: the one with that exact name if it
+    /// fits, else the only package providing it.
+    fn provider(&self, dep: &str) -> Result<Option<&'a SyncPkg>> {
+        let d = parse_dep(dep);
+        if let Some(sp) = self.repo.get(d.name)
+            && d.satisfied_by(&sp.pkg)
+        {
+            return Ok(Some(sp));
+        }
+        let mut found: Vec<&SyncPkg> = self.repo_list.iter().filter(|sp| d.satisfied_by(&sp.pkg)).collect();
+        found.dedup_by(|a, b| a.pkg.name == b.pkg.name);
+        match found.len() {
+            0 => Ok(None),
+            1 => Ok(Some(found[0])),
+            _ => {
+                let names: Vec<&str> = found.iter().map(|sp| sp.pkg.name.as_str()).collect();
+                bail!("several packages provide {dep}: {}; install the one you want by name", names.join(", "))
+            }
+        }
+    }
+}
+
+/// Install `targets` (names, or names something provides), with their dependencies.
+pub fn install(installed: &[Package], repo: &[SyncPkg], targets: &[String]) -> Result<Plan> {
+    let ctx = Ctx::new(installed, repo);
+    let mut plan = Plan::default();
+    for t in targets {
+        let Some(sp) = ctx.provider(t)? else { bail!("no repo has {t}") };
+        if plan.install.iter().any(|i| i.sp.pkg.name == sp.pkg.name) {
+            continue;
+        }
+        let old = ctx.installed.get(sp.pkg.name.as_str()).map(|p| p.version.clone());
+        plan.install.push(Install { sp: sp.clone(), explicit: true, old, why: Why::Requested });
+    }
+    complete(&ctx, plan)
+}
+
+/// Upgrade everything that has a newer version, swap in same-version rebuilds,
+/// and take packages that replace installed ones.
+pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Result<Plan> {
+    let ctx = Ctx::new(installed, repo);
+    let mut plan = Plan::default();
+    for p in installed {
+        if hold.contains(&p.name) {
+            continue;
+        }
+        let Some(sp) = ctx.repo.get(p.name.as_str()) else { continue };
+        let why = match vercmp(&sp.pkg.version, &p.version) {
+            std::cmp::Ordering::Greater => Why::Upgrade,
+            // forge rebuilt it at the same version: take the new build.
+            std::cmp::Ordering::Equal if sp.pkg.build_date != 0 && sp.pkg.build_date != p.build_date => Why::Rebuild,
+            _ => continue,
+        };
+        plan.install.push(Install { sp: (*sp).clone(), explicit: p.explicit, old: Some(p.version.clone()), why });
+    }
+    for sp in repo {
+        if ctx.installed.contains_key(sp.pkg.name.as_str()) || plan.install.iter().any(|i| i.sp.pkg.name == sp.pkg.name) {
+            continue;
+        }
+        let replaced: Vec<&Package> = sp
+            .pkg
+            .replaces
+            .iter()
+            .flat_map(|r| {
+                let d = parse_dep(r);
+                ctx.installed.values().filter(move |p| d.satisfied_by(p)).copied()
+            })
+            .filter(|p| !hold.contains(&p.name))
+            .collect();
+        if replaced.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = replaced.iter().map(|p| p.name.clone()).collect();
+        for p in &replaced {
+            plan.remove.push(Remove { name: p.name.clone(), version: p.version.clone(), why: format!("replaced by {}", sp.pkg.name) });
+        }
+        plan.install.push(Install { sp: sp.clone(), explicit: replaced.iter().any(|p| p.explicit), old: None, why: Why::Replaces(names) });
+    }
+    complete(&ctx, plan)
+}
+
+/// Remove `targets` and the dependencies only they needed. With `cascade`,
+/// also remove what depends on the targets.
+pub fn remove(installed: &[Package], targets: &[String], cascade: bool, force: bool) -> Result<Plan> {
+    let g = Graph::new(installed);
+    let mut set: BTreeSet<&str> = BTreeSet::new();
+    for t in targets {
+        let Some(p) = g.get(t) else { bail!("{t} is not installed") };
+        if PROTECTED.contains(&p.name.as_str()) && !force {
+            bail!("{t} is needed to run the system; use --force if you really mean it");
+        }
+        set.insert(&p.name);
+    }
+    if cascade {
+        let mut more = true;
+        while more {
+            let add: Vec<&str> = set.iter().flat_map(|n| g.needed_by(n)).filter(|n| !set.contains(n)).collect();
+            more = !add.is_empty();
+            set.extend(add);
+        }
+    } else {
+        for t in &set {
+            let users: Vec<&str> = g.needed_by(t).into_iter().filter(|u| !set.contains(u)).collect();
+            if !users.is_empty() {
+                bail!("{t} is needed by {}; remove those too, or use --cascade", users.join(", "));
+            }
+        }
+    }
+    // Dependencies that only the removed packages needed go too.
+    loop {
+        let add: Vec<&str> = installed
+            .iter()
+            .filter(|p| !p.explicit && !set.contains(p.name.as_str()))
+            .filter(|p| {
+                let users = g.needed_by(&p.name);
+                !users.is_empty() && users.iter().all(|u| set.contains(u))
+            })
+            .map(|p| p.name.as_str())
+            .collect();
+        if add.is_empty() {
+            break;
+        }
+        set.extend(add);
+    }
+    let requested: BTreeSet<&str> = targets.iter().map(String::as_str).collect();
+    let plan = Plan {
+        install: vec![],
+        remove: set
+            .iter()
+            .map(|n| {
+                let p = g.get(n).unwrap();
+                let why = if requested.contains(n) { "requested".into() } else if cascade && !p.explicit { "no longer needed".into() } else if cascade { "depends on a removed package".into() } else { "no longer needed".into() };
+                Remove { name: p.name.clone(), version: p.version.clone(), why }
+            })
+            .collect(),
+    };
+    check(&Ctx::new(installed, &[]), &plan)?;
+    Ok(plan)
+}
+
+/// The packages the system would have after the plan.
+fn world<'a>(ctx: &Ctx<'a>, plan: &'a Plan) -> Vec<&'a Package> {
+    let gone: BTreeSet<&str> = plan.remove.iter().map(|r| r.name.as_str()).chain(plan.install.iter().map(|i| i.sp.pkg.name.as_str())).collect();
+    ctx.installed.values().filter(|p| !gone.contains(p.name.as_str())).copied().chain(plan.install.iter().map(|i| &i.sp.pkg)).collect()
+}
+
+/// Add missing dependencies and conflict removals until the plan is complete,
+/// then check it and put the installs in order.
+fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
+    loop {
+        let mut add: Vec<Install> = vec![];
+        let mut drop: Vec<Remove> = vec![];
+        {
+            let w = world(ctx, &plan);
+            for i in &plan.install {
+                for dep in &i.sp.pkg.depends {
+                    let d = parse_dep(dep);
+                    if w.iter().any(|p| d.satisfied_by(p)) || add.iter().any(|a| d.satisfied_by(&a.sp.pkg)) {
+                        continue;
+                    }
+                    let Some(sp) = ctx.provider(dep)? else { bail!("{} needs {dep}, which no repo has", i.sp.pkg.name) };
+                    let old = ctx.installed.get(sp.pkg.name.as_str()).map(|p| p.version.clone());
+                    let explicit = ctx.installed.get(sp.pkg.name.as_str()).is_some_and(|p| p.explicit);
+                    add.push(Install { sp: sp.clone(), explicit, old, why: Why::Dependency(i.sp.pkg.name.clone()) });
+                }
+            }
+            // An installed package that stays but conflicts with a new one goes
+            // only if the new one says it takes its place.
+            for i in &plan.install {
+                let new = &i.sp.pkg;
+                for p in &w {
+                    if p.name == new.name || !ctx.installed.contains_key(p.name.as_str()) || plan.install.iter().any(|j| j.sp.pkg.name == p.name) {
+                        continue;
+                    }
+                    let clash = new.conflicts.iter().any(|c| parse_dep(c).satisfied_by(p)) || p.conflicts.iter().any(|c| parse_dep(c).satisfied_by(new));
+                    if !clash {
+                        continue;
+                    }
+                    let takes_place = new.replaces.iter().chain(new.provides.iter()).any(|r| parse_dep(r).name == p.name);
+                    if !takes_place {
+                        bail!("{} conflicts with installed {}; remove {} first", new.name, p.name, p.name);
+                    }
+                    if !drop.iter().any(|r| r.name == p.name) {
+                        drop.push(Remove { name: p.name.clone(), version: p.version.clone(), why: format!("replaced by {}", new.name) });
+                    }
+                }
+            }
+        }
+        if add.is_empty() && drop.is_empty() {
+            break;
+        }
+        for a in add {
+            if !plan.install.iter().any(|i| i.sp.pkg.name == a.sp.pkg.name) {
+                plan.install.push(a);
+            }
+        }
+        plan.remove.extend(drop);
+    }
+    check(ctx, &plan)?;
+    plan.install = order(plan.install);
+    Ok(plan)
+}
+
+/// Every package left after the plan has its dependencies, and no two conflict.
+fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
+    let w = world(ctx, plan);
+    let mut problems = vec![];
+    for p in &w {
+        for dep in &p.depends {
+            let d = parse_dep(dep);
+            if !w.iter().any(|q| d.satisfied_by(q)) {
+                problems.push(format!("{} needs {dep}", p.name));
+            }
+        }
+        for c in &p.conflicts {
+            let d = parse_dep(c);
+            if let Some(q) = w.iter().find(|q| q.name != p.name && d.satisfied_by(q)) {
+                problems.push(format!("{} conflicts with {}", p.name, q.name));
+            }
+        }
+    }
+    if !problems.is_empty() {
+        problems.sort();
+        problems.dedup();
+        bail!("this would leave the system broken:\n  {}", problems.join("\n  "));
+    }
+    Ok(())
+}
+
+/// Dependencies first. Cycles (rare, e.g. a library and its tools) keep
+/// their relative order.
+fn order(install: Vec<Install>) -> Vec<Install> {
+    let names: Vec<String> = install.iter().map(|i| i.sp.pkg.name.clone()).collect();
+    let mut done: BTreeSet<usize> = BTreeSet::new();
+    let mut out = vec![];
+    fn visit(i: usize, install: &[Install], names: &[String], done: &mut BTreeSet<usize>, stack: &mut BTreeSet<usize>, out: &mut Vec<usize>) {
+        if done.contains(&i) || !stack.insert(i) {
+            return;
+        }
+        for dep in &install[i].sp.pkg.depends {
+            let d = parse_dep(dep);
+            if let Some(j) = (0..names.len()).find(|&j| d.satisfied_by(&install[j].sp.pkg)) {
+                visit(j, install, names, done, stack, out);
+            }
+        }
+        stack.remove(&i);
+        if done.insert(i) {
+            out.push(i);
+        }
+    }
+    for i in 0..install.len() {
+        visit(i, &install, &names, &mut done, &mut BTreeSet::new(), &mut out);
+    }
+    let mut slots: Vec<Option<Install>> = install.into_iter().map(Some).collect();
+    out.into_iter().map(|i| slots[i].take().unwrap()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(name: &str, version: &str, deps: &[&str]) -> Package {
+        Package {
+            name: name.into(),
+            version: version.into(),
+            explicit: true,
+            build_date: 1,
+            depends: deps.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+    fn sp(p: Package) -> SyncPkg {
+        SyncPkg { repo: "forge".into(), filename: format!("{}-{}.pkg.tar.zst", p.name, p.version), csize: 0, sha256: String::new(), pkg: p }
+    }
+    fn names(plan: &Plan) -> Vec<&str> {
+        plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect()
+    }
+
+    #[test]
+    fn installs_with_dependencies_in_order() {
+        let installed = vec![pkg("glibc", "2.42-1", &[])];
+        let repo = vec![sp(pkg("glibc", "2.42-1", &[])), sp(pkg("app", "1-1", &["libfoo>=2", "glibc"])), sp(pkg("libfoo", "2.1-1", &["glibc"]))];
+        let plan = install(&installed, &repo, &["app".into()]).unwrap();
+        assert_eq!(names(&plan), ["libfoo", "app"]);
+        assert!(plan.install[1].explicit && !plan.install[0].explicit);
+        assert_eq!(plan.install[0].why, Why::Dependency("app".into()));
+    }
+
+    #[test]
+    fn missing_dependency_is_an_error() {
+        let repo = vec![sp(pkg("app", "1-1", &["nothere"]))];
+        let e = install(&[], &repo, &["app".into()]).unwrap_err().to_string();
+        assert!(e.contains("needs nothere"), "{e}");
+    }
+
+    #[test]
+    fn update_takes_newer_rebuilt_and_replacing_packages() {
+        let mut old_lib = pkg("lib", "1-1", &[]);
+        old_lib.explicit = false;
+        let installed = vec![pkg("a", "1-1", &[]), pkg("b", "2-1", &[]), old_lib, pkg("held", "1-1", &[])];
+        let mut rebuilt_b = pkg("b", "2-1", &[]);
+        rebuilt_b.build_date = 2;
+        let mut newlib = pkg("newlib", "1-1", &[]);
+        newlib.replaces = vec!["lib".into()];
+        let repo = vec![sp(pkg("a", "1.1-1", &[])), sp(rebuilt_b), sp(newlib), sp(pkg("held", "2-1", &[]))];
+        let plan = update(&installed, &repo, &["held".into()]).unwrap();
+        let mut n = names(&plan);
+        n.sort();
+        assert_eq!(n, ["a", "b", "newlib"]);
+        assert_eq!(plan.install.iter().find(|i| i.sp.pkg.name == "b").unwrap().why, Why::Rebuild);
+        let nl = plan.install.iter().find(|i| i.sp.pkg.name == "newlib").unwrap();
+        assert!(!nl.explicit, "inherits the replaced package's reason");
+        assert_eq!(plan.remove[0].name, "lib");
+    }
+
+    #[test]
+    fn upgrade_that_breaks_a_dependent_is_refused() {
+        let installed = vec![pkg("lib", "1-1", &[]), pkg("app", "1-1", &["lib<2"])];
+        let repo = vec![sp(pkg("lib", "2-1", &[])), sp(pkg("app", "1-1", &["lib<2"]))];
+        let e = update(&installed, &repo, &[]).unwrap_err().to_string();
+        assert!(e.contains("app needs lib<2"), "{e}");
+    }
+
+    #[test]
+    fn conflicts() {
+        let installed = vec![pkg("foo", "1-1", &[])];
+        let mut git = pkg("foo-git", "2-1", &[]);
+        git.conflicts = vec!["foo".into()];
+        git.provides = vec!["foo".into()];
+        let mut other = pkg("bar", "1-1", &[]);
+        other.conflicts = vec!["foo".into()];
+        let repo = vec![sp(git), sp(other)];
+        let plan = install(&installed, &repo, &["foo-git".into()]).unwrap();
+        assert_eq!(plan.remove[0].name, "foo");
+        let e = install(&installed, &repo, &["bar".into()]).unwrap_err().to_string();
+        assert!(e.contains("conflicts with installed foo"), "{e}");
+    }
+
+    #[test]
+    fn removes_unneeded_dependencies() {
+        let mut lib = pkg("lib", "1-1", &[]);
+        lib.explicit = false;
+        let mut shared = pkg("shared", "1-1", &[]);
+        shared.explicit = false;
+        let installed = vec![pkg("glibc", "1-1", &[]), pkg("app", "1-1", &["lib", "shared"]), pkg("other", "1-1", &["shared"]), lib, shared];
+        let plan = remove(&installed, &["app".into()], false, false).unwrap();
+        let n: Vec<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(n, ["app", "lib"]);
+        let e = remove(&installed, &["shared".into()], false, false).unwrap_err().to_string();
+        assert!(e.contains("needed by app, other"), "{e}");
+        let plan = remove(&installed, &["shared".into()], true, false).unwrap();
+        assert_eq!(plan.remove.len(), 4);
+        assert!(remove(&installed, &["glibc".into()], false, false).is_err());
+    }
+}

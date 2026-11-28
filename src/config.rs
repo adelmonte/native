@@ -1,0 +1,80 @@
+//! /etc/spm.toml. Every setting has a default; paths are inside `root`.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Repo {
+    pub name: String,
+    /// Base URL holding <name>.db and the packages (http(s):// or file://).
+    pub server: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub repos: Vec<Repo>,
+    /// Downloaded packages.
+    pub cache_dir: PathBuf,
+    /// Downloaded repo databases.
+    pub repo_dir: PathBuf,
+    /// gpgv keyring that package and database signatures are checked against.
+    pub keyring: PathBuf,
+    /// Check signatures. Only turned off for tests.
+    pub verify: bool,
+    /// Hook directories; a file in a later one replaces one of the same name.
+    pub hook_dirs: Vec<PathBuf>,
+    /// Also keep pacman's local database up to date, so pacman and anything
+    /// that reads its database keep working.
+    pub pacman_compat: bool,
+    /// Never upgrade these.
+    pub hold: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            repos: vec![],
+            cache_dir: "/var/cache/spm/pkg".into(),
+            repo_dir: "/var/cache/spm/repos".into(),
+            keyring: "/etc/spm/keys/forge.gpg".into(),
+            verify: true,
+            hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/spm/hooks", "/etc/pacman.d/hooks", "/etc/spm/hooks"]
+                .map(PathBuf::from)
+                .to_vec(),
+            pacman_compat: true,
+            hold: vec![],
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}
+
+/// `p` (an absolute path) inside `root`.
+pub fn in_root(root: &Path, p: &Path) -> PathBuf {
+    root.join(p.strip_prefix("/").unwrap_or(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_config() {
+        let c: Config = toml::from_str("hold = [\"linux\"]\n[[repos]]\nname = \"forge\"\nserver = \"http://h:8081/forge\"\n").unwrap();
+        assert_eq!(c.repos[0].name, "forge");
+        assert_eq!(c.hold, ["linux"]);
+        assert!(c.verify);
+        assert_eq!(in_root(Path::new("/mnt"), Path::new("/var/lib/spm")), Path::new("/mnt/var/lib/spm"));
+    }
+}

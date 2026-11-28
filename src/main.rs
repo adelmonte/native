@@ -1,7 +1,12 @@
+mod config;
 mod db;
+mod fetch;
 mod graph;
 mod pacman;
+mod pkgfile;
 mod pkginfo;
+mod resolve;
+mod syncdb;
 mod version;
 
 use anyhow::{Result, bail};

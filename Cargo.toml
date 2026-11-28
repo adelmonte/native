@@ -9,6 +9,14 @@ description = "Package manager: installs what forge builds; notes, history, one 
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 rusqlite = "0.37"
+flate2 = "1"
+md-5 = "0.10"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tar = "0.4"
+toml = "0.9"
+ureq = "2"
+zstd = { version = "0.13", features = ["pkg-config"] }
 
 [profile.release]
 lto = true
