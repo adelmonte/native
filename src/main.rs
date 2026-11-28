@@ -534,7 +534,10 @@ fn run(mut cli: Cli) -> Result<()> {
                 };
                 println!("{}  {:12} {} {v}", h.time, h.action, h.package);
             }
-            if let Some(t) = db.last_sync()? {
+            // Only worth saying while pacman does the installing.
+            if db.last_tx()?.is_none()
+                && let Some(t) = db.last_sync()?
+            {
                 println!("(last synced from pacman {t})");
             }
             Ok(())
@@ -601,7 +604,7 @@ fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan) -> Result<std::
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     let Some(sp) = queue.get(i) else { break };
-                    let r = if sp.repo == LOCAL { Ok(PathBuf::from(&sp.filename)) } else { fetch::package(cfg, root, sp) };
+                    let r = if sp.repo == LOCAL { fetch::keep_local(cfg, root, Path::new(&sp.filename)) } else { fetch::package(cfg, root, sp) };
                     match r {
                         Ok(p) => {
                             results.lock().unwrap().insert(sp.pkg.name.clone(), p);
@@ -705,7 +708,7 @@ fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package])
     let mut hold = vec![];
     let mut missing = vec![];
     let mut skipped = vec![];
-    for (action, pkg, old, _new, explicit) in t.changes.iter().rev() {
+    for (action, pkg, old, new, explicit) in t.changes.iter().rev() {
         let old = old.as_deref().unwrap_or("");
         match action.as_str() {
             "installed" => removes.push(pkg.clone()),
@@ -713,7 +716,8 @@ fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package])
                 Some(path) => {
                     let explicit = installed.iter().find(|p| &p.name == pkg).map(|p| p.explicit).unwrap_or(*explicit);
                     installs.push((local_sp(&path)?, explicit));
-                    if action != "removed" {
+                    // Going back to an older version: held, or the next update redoes it.
+                    if action == "upgraded" || (action != "removed" && new.as_deref().is_some_and(|n| version::vercmp(old, n).is_lt())) {
                         hold.push(pkg.clone());
                     }
                 }

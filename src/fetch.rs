@@ -110,6 +110,20 @@ pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
     Ok(file)
 }
 
+/// A package file installed from disk, copied into the cache so undo and
+/// downgrade can find it later. Returns the cached path.
+pub fn keep_local(cfg: &Config, root: &Path, file: &Path) -> Result<PathBuf> {
+    let dir = in_root(root, &cfg.cache_dir);
+    std::fs::create_dir_all(&dir)?;
+    let dest = dir.join(file.file_name().context("package file without a name")?);
+    if dest != file {
+        let tmp = PathBuf::from(format!("{}.part", dest.display()));
+        std::fs::copy(file, &tmp).with_context(|| format!("copying {} into the cache", file.display()))?;
+        std::fs::rename(&tmp, &dest)?;
+    }
+    Ok(dest)
+}
+
 /// A package file in a cache directory.
 #[derive(Debug, Clone)]
 pub struct Cached {
