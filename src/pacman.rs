@@ -156,6 +156,28 @@ pub fn remove_local(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Append lines to pacman's log in its own format, so the log stays
+/// continuous for pacman, paclog and anything else that reads it.
+pub fn log(root: &Path, tag: &str, line: &str) {
+    use std::io::Write;
+    let path = root.join("var/log/pacman.log");
+    let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(&path) else { return };
+    let _ = writeln!(f, "[{}] [{tag}] {line}", local_time());
+}
+
+/// Now, as pacman writes it: 2026-11-28T00:45:12-0500.
+fn local_time() -> String {
+    // SAFETY: localtime_r and strftime with valid pointers and a sized buffer.
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), c"%Y-%m-%dT%H:%M:%S%z".as_ptr(), &tm);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
 /// One package change from pacman.log.
 #[derive(Debug, PartialEq)]
 pub struct LogEntry {
@@ -233,6 +255,20 @@ mod tests {
         write_local(&dir, &newer).unwrap();
         let back = read_local(&dir).unwrap();
         assert_eq!((back.len(), back[0].version.as_str()), (1, "1.1-1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_log_lines_pacman_can_read() {
+        let dir = std::env::temp_dir().join(format!("spm-pacman-log-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("var/log")).unwrap();
+        log(&dir, "ALPM", "upgraded foo (1:1.0-1 -> 1:1.1-1)");
+        log(&dir, "ALPM", "removed bar (2-1)");
+        let text = std::fs::read_to_string(dir.join("var/log/pacman.log")).unwrap();
+        let e = read_log(&text);
+        assert_eq!(e.len(), 2);
+        assert_eq!((e[0].old.as_deref(), e[0].new.as_deref()), (Some("1:1.0-1"), Some("1:1.1-1")));
+        assert!(e[0].time.len() == 24 && e[0].time.contains('T'), "{}", e[0].time);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -239,6 +239,9 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
     let _signals = SignalGuard::new();
     db.begin_tx(&opts.command, &planned)?;
+    if cfg.pacman_compat {
+        pacman::log(root, "NATIVE", &format!("Running 'native {}'", opts.command));
+    }
 
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     for r in removal_order(db, plan)? {
@@ -251,6 +254,9 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
         remove_files(root, db, &old, &BTreeSet::new(), &mut outcome)?;
         db.record_remove(&old.name, &old.version, old.explicit)?;
+        if cfg.pacman_compat {
+            pacman::log(root, "ALPM", &format!("removed {} ({})", old.name, old.version));
+        }
         if cfg.pacman_compat {
             pacman::remove_local(&pacman_db, &old.name)?;
         }
@@ -294,6 +300,13 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         };
         db.record_install(&info, action, old.as_ref().map(|o| o.version.as_str()))?;
         if cfg.pacman_compat {
+            let vers = match &old {
+                Some(o) if action != "reinstalled" => format!("{} -> {}", o.version, info.version),
+                _ => info.version.clone(),
+            };
+            pacman::log(root, "ALPM", &format!("{action} {} ({vers})", info.name));
+        }
+        if cfg.pacman_compat {
             pacman::write_local(&pacman_db, &info)?;
             let pdir = pacman_db.join(format!("{}-{}", info.name, info.version));
             if let Some(m) = &pf.mtree {
@@ -319,6 +332,9 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     }
 
     db.finish_tx()?;
+    if cfg.pacman_compat {
+        pacman::log(root, "ALPM", "transaction completed");
+    }
     hooks::run(&hook_list, false, &changes, root)?;
     Ok(outcome)
 }
