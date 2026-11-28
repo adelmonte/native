@@ -156,7 +156,9 @@ impl Db {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        // A rollback journal, not WAL: readers without write access to the
+        // directory (every user running `native list`) can open it.
+        conn.pragma_update(None, "journal_mode", "DELETE")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let has_meta: bool =
             conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'meta'", [], |r| r.get::<_, i64>(0))? > 0;
@@ -535,6 +537,21 @@ fn iso_offset(t: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_without_write_access_to_its_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("native-db-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("native.db");
+        Db::open_rw(&path).unwrap().sync(&[pkg("a", "1", &[])], "pacman").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let r = Db::open(&path).and_then(|db| db.packages());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.unwrap().len(), 1);
+    }
 
     fn pkg(name: &str, version: &str, deps: &[&str]) -> Package {
         Package {
