@@ -185,7 +185,7 @@ pub mod tests {
 
     #[test]
     fn reads_a_package() {
-        let dir = std::env::temp_dir().join(format!("spm-pkgfile-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("native-pkgfile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = make_pkg(
             &dir,

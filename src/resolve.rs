@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Removing these needs `--force`: the system doesn't run without them.
-pub const PROTECTED: &[&str] = &["glibc", "bash", "spm", "init-sv"];
+pub const PROTECTED: &[&str] = &["glibc", "bash", "native", "init-sv"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Why {

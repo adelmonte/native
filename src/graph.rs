@@ -96,7 +96,7 @@ impl<'a> Graph<'a> {
     }
 
     /// Dependencies that nothing needs any more, including ones only needed
-    /// by other such packages (what `spm remove` would take along).
+    /// by other such packages (what `native remove` would take along).
     pub fn orphans(&self) -> Vec<&'a str> {
         let mut gone: BTreeSet<&str> = BTreeSet::new();
         loop {

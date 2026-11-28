@@ -79,7 +79,7 @@ pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
         if !db.exists() {
-            bail!("no {} database yet; run `spm update` first", r.name);
+            bail!("no {} database yet; run `native update` first", r.name);
         }
         all.extend(syncdb::read(&r.name, &db)?);
     }

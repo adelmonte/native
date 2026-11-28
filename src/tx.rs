@@ -31,7 +31,7 @@ pub struct Options {
 pub struct Outcome {
     /// Config files you changed whose package default changed too.
     pub kept_configs: Vec<String>,
-    /// Config files of removed packages that you'd changed, kept as .spmsave.
+    /// Config files of removed packages that you'd changed, kept as .saved.
     pub saved_configs: Vec<String>,
 }
 
@@ -40,12 +40,12 @@ struct Lock(PathBuf);
 
 impl Lock {
     fn take(root: &Path) -> Result<Lock> {
-        let path = in_root(root, Path::new("/var/lib/spm/lock"));
+        let path = in_root(root, Path::new("/var/lib/native/lock"));
         std::fs::create_dir_all(path.parent().unwrap())?;
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(_) => Ok(Lock(path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("another spm transaction is running (or one crashed: remove {} if nothing is running)", path.display())
+                bail!("another native transaction is running (or one crashed: remove {} if nothing is running)", path.display())
             }
             Err(e) => Err(e.into()),
         }
@@ -110,8 +110,8 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
 
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
-    // That hook mirrors pacman's transactions; spm records its own.
-    hook_list.retain(|h| h.name != "spm-sync.hook");
+    // That hook mirrors pacman's transactions; native records its own.
+    hook_list.retain(|h| h.name != "native-sync.hook");
     hooks::run(&hook_list, true, &changes, root)?;
 
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
@@ -218,7 +218,7 @@ fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::
 }
 
 fn script_dir(root: &Path, name: &str) -> PathBuf {
-    in_root(root, Path::new("/var/lib/spm/scripts")).join(name)
+    in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
 
 fn db_install_script(root: &Path, name: &str) -> Option<String> {
@@ -231,7 +231,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     if !script.contains(func) {
         return Ok(());
     }
-    let rel = format!("tmp/spm-{}-{name}.install", std::process::id());
+    let rel = format!("tmp/native-{}-{name}.install", std::process::id());
     let host = root.join(&rel);
     std::fs::create_dir_all(host.parent().unwrap())?;
     std::fs::write(&host, script)?;
@@ -239,7 +239,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
         "/usr/bin/bash".into(),
         "-c".into(),
         r#". "$1"; shift; f=$1; shift; if declare -F "$f" >/dev/null; then "$f" "$@"; fi"#.into(),
-        "spm".into(),
+        "native".into(),
         format!("/{rel}"),
         func.into(),
     ];
@@ -422,7 +422,7 @@ fn set_link_mtime(path: &Path, mtime: u64) {
 
 fn tmp_name(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    dest.with_file_name(format!(".spm-{}-{name}", std::process::id()))
+    dest.with_file_name(format!(".native-{}-{name}", std::process::id()))
 }
 
 fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, u64)>, mtime: Option<u64>) -> Result<()> {
@@ -475,7 +475,7 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
 
 /// Remove a package's files that aren't in `keep` (the new version's files)
 /// and aren't owned by another package. Changed config files are kept as
-/// .spmsave. Emptied directories go too.
+/// .saved. Emptied directories go too.
 fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &HashMap<String, String>, outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
@@ -496,9 +496,9 @@ fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &Hash
                 continue;
             }
             if path.exists() && md5_file(&path).ok().as_deref() != Some(*hash) {
-                let saved = PathBuf::from(format!("{}.spmsave", path.display()));
+                let saved = PathBuf::from(format!("{}.saved", path.display()));
                 std::fs::rename(&path, &saved)?;
-                outcome.saved_configs.push(format!("/{f}.spmsave"));
+                outcome.saved_configs.push(format!("/{f}.saved"));
                 continue;
             }
         }
@@ -534,11 +534,11 @@ mod tests {
     }
 
     fn env(name: &str) -> Env {
-        let dir = std::env::temp_dir().join(format!("spm-tx-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("native-tx-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
-        let db = Db::open_rw(&root.join("var/lib/spm/spm.db")).unwrap();
+        let db = Db::open_rw(&root.join("var/lib/native/native.db")).unwrap();
         Env { dir, root, cfg: Config { verify: false, ..Default::default() }, db }
     }
 
@@ -596,8 +596,8 @@ mod tests {
         let out = apply(&mut e, &plan, &[]);
         assert!(!e.root.join("usr/bin/hello").exists());
         assert!(!e.root.join("etc/other.conf").exists());
-        assert_eq!(out.saved_configs, ["/etc/hello.conf.spmsave"]);
-        assert!(e.root.join("etc/hello.conf.spmsave").exists());
+        assert_eq!(out.saved_configs, ["/etc/hello.conf.saved"]);
+        assert!(e.root.join("etc/hello.conf.saved").exists());
         assert!(!e.root.join("usr/share/defaults/etc/hello.conf").exists());
         assert!(e.db.package("hello").unwrap().is_none());
         let h = e.db.history(Some("hello"), 10).unwrap();
@@ -623,7 +623,7 @@ mod tests {
         }
         assert!(!e.root.join("usr/bin/b").exists(), "nothing of b was written");
         assert_eq!(std::fs::read(e.root.join("usr/bin/tool")).unwrap(), b"a");
-        assert!(!e.root.join("var/lib/spm/lock").exists(), "lock released after a failure");
+        assert!(!e.root.join("var/lib/native/lock").exists(), "lock released after a failure");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

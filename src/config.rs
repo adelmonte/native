@@ -1,4 +1,4 @@
-//! /etc/spm.toml. Every setting has a default; paths are inside `root`.
+//! /etc/native.toml. Every setting has a default; paths are inside `root`.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -37,11 +37,11 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             repos: vec![],
-            cache_dir: "/var/cache/spm/pkg".into(),
-            repo_dir: "/var/cache/spm/repos".into(),
-            keyring: "/etc/spm/keys/forge.gpg".into(),
+            cache_dir: "/var/cache/native/pkg".into(),
+            repo_dir: "/var/cache/native/repos".into(),
+            keyring: "/etc/native/keys/forge.gpg".into(),
             verify: true,
-            hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/spm/hooks", "/etc/pacman.d/hooks", "/etc/spm/hooks"]
+            hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/native/hooks", "/etc/pacman.d/hooks", "/etc/native/hooks"]
                 .map(PathBuf::from)
                 .to_vec(),
             pacman_compat: true,
@@ -75,6 +75,6 @@ mod tests {
         assert_eq!(c.repos[0].name, "forge");
         assert_eq!(c.hold, ["linux"]);
         assert!(c.verify);
-        assert_eq!(in_root(Path::new("/mnt"), Path::new("/var/lib/spm")), Path::new("/mnt/var/lib/spm"));
+        assert_eq!(in_root(Path::new("/mnt"), Path::new("/var/lib/native")), Path::new("/mnt/var/lib/native"));
     }
 }

@@ -1,5 +1,5 @@
-//! Reading pacman's local database (/var/lib/pacman/local) and log, so spm
-//! can mirror what pacman installed until spm does the installing itself.
+//! Reading pacman's local database (/var/lib/pacman/local) and log, so native
+//! can mirror what pacman installed until native does the installing itself.
 
 use crate::pkginfo::Package;
 use anyhow::{Context, Result};
@@ -84,7 +84,7 @@ fn parse_files(text: &str, p: &mut Package) {
 
 /// Write one package into a pacman local database, replacing any other
 /// version of it, so pacman (and anything reading its database) still sees
-/// what spm installed.
+/// what native installed.
 pub fn write_local(dir: &Path, p: &Package) -> Result<()> {
     remove_local(dir, &p.name)?;
     // pacman refuses a local database without this.
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn writes_what_it_reads() {
-        let dir = std::env::temp_dir().join(format!("spm-pacman-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("native-pacman-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let p = Package {

@@ -1,59 +1,62 @@
-# spm: plan
+# native: plan
 
-One tool that replaces pacman, yay, the forge client and the old bash SPM.
-Packages are built by forge (from source, tuned, signed) and installed by spm.
+One tool that replaces pacman, yay and the forge client on Native Linux.
+Packages are built by forge (from source, tuned, signed) and installed by native.
 This file is the plan. It changes as decisions are made.
 
 ## Decisions so far
 
-- **Name:** `spm`, everywhere. The bash SPM (`spm-arch`) gets replaced by this.
+- **Name:** `native`, after Native Linux: the command, `/etc/native.toml`,
+  `/var/lib/native`. The bash SPM (`spm-arch` in the AUR, /usr/bin/spm) stays
+  as it is for Arch users and is developed separately; the two don't share
+  files or names, so both can be installed during the switch.
 - **Language:** Rust. A new program, not a fork of pacman's C code.
 - **Formats kept:** `.pkg.tar.zst` packages and PKGBUILDs. forge, makepkg and
   the 726 packages in the tree keep working unchanged.
-- **Local database:** SQLite, one file, `/var/lib/spm/spm.db`.
+- **Local database:** SQLite, one file, `/var/lib/native/native.db`.
 - **Every package comes through forge.** No direct installs from Arch, Artix
-  or the AUR. The AUR is replaced by `spm add <git url>`.
+  or the AUR. The AUR is replaced by `native add <git url>`.
 - **No `.pacnew` files.** Package defaults live in `/usr/share/defaults/`, and
-  `/etc` holds only what you changed. `spm diff` shows what you changed.
+  `/etc` holds only what you changed. `native diff` shows what you changed.
 
 ## One CLI
 
-One binary, `spm`, with plain-word commands. No flag soup.
+One binary, `native`, with plain-word commands. No flag soup.
 
 ```
-spm install <pkg>... [--note "why"]   install from [forge]; the note is stored with it
-spm remove <pkg>...                   remove, plus dependencies nothing else needs
-spm update                            refresh, upgrade everything, report anything that needs you
-spm search <term>                     search the repo (and, with --upstream, Arch/Artix/GitHub)
-spm info <pkg>                        what it is, version, size, note, who needs it
-spm why <pkg>                         your note, plus the chain of packages that pulled it in
-spm note <pkg> "text"                 attach or replace a note; `--clear` removes it
-spm list [--explicit|--deps|--orphans|--noted|--unnoted]
-spm files <pkg> / spm owns <path>
-spm history [<pkg>]                   every transaction, with notes
-spm undo [<txn>]                      roll a transaction back from forge's kept versions
-spm diff [<path>]                     your /etc changes against the package defaults
-spm clean                             cache, orphans
-spm tui                               the interactive browser (today's bash SPM, rebuilt)
+native install <pkg>... [--note "why"]   install from [forge]; the note is stored with it
+native remove <pkg>...                   remove, plus dependencies nothing else needs
+native update                            refresh, upgrade everything, report anything that needs you
+native search <term>                     search the repo (and, with --upstream, Arch/Artix/GitHub)
+native info <pkg>                        what it is, version, size, note, who needs it
+native why <pkg>                         your note, plus the chain of packages that pulled it in
+native note <pkg> "text"                 attach or replace a note; `--clear` removes it
+native list [--explicit|--deps|--orphans|--noted|--unnoted]
+native files <pkg> / native owns <path>
+native history [<pkg>]                   every transaction, with notes
+native undo [<txn>]                      roll a transaction back from forge's kept versions
+native diff [<path>]                     your /etc changes against the package defaults
+native clean                             cache, orphans
+native tui                               the interactive browser (today's bash SPM, rebuilt)
 ```
 
 forge's commands move in under the same binary. On the laptop they run on the
 build server over SSH, as forge does today:
 
 ```
-spm add <pkg|git-url> [--note]        put a package into the tree (git URL: generate the PKGBUILD)
-spm drop <pkg>                        remove it from the tree
-spm status [--all]                    builds, failures, anything that needs you
-spm build / retry / bump / stage      as forge today
-spm tree check                        the soundness check (see below)
-spm serve                             the build server daemon (forge's `daemon`)
+native add <pkg|git-url> [--note]        put a package into the tree (git URL: generate the PKGBUILD)
+native drop <pkg>                        remove it from the tree
+native status [--all]                    builds, failures, anything that needs you
+native build / retry / bump / stage      as forge today
+native tree check                        the soundness check (see below)
+native serve                             the build server daemon (forge's `daemon`)
 ```
 
-`yay` becomes nothing: its two jobs (AUR installs, `-Syu`) are `spm add` and
-`spm update`.
+`yay` becomes nothing: its two jobs (AUR installs, `-Syu`) are `native add` and
+`native update`.
 
-`update` stays as the shorthand for `spm update` (today it's a fish function
-that runs yay, `forge sync`, the old SPM's cache refresh and Flatpak). `spm
+`update` stays as the shorthand for `native update` (today it's a fish function
+that runs yay, `forge sync`, the old SPM's cache refresh and Flatpak). `native
 update` does the system part in one step: refresh, upgrade, swap in
 same-version forge rebuilds, and report anything that needs you. Flatpak
 stays a separate step in the shell function.
@@ -66,11 +69,11 @@ program.
 ```
                  build server                          laptop
  ┌─────────────────────────────────────┐   ┌──────────────────────────────┐
- │ spm serve (forge daemon)            │   │ spm (CLI and TUI)            │
- │  tree/ PKGBUILDs + trim patches     │   │  /var/lib/spm/spm.db         │
+ │ native serve (forge daemon)            │   │ native (CLI and TUI)            │
+ │  tree/ PKGBUILDs + trim patches     │   │  /var/lib/native/native.db         │
  │  origins: Arch, Artix, git, local   │   │    packages, files, deps,    │
  │  builds in a clean chroot           │   │    notes, history            │
- │  repo/ signed .pkg.tar.zst + index  │──▶│  /var/cache/spm/ packages    │
+ │  repo/ signed .pkg.tar.zst + index  │──▶│  /var/cache/native/ packages    │
  └─────────────────────────────────────┘   │  /usr/share/defaults/ + /etc │
                                            └──────────────────────────────┘
 ```
@@ -79,27 +82,27 @@ One Cargo workspace:
 
 | Crate | What it holds |
 |---|---|
-| `spm-core` | versions (vercmp), package metadata, dependency strings |
-| `spm-db` | the SQLite store: schema, migrations, queries |
-| `spm-pkg` | reading `.pkg.tar.zst`: `.PKGINFO`, `.MTREE`, `.INSTALL`, file list |
-| `spm-tx` | the transaction engine: resolve, download, verify, extract, hooks, undo |
-| `spm-forge` | today's forge, moved in |
-| `spm` | the CLI and TUI binary |
+| `native-core` | versions (vercmp), package metadata, dependency strings |
+| `native-db` | the SQLite store: schema, migrations, queries |
+| `native-pkg` | reading `.pkg.tar.zst`: `.PKGINFO`, `.MTREE`, `.INSTALL`, file list |
+| `native-tx` | the transaction engine: resolve, download, verify, extract, hooks, undo |
+| `native-forge` | today's forge, moved in |
+| `native` | the CLI and TUI binary |
 
 Phase 1 starts as one crate with modules (`version`, `pkginfo`, `db`,
 `pacman`), split into the workspace once the transaction engine exists.
 
 ## Filesystem layout
 
-| What | pacman today | spm |
+| What | pacman today | native |
 |---|---|---|
-| Installed packages | `/var/lib/pacman/local/<pkg>/{desc,files,mtree}` | `/var/lib/spm/spm.db` (SQLite) |
-| Repo indexes | `/var/lib/pacman/sync/*.db` | `/var/cache/spm/repos/`: cache, re-downloadable |
-| Downloaded packages | `/var/cache/pacman/pkg/` | `/var/cache/spm/pkg/` |
-| Log | `/var/log/pacman.log` | the `history` table, plus `spm history` |
-| Config | `/etc/pacman.conf` | `/etc/spm.toml` |
-| Hooks | `/usr/share/libalpm/hooks/`, `/etc/pacman.d/hooks/` | `/usr/share/spm/hooks/`, `/etc/spm/hooks/` |
-| Keys | `/etc/pacman.d/gnupg/` (every distro's keyring) | `/etc/spm/keys/`: forge's key only |
+| Installed packages | `/var/lib/pacman/local/<pkg>/{desc,files,mtree}` | `/var/lib/native/native.db` (SQLite) |
+| Repo indexes | `/var/lib/pacman/sync/*.db` | `/var/cache/native/repos/`: cache, re-downloadable |
+| Downloaded packages | `/var/cache/pacman/pkg/` | `/var/cache/native/pkg/` |
+| Log | `/var/log/pacman.log` | the `history` table, plus `native history` |
+| Config | `/etc/pacman.conf` | `/etc/native.toml` |
+| Hooks | `/usr/share/libalpm/hooks/`, `/etc/pacman.d/hooks/` | `/usr/share/native/hooks/`, `/etc/native/hooks/` |
+| Keys | `/etc/pacman.d/gnupg/` (every distro's keyring) | `/etc/native/keys/`: forge's key only |
 | Package defaults | in `/etc`, with `.pacnew` on conflict | `/usr/share/defaults/<path>` |
 
 The rest stays: `/usr` is already merged (`/bin`, `/sbin` and `/lib` are
@@ -108,12 +111,12 @@ symlinks), and changing that would break every package for no gain.
 ### Config files without .pacnew
 
 - A package's files under `etc/` are installed to `/usr/share/defaults/etc/...`.
-- If `/etc/<path>` doesn't exist, spm copies the default there.
-- If it exists and matches the *old* default, spm replaces it with the new one.
-- If you edited it, spm leaves it alone and records "default changed, your
-  copy kept". `spm update` lists those at the end.
-- `spm diff` shows every `/etc` file that differs from its default.
-  `spm diff <path> --upstream` shows what the package changed in the default
+- If `/etc/<path>` doesn't exist, native copies the default there.
+- If it exists and matches the *old* default, native replaces it with the new one.
+- If you edited it, native leaves it alone and records "default changed, your
+  copy kept". `native update` lists those at the end.
+- `native diff` shows every `/etc` file that differs from its default.
+  `native diff <path> --upstream` shows what the package changed in the default
   since your copy was made, so you can merge that change by hand. Nothing is
   ever overwritten.
 
@@ -122,16 +125,16 @@ This needs the old default's hash, which the database keeps.
 ### Notes
 
 - A note belongs to a package on this machine: "why I installed this".
-  It lives in the database, set with `install --note` or `spm note`.
-- `spm list --unnoted --explicit` lists explicit installs with no reason
+  It lives in the database, set with `install --note` or `native note`.
+- `native list --unnoted --explicit` lists explicit installs with no reason
   recorded. That's the cleanup list.
 - Tree-level reasons (why a package is in forge, why it's trimmed) go in a
   `NOTES` file next to the PKGBUILD in the tree, not in the PKGBUILD itself,
   so origin merges never touch them.
 - The current pacman database has no notes, so phase 1 starts with none.
-  Seed: `spm note jdk17-openjdk "building Android apps"`.
+  Seed: `native note jdk17-openjdk "building Android apps"`.
 
-## The automatic git PKGBUILD builder (`spm add <url>`)
+## The automatic git PKGBUILD builder (`native add <url>`)
 
 1. Clone the repo, pick the latest release tag (or the default branch for `-git`).
 2. Detect the build system: Cargo, meson, CMake, autotools, Go, pyproject, npm,
@@ -145,13 +148,13 @@ This needs the old default's hash, which the database keeps.
 5. Put it in the tree with origin `git` and the URL. forge builds it, and the
    release check follows new tags.
 6. If something can't be worked out (a vendored submodule, an unusual build),
-   spm says exactly what and stops. That recipe gets fixed once by hand and
+   native says exactly what and stops. That recipe gets fixed once by hand and
    kept as a trim patch.
 
 ## The package tree: making it sound
 
 The aim is one tree, built entirely from source, with no hidden dependency on
-Arch or Artix binaries. `spm tree check` proves it, and the daemon runs it
+Arch or Artix binaries. `native tree check` proves it, and the daemon runs it
 every cycle:
 
 1. **Closure:** every `depends`, `makedepends` and `checkdepends` resolves to a
@@ -182,7 +185,7 @@ A first closure check over the 726 recipes found:
 - **Runtime dependencies:** 125 names aren't in the tree. Nearly all belong to
   split packages that are built but never installed (gstreamer's plugin sets,
   ruby's bundled gems, syslog-ng's modules), so nothing installed is missing
-  a library today. `spm tree check` should only count split packages a client
+  a library today. `native tree check` should only count split packages a client
   actually has.
 - **Test dependencies:** 111 names. They only matter for the packages whose
   tests run.
@@ -214,10 +217,10 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
 ## Phases
 
 Everything below is built and tested first. The laptop then switches over
-in one go (phase 4); there's no period of running spm and pacman side by
+in one go (phase 4); there's no period of running native and pacman side by
 side for installing.
 
-1. **Shadow database (done).** spm reads pacman's local database into
+1. **Shadow database (done).** native reads pacman's local database into
    SQLite and keeps it in sync through an ALPM hook. Read-only commands:
    `list`, `info`, `why`, `files`, `owns`, `history`, plus `note`.
    Nothing on the system changes. pacman still installs.
@@ -225,21 +228,20 @@ side for installing.
    (`--root`): resolve, download from `[forge]`, verify forge's signature,
    check conflicts, extract to a staging dir, rename into place, run hooks,
    record history. Install, remove and update work in a test root.
-3. **Defaults model:** `/usr/share/defaults`, `spm diff`, the no-.pacnew rules.
-4. **Switch-over, in one go:** spm becomes the installer on the laptop.
-   Before it: a full dry run (`spm update --dry-run` against the real
+3. **Defaults model:** `/usr/share/defaults`, `native diff`, the no-.pacnew rules.
+4. **Switch-over, in one go:** native becomes the installer on the laptop.
+   Before it: a full dry run (`native update --dry-run` against the real
    system), a backup of `/var/lib/pacman` and `/etc`, and a rehearsal in a
    copy of the root filesystem. pacman's database is still written as a
-   compatibility copy until nothing reads it. `spm undo` works.
-5. **forge moves in:** `spm-forge`, the remote commands, `spm serve`.
-6. **`spm add <url>`:** the git PKGBUILD builder.
+   compatibility copy until nothing reads it. `native undo` works.
+5. **forge moves in:** `native-forge`, the remote commands, `native serve`.
+6. **`native add <url>`:** the git PKGBUILD builder.
 7. **TUI:** today's SPM screens over the library.
-8. **Tree soundness and self-hosting:** `spm tree check` green, then the
+8. **Tree soundness and self-hosting:** `native tree check` green, then the
    chroot builds from forge's own repo only.
 
 ## Open questions
 
-- Distro name.
-- Whether `spm undo` keeps a filesystem snapshot (btrfs) or only reinstalls
+- Whether `native undo` keeps a filesystem snapshot (btrfs) or only reinstalls
   the previous package versions. Reinstalling is enough unless a package's
   install script did something irreversible.

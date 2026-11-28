@@ -102,7 +102,7 @@ impl Db {
     /// Open for reading. Fails with a hint if the database doesn't exist yet.
     pub fn open(path: &Path) -> Result<Db> {
         if !path.exists() {
-            bail!("no spm database at {} yet; run `sudo spm sync` first", path.display());
+            bail!("no native database at {} yet; run `sudo native sync` first", path.display());
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let db = Db { conn };
@@ -132,7 +132,7 @@ impl Db {
     fn check_version(&self) -> Result<()> {
         let v: String = self.conn.query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| r.get(0))?;
         if v.parse::<i64>().unwrap_or(0) != SCHEMA_VERSION {
-            bail!("database schema {v} is not the {SCHEMA_VERSION} this spm understands");
+            bail!("database schema {v} is not the {SCHEMA_VERSION} this native understands");
         }
         Ok(())
     }
@@ -203,8 +203,8 @@ impl Db {
         Ok(report)
     }
 
-    /// Fill an empty history from pacman.log, so `spm history` reaches back
-    /// before spm existed. Returns how many entries were added.
+    /// Fill an empty history from pacman.log, so `native history` reaches back
+    /// before native existed. Returns how many entries were added.
     pub fn import_log(&mut self, entries: &[LogEntry]) -> Result<usize> {
         let n: i64 = self.conn.query_row("SELECT count(*) FROM history WHERE source = 'pacman.log'", [], |r| r.get(0))?;
         if n > 0 {
@@ -305,7 +305,7 @@ impl Db {
         tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
         insert_package(&tx, p)?;
         tx.execute(
-            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, ?2, ?3, ?4, ?5, 'spm')",
+            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, ?2, ?3, ?4, ?5, 'native')",
             params![now(), action, p.name, old_version, p.version],
         )?;
         tx.commit()?;
@@ -316,7 +316,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM packages WHERE name = ?1", [name])?;
         tx.execute(
-            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, 'removed', ?2, ?3, NULL, 'spm')",
+            "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, 'removed', ?2, ?3, NULL, 'native')",
             params![now(), name, version],
         )?;
         tx.commit()?;
@@ -423,9 +423,9 @@ mod tests {
 
     #[test]
     fn sync_records_history() {
-        let dir = std::env::temp_dir().join(format!("spm-db-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("native-db-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut db = Db::open_rw(&dir.join("spm.db")).unwrap();
+        let mut db = Db::open_rw(&dir.join("native.db")).unwrap();
         let r = db.sync(&[pkg("a", "1.0-1", &["b"]), pkg("b", "2.0-1", &[])], "test").unwrap();
         assert_eq!((r.installed, r.removed), (2, 0));
         let r = db.sync(&[pkg("a", "1.1-1", &["b"])], "test").unwrap();

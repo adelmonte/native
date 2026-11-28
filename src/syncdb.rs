@@ -67,7 +67,7 @@ pub mod tests {
 
     #[test]
     fn reads_a_repo() {
-        let dir = std::env::temp_dir().join(format!("spm-syncdb-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("native-syncdb-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("forge.db");
         make_db(

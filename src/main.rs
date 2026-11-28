@@ -20,10 +20,10 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "spm", version, about = "Package manager: notes, history and one CLI over what forge builds")]
+#[command(name = "native", version, about = "Package manager: notes, history and one CLI over what forge builds")]
 struct Cli {
-    /// The spm database
-    #[arg(long, env = "SPM_DB", default_value = "/var/lib/spm/spm.db", global = true)]
+    /// The native database
+    #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db", global = true)]
     db: PathBuf,
     /// pacman's local database, mirrored by `sync`
     #[arg(long, default_value = "/var/lib/pacman/local", global = true)]
@@ -31,8 +31,8 @@ struct Cli {
     /// Act on the system installed under this directory instead of /
     #[arg(long, default_value = "/", global = true)]
     root: PathBuf,
-    /// spm's configuration
-    #[arg(long, default_value = "/etc/spm.toml", global = true)]
+    /// native's configuration
+    #[arg(long, default_value = "/etc/native.toml", global = true)]
     config: PathBuf,
     #[command(subcommand)]
     cmd: Cmd,
@@ -40,7 +40,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Mirror what pacman has installed into spm's database (the pacman hook runs this)
+    /// Mirror what pacman has installed into native's database (the pacman hook runs this)
     Sync {
         #[arg(long)]
         quiet: bool,
@@ -131,7 +131,7 @@ struct TxArgs {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("spm: {e:#}");
+        eprintln!("native: {e:#}");
         std::process::exit(1);
     }
 }
@@ -249,7 +249,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             let chains = g.why(&package);
             if p.explicit {
-                println!("{package} was installed explicitly{}", if note.is_none() { " (no note; add one with `spm note`)" } else { "" });
+                println!("{package} was installed explicitly{}", if note.is_none() { " (no note; add one with `native note`)" } else { "" });
             }
             if !chains.is_empty() {
                 println!("{}needed by:", if p.explicit { "also " } else { "" });
@@ -338,7 +338,7 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo:
         bail!("changing the system needs root");
     }
     let mut db = if args.dry_run && cli.db.exists() { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
-    // Until spm does all the installing, pick up whatever pacman did since.
+    // Until native does all the installing, pick up whatever pacman did since.
     if cfg.pacman_compat && cli.pacman_db.is_dir() && !args.dry_run {
         db.sync(&pacman::read_local(&cli.pacman_db)?, "pacman")?;
     }
@@ -366,7 +366,7 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &[pkginfo:
     }
     let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true })?;
     for c in &out.kept_configs {
-        println!("kept your {c}; the new default is /{}{c}  (spm diff shows the change)", tx::DEFAULTS);
+        println!("kept your {c}; the new default is /{}{c}  (native diff shows the change)", tx::DEFAULTS);
     }
     for c in &out.saved_configs {
         println!("your changed config was kept as {c}");
