@@ -4,30 +4,39 @@
 # it ready for `native --root <dir>/root ...`. Nothing outside <dir> changes.
 #
 #   rehearse.sh setup <dir> <forge key id>   copy, mount, configure
+#                                            (BARE=1: copy and mount only, as
+#                                            switchover.sh expects to find it)
 #   rehearse.sh enter <dir>                  remount after a reboot
 #   rehearse.sh teardown <dir>               unmount and delete
 set -euo pipefail
 
 cmd=${1:-}; dir=${2:-}
-[[ -n $cmd && -n $dir ]] || { sed -n '2,9p' "$0"; exit 1; }
+[[ -n $cmd && -n $dir ]] || { sed -n '2,11p' "$0"; exit 1; }
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 root=$dir/root
 
 mount_api() {
 	for d in proc sys dev run tmp; do mkdir -p "$root/$d"; done
 	mountpoint -q "$root/proc" || mount -t proc proc "$root/proc"
-	mountpoint -q "$root/sys" || { mount --rbind /sys "$root/sys"; mount -o remount,bind,ro "$root/sys"; }
-	mountpoint -q "$root/dev" || mount --rbind /dev "$root/dev"
+	# A fresh, read-only sysfs: no efivars or other writable submounts, so
+	# nothing in the copy can touch firmware settings or devices.
+	mountpoint -q "$root/sys" || mount -t sysfs -o ro,nosuid,nodev,noexec sysfs "$root/sys"
+	mountpoint -q "$root/dev" || mount --bind /dev "$root/dev"
 	# Empty /run: nothing in the copy can reach the real system's sockets.
 	mountpoint -q "$root/run" || mount -t tmpfs tmpfs "$root/run"
 	mountpoint -q "$root/tmp" || mount -t tmpfs tmpfs "$root/tmp"
 }
 
 unmount_api() {
-	for d in tmp run dev sys proc; do
-		mountpoint -q "$root/$d" && umount -R "$root/$d"
+	local m
+	# Deepest first, anything under the copy.
+	for m in $(findmnt -rn -o TARGET | grep "^$root/" | sort -r); do
+		umount "$m" 2>/dev/null || umount -l "$m"
 	done
-	return 0
+	if findmnt -rn -o TARGET | grep -q "^$root/"; then
+		echo "still mounted under $root; not deleting anything" >&2
+		return 1
+	fi
 }
 
 case $cmd in
@@ -56,6 +65,10 @@ setup)
 			echo "disabled in the copy: $(basename "$h")"
 		fi
 	done
+	if [[ -n ${BARE:-} ]]; then
+		echo "ready (bare: native not set up): $root"
+		exit 0
+	fi
 	mkdir -p "$root/etc/native/keys"
 	gpg --homedir /etc/pacman.d/gnupg --export "$key" > "$root/etc/native/keys/forge.gpg"
 	native=$(command -v native || true)
@@ -71,5 +84,5 @@ teardown)
 	unmount_api
 	rm -rf --one-file-system "$dir"
 	;;
-*) sed -n '2,9p' "$0"; exit 1 ;;
+*) sed -n '2,11p' "$0"; exit 1 ;;
 esac

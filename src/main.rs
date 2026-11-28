@@ -87,8 +87,11 @@ enum Cmd {
     },
     /// Search the repos by name and description
     Search {
-        #[arg(required = true)]
+        /// Words that must all appear; none lists everything
         terms: Vec<String>,
+        /// Names only
+        #[arg(short, long)]
+        quiet: bool,
     },
     /// Reverse the last transaction, using the cached package files
     Undo {
@@ -273,12 +276,16 @@ fn run(mut cli: Cli) -> Result<()> {
             let mut items = vec![];
             let mut missing = vec![];
             for p in db.packages()? {
-                let lacking = p.backup.iter().any(|(f, _)| !in_root(&cli.root, &Path::new("/").join(tx::DEFAULTS).join(f)).exists());
-                if !lacking {
+                if p.backup.is_empty() {
                     continue;
                 }
                 // The full record, file list included: it's written back with the defaults added.
                 let Some(p) = db.package(&p.name)? else { continue };
+                // Only config files the package really ships (some list ones they don't).
+                let lacking = p.backup.iter().any(|(f, _)| p.files.contains(f) && !in_root(&cli.root, &Path::new("/").join(tx::DEFAULTS).join(f)).exists());
+                if !lacking {
+                    continue;
+                }
                 let cached = index.iter().find(|c| c.name == p.name && c.version == p.version).map(|c| c.path.clone());
                 let file = match cached {
                     Some(f) => Some(f),
@@ -306,9 +313,9 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Search { ref terms } => {
+        Cmd::Search { ref terms, quiet } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
-            let repo = fetch::cached(&cfg, &cli.root)?;
+            let repo = fetch::cached(&cfg, &cli.root).or_else(|_| fetch::refresh(&cfg, &cli.root))?;
             let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
                 Ok(db) => db.packages()?.into_iter().map(|p| (p.name, p.version)).collect(),
                 Err(_) => Default::default(),
@@ -324,6 +331,10 @@ fn run(mut cli: Cli) -> Result<()> {
             // Name matches first, then alphabetical.
             hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
             for sp in hits {
+                if quiet {
+                    println!("{}", sp.pkg.name);
+                    continue;
+                }
                 let mark = match installed.get(&sp.pkg.name) {
                     Some(v) if v == &sp.pkg.version => " [installed]".to_string(),
                     Some(v) => format!(" [installed {v}]"),
