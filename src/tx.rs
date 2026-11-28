@@ -138,7 +138,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let old = db.package(&inst.sp.pkg.name)?;
         let new_ver = pf.info.version.as_str();
         let verb = match (&old, &inst.why) {
-            (Some(_), Why::Rebuild) => "reinstalling",
+            (Some(o), _) if matches!(inst.why, Why::Rebuild) || o.version == new_ver => "reinstalling",
             (Some(o), _) if crate::version::vercmp(new_ver, &o.version).is_lt() => "downgrading",
             (Some(_), _) => "upgrading",
             (None, _) => "installing",
