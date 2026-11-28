@@ -30,6 +30,13 @@ pub struct Config {
     pub upstream_keyring: PathBuf,
     /// Downloaded packages.
     pub cache_dir: PathBuf,
+    /// Older versions of each package the cache keeps besides the installed
+    /// one, trimmed after every transaction unless auto_clean = false. Undo
+    /// and downgrade fetch what isn't here from forge, which keeps old builds.
+    pub cache_keep: usize,
+    pub auto_clean: bool,
+    /// Transactions, install script and hook output, warnings. Empty: no log.
+    pub log_file: PathBuf,
     /// Downloaded repo databases.
     pub repo_dir: PathBuf,
     /// gpgv keyring that package and database signatures are checked against.
@@ -61,6 +68,9 @@ impl Default for Config {
             upstream: vec![],
             upstream_keyring: "/etc/native/keys/upstream.gpg".into(),
             cache_dir: "/var/cache/native/pkg".into(),
+            cache_keep: 0,
+            auto_clean: true,
+            log_file: "/var/log/native.log".into(),
             repo_dir: "/var/cache/native/repos".into(),
             keyring: "/etc/native/keys/forge.gpg".into(),
             verify: true,

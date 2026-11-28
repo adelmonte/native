@@ -71,6 +71,46 @@ impl Plan {
     }
 }
 
+/// pacman's escape hatches for dependencies, set once by the command before
+/// planning: `nodeps` 1 ignores version limits (-d), 2 ignores dependencies
+/// altogether (-dd); `assume` are packages taken as installed (--assume-installed).
+#[derive(Debug, Default)]
+pub struct Relax {
+    pub nodeps: u8,
+    pub assume: Vec<Package>,
+}
+
+static RELAX: std::sync::OnceLock<Relax> = std::sync::OnceLock::new();
+
+pub fn relax(r: Relax) {
+    let _ = RELAX.set(r);
+}
+
+fn relaxed() -> &'static Relax {
+    static NONE: Relax = Relax { nodeps: 0, assume: vec![] };
+    RELAX.get().unwrap_or(&NONE)
+}
+
+/// A dependency as the escape hatches let it count; None: don't check it.
+fn effective(dep: &str) -> Option<crate::pkginfo::Dep<'_>> {
+    let mut d = parse_dep(dep);
+    match relaxed().nodeps {
+        0 => {}
+        1 => {
+            d.op = None;
+            d.version = None;
+        }
+        _ => return None,
+    }
+    Some(d)
+}
+
+/// `name=version` (or a bare name) given to --assume-installed.
+pub fn assumed(spec: &str) -> Package {
+    let (name, version) = spec.split_once('=').unwrap_or((spec, ""));
+    Package { name: name.to_string(), version: version.to_string(), ..Default::default() }
+}
+
 struct Ctx<'a> {
     installed: BTreeMap<&'a str, &'a Package>,
     /// The first repo offering a name wins (repos are in priority order).
@@ -147,6 +187,12 @@ pub fn install(installed: &[Package], repo: &[SyncPkg], targets: &[String]) -> R
 /// Upgrade everything that has a newer version, swap in same-version rebuilds,
 /// and take packages that replace installed ones.
 pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Result<Plan> {
+    update_with(installed, repo, hold, false)
+}
+
+/// `update`; with `downgrade`, also go back to a repo's older version (pacman -Suu),
+/// as when forge rolls a package back. Without it, those are only reported.
+pub fn update_with(installed: &[Package], repo: &[SyncPkg], hold: &[String], downgrade: bool) -> Result<Plan> {
     let ctx = Ctx::new(installed, repo);
     let mut plan = Plan::default();
     for p in installed {
@@ -158,6 +204,11 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
             std::cmp::Ordering::Greater => Why::Upgrade,
             // forge rebuilt it at the same version: take the new build.
             std::cmp::Ordering::Equal if sp.pkg.build_date != 0 && sp.pkg.build_date != p.build_date => Why::Rebuild,
+            std::cmp::Ordering::Less if downgrade => Why::Upgrade,
+            std::cmp::Ordering::Less => {
+                plan.notes.push(format!("{}: yours ({}) is newer than {} ({}); `update --downgrade` follows it", p.name, p.version, sp.repo, sp.pkg.version));
+                continue;
+            }
             _ => continue,
         };
         plan.install.push(Install { sp: (*sp).clone(), explicit: p.explicit, old: Some(p.version.clone()), why });
@@ -187,7 +238,22 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
         }
         plan.install.push(Install { sp: sp.clone(), explicit: replaced.iter().any(|p| p.explicit), old: None, why: Why::Replaces(names) });
     }
-    complete(&ctx, plan)
+    let plan = complete(&ctx, plan)?;
+    // A held package stays put even when another upgrade needs a newer one:
+    // stop and say so, rather than upgrading it behind the hold.
+    let forced: Vec<String> = plan
+        .install
+        .iter()
+        .filter(|i| hold.contains(&i.sp.pkg.name) && i.old.as_deref().is_some_and(|o| o != i.sp.pkg.version))
+        .map(|i| match &i.why {
+            Why::Dependency(by) => format!("{} (held; {by} needs {})", i.sp.pkg.name, i.sp.pkg.version),
+            _ => format!("{} (held)", i.sp.pkg.name),
+        })
+        .collect();
+    if !forced.is_empty() {
+        bail!("the update would change held packages: {}. Unhold them, or `--ignore` what needs them", forced.join(", "));
+    }
+    Ok(plan)
 }
 
 /// Put exact packages back (older versions, usually from the cache) and
@@ -287,7 +353,13 @@ pub fn remove(installed: &[Package], targets: &[String], how: RemoveHow, protect
 /// The packages the system would have after the plan.
 fn world<'a>(ctx: &Ctx<'a>, plan: &'a Plan) -> Vec<&'a Package> {
     let gone: BTreeSet<&str> = plan.remove.iter().map(|r| r.name.as_str()).chain(plan.install.iter().map(|i| i.sp.pkg.name.as_str())).collect();
-    ctx.installed.values().filter(|p| !gone.contains(p.name.as_str())).copied().chain(plan.install.iter().map(|i| &i.sp.pkg)).collect()
+    ctx.installed
+        .values()
+        .filter(|p| !gone.contains(p.name.as_str()))
+        .copied()
+        .chain(plan.install.iter().map(|i| &i.sp.pkg))
+        .chain(relaxed().assume.iter())
+        .collect()
 }
 
 /// Add missing dependencies and conflict removals until the plan is complete,
@@ -300,7 +372,7 @@ fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
             let w = world(ctx, &plan);
             for i in &plan.install {
                 for dep in &i.sp.pkg.depends {
-                    let d = parse_dep(dep);
+                    let Some(d) = effective(dep) else { continue };
                     if w.iter().any(|p| d.satisfied_by(p)) || add.iter().any(|a| d.satisfied_by(&a.sp.pkg)) {
                         continue;
                     }
@@ -353,7 +425,7 @@ fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
     let mut problems = vec![];
     for p in &w {
         for dep in &p.depends {
-            let d = parse_dep(dep);
+            let Some(d) = effective(dep) else { continue };
             if !w.iter().any(|q| d.satisfied_by(q)) {
                 problems.push(format!("{} needs {dep}", p.name));
             }
@@ -501,6 +573,25 @@ mod tests {
         booster.replaces = vec!["booster".into()];
         let plan = update(&[ukigen.clone()], &[sp(ukigen), sp(booster)], &[]).unwrap();
         assert!(plan.is_empty(), "ukigen must stay");
+    }
+
+    #[test]
+    fn update_reports_a_repo_rollback_and_follows_it_on_request() {
+        let installed = vec![pkg("a", "2-1", &[])];
+        let repo = vec![sp(pkg("a", "1-1", &[]))];
+        let plan = update(&installed, &repo, &[]).unwrap();
+        assert!(plan.install.is_empty());
+        assert!(plan.notes.iter().any(|n| n.contains("a: yours (2-1) is newer than forge (1-1)")), "{:?}", plan.notes);
+        let plan = update_with(&installed, &repo, &[], true).unwrap();
+        assert_eq!(names(&plan), ["a"]);
+    }
+
+    #[test]
+    fn update_never_moves_a_held_package_for_a_dependent() {
+        let installed = vec![pkg("lib", "1-1", &[]), pkg("app", "1-1", &["lib"])];
+        let repo = vec![sp(pkg("lib", "2-1", &[])), sp(pkg("app", "2-1", &["lib>=2"]))];
+        let e = update(&installed, &repo, &["lib".into()]).unwrap_err().to_string();
+        assert!(e.contains("lib (held; app needs 2-1)"), "{e}");
     }
 
     #[test]

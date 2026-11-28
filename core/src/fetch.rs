@@ -9,6 +9,16 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// HTTP with timeouts: a server that stops answering fails the download
+/// instead of hanging native. Slow but moving transfers are fine (the read
+/// timeout is per read, not for the whole file).
+pub(crate) fn http(url: &str) -> ureq::Request {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(10)).timeout_read(std::time::Duration::from_secs(60)).build())
+        .get(url)
+}
+
 /// Fetch `url` to `dest` (via a temporary file, so a failed download never
 /// leaves a partial file under the real name).
 /// Download only if the server's copy is newer than `dest`. False when unchanged.
@@ -18,7 +28,7 @@ pub(crate) fn download_if_newer(url: &str, dest: &Path) -> Result<bool> {
         return Ok(true);
     }
     let since = dest.metadata()?.modified()?;
-    let resp = match ureq::get(url).set("If-Modified-Since", &http_date(since)).call() {
+    let resp = match http(url).set("If-Modified-Since", &http_date(since)).call() {
         Ok(r) => r,
         Err(e) => return Err(e).with_context(|| format!("downloading {url}")),
     };
@@ -82,7 +92,7 @@ fn download(url: &str, dest: &Path) -> Result<()> {
         let n = std::fs::copy(path, &tmp).with_context(|| format!("copying {path}"))?;
         DOWNLOADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     } else {
-        let resp = ureq::get(url).call().with_context(|| format!("downloading {url}"))?;
+        let resp = http(url).call().with_context(|| format!("downloading {url}"))?;
         let mut out = std::fs::File::create(&tmp)?;
         std::io::copy(&mut Counting(resp.into_reader()), &mut out).with_context(|| format!("downloading {url}"))?;
     }
@@ -347,6 +357,79 @@ pub fn keep_local(cfg: &Config, root: &Path, file: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// A package file on a [[repos]] server, current or not: forge keeps older
+/// versions next to the current one, so undo and downgrade can fetch them
+/// instead of native keeping them on disk.
+#[derive(Debug, Clone)]
+pub struct Remote {
+    pub name: String,
+    pub version: String,
+    pub filename: String,
+    pub url: String,
+}
+
+/// Every package file the [[repos]] servers have, from their directory
+/// listing (file:// servers are read directly). A server without a listing
+/// contributes nothing.
+pub fn remote_index(cfg: &Config) -> Vec<Remote> {
+    let mut out = vec![];
+    for r in &cfg.repos {
+        let base = r.server.trim_end_matches('/');
+        let files: Vec<String> = match base.strip_prefix("file://") {
+            Some(dir) => std::fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect()).unwrap_or_default(),
+            None => match http(&format!("{base}/")).call().ok().and_then(|r| r.into_string().ok()) {
+                Some(html) => html.split("href=\"").skip(1).filter_map(|s| s.split('"').next()).map(percent_decode).collect(),
+                None => vec![],
+            },
+        };
+        for f in files {
+            if let Some((name, version)) = parse_filename(&f) {
+                out.push(Remote { name, version, url: format!("{base}/{f}"), filename: f });
+            }
+        }
+    }
+    out
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Download a file `remote_index` found into the cache, checked against
+/// forge's signature like any other package.
+pub fn fetch_remote(cfg: &Config, root: &Path, r: &Remote) -> Result<PathBuf> {
+    let dir = in_root(root, &cfg.cache_dir);
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(&r.filename);
+    if !file.exists() {
+        download(&r.url, &file)?;
+    }
+    if cfg.verify {
+        let sig = dir.join(format!("{}.sig", r.filename));
+        let checked = download(&format!("{}.sig", r.url), &sig).and_then(|()| verify_with(root, &cfg.keyring, &file, &sig));
+        if let Err(e) = checked {
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(&sig);
+            return Err(e);
+        }
+    }
+    Ok(file)
+}
+
 /// A package file in a cache directory.
 #[derive(Debug, Clone)]
 pub struct Cached {
@@ -390,5 +473,7 @@ mod tests {
         assert_eq!(parse_filename("libgit2-1:1.9.7-3-x86_64.pkg.tar.zst"), Some(("libgit2".into(), "1:1.9.7-3".into())));
         assert_eq!(parse_filename("sdrpp-brown-git-v1.17.r689.c4535db9-1-x86_64.pkg.tar.zst"), Some(("sdrpp-brown-git".into(), "v1.17.r689.c4535db9-1".into())));
         assert_eq!(parse_filename("x.pkg.tar.zst.sig"), None);
+        assert_eq!(percent_decode("luajit-2.1.1%2Bea9eb7e-1-x86_64.pkg.tar.zst"), "luajit-2.1.1+ea9eb7e-1-x86_64.pkg.tar.zst");
+        assert_eq!(percent_decode("mesa-1%3A26.3.1-3-x86_64.pkg.tar.zst"), "mesa-1:26.3.1-3-x86_64.pkg.tar.zst");
     }
 }

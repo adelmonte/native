@@ -156,6 +156,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
             titled = true;
         }
         let what = if h.description.is_empty() { &h.name } else { &h.description };
+        crate::log::write("HOOK", &format!("running '{}'...", h.name));
         out!("   {} {}", crate::ui::c(crate::ui::FROST, "›"), what.trim_end_matches("..."));
         let mut cmd = Command::new(&h.exec[0]);
         cmd.args(&h.exec[1..]).current_dir("/").stdin(Stdio::null());

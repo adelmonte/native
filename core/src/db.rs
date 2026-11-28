@@ -481,6 +481,12 @@ impl Db {
     }
 
     /// Every path and all the packages that list it (directories are shared).
+    /// `package` no longer owns `path` (another package overwrote it).
+    pub fn disown(&self, package: &str, path: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM files WHERE package = ?1 AND path = ?2", params![package, path])?;
+        Ok(())
+    }
+
     pub fn file_owners(&self) -> Result<std::collections::HashMap<String, Vec<String>>> {
         let mut st = self.conn.prepare("SELECT path, package FROM files")?;
         let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();

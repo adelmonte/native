@@ -79,6 +79,7 @@ pub fn section(title: &str, right: &str) {
 }
 
 pub fn warn(msg: impl Display) {
+    crate::log::write("NATIVE", &format!("warning: {msg}"));
     out!("   {} {msg}", cb(YELLOW, "!"));
 }
 
@@ -177,6 +178,7 @@ pub fn run_indented(mut cmd: std::process::Command, indent: usize, input: Option
             let Ok(line) = line else { break };
             let line = line.rsplit('\r').next().unwrap_or("").trim_end().to_string();
             if !line.is_empty() {
+                crate::log::write("OUTPUT", &line);
                 out!("{gutter}{line}");
             }
         }

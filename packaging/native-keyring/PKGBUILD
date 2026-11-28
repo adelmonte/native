@@ -1,14 +1,14 @@
 # Maintainer: adelmonte
-# The keys native checks packages with: forge's, and the Arch, Artix and
-# CachyOS packager keys (their keyring packages' keys, minus revoked ones)
+# The keys native checks packages with: forge's, and the Arch and Artix
+# packager keys (their keyring packages' keys, minus revoked ones)
 # for what comes from upstream. Rebuild when one of those keyrings updates.
 pkgname=native-keyring
 pkgver=20261128
-pkgrel=1
+pkgrel=2
 pkgdesc="Signing keys for native: forge's and the upstream distros'"
 arch=('any')
 license=('GPL-3.0-or-later')
-makedepends=('gnupg' 'archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
+makedepends=('gnupg' 'archlinux-keyring' 'artix-keyring')
 provides=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
 conflicts=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
 replaces=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
@@ -20,7 +20,7 @@ build() {
     rm -rf "$GNUPGHOME"
     install -dm700 "$GNUPGHOME"
     local k fpr
-    for k in archlinux artix cachyos; do
+    for k in archlinux artix; do
         gpg --batch --quiet --import "/usr/share/pacman/keyrings/$k.gpg"
         while read -r fpr; do
             [[ -n $fpr ]] && gpg --batch --yes --quiet --delete-keys "$fpr" 2>/dev/null || true

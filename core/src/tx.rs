@@ -19,12 +19,20 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULTS: &str = "usr/share/defaults";
 
+#[derive(Debug, Default)]
 pub struct Options {
     /// Run install scripts and hooks. Off only in tests, where they'd act on
     /// the host instead of the test root.
     pub run_scripts: bool,
     /// What was asked for, recorded with the transaction.
     pub command: String,
+    /// Skip install scripts; hooks still run (--noscriptlet).
+    pub no_scriptlets: bool,
+    /// Change the database only: no files written or removed, no scripts (--dbonly).
+    pub db_only: bool,
+    /// Paths (globs) that may be written over though they exist or another
+    /// package owns them; that package stops owning them (--overwrite).
+    pub overwrite: Vec<String>,
 }
 
 /// What the transaction wants you to know afterwards.
@@ -155,6 +163,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let _lock = Lock::take(cfg, root)?;
     let mut outcome = Outcome::default();
     let run_scripts = opts.run_scripts && (root == Path::new("/") || running_as_root());
+    let scriptlets = run_scripts && !opts.no_scriptlets && !opts.db_only;
 
     // Read every package first: a broken file stops us before any change.
     let mut pkgs: Vec<(usize, PkgFile)> = vec![];
@@ -181,7 +190,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         }
         None => BTreeSet::new(),
     };
-    check_conflicts(root, db, &pkgs, files, &leaving, &upgrading, &cfg.skip, &recovering)?;
+    let takeovers = if opts.db_only { vec![] } else { check_conflicts(root, db, &pkgs, files, &leaving, &upgrading, &cfg.skip, &recovering, &opts.overwrite)? };
     if !recovering.is_empty() {
         remove_leftovers(root, &pkgs);
     }
@@ -210,6 +219,10 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
     let _signals = SignalGuard::new();
     db.begin_tx(&opts.command, &planned)?;
+    for (owner, path) in &takeovers {
+        crate::log::write("NATIVE", &format!("warning: /{path} overwritten; {owner} no longer owns it"));
+        db.disown(owner, path)?;
+    }
 
     // Files the incoming packages have stay on disk when the package that had
     // them is removed (a package replaced by another): no gap without them,
@@ -239,13 +252,16 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         crate::ui::step(step, steps, "removing", &old.name, &old.version);
         // Read now: pacman's copy of it goes with its database entry.
         let script = db_install_script(root, &old.name, &old.version);
-        if run_scripts {
+        if scriptlets {
             scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
         }
-        remove_files(cfg, root, db, &old, &incoming, plan.purge, &mut outcome)?;
+        if !opts.db_only {
+            remove_files(cfg, root, db, &old, &incoming, plan.purge, &mut outcome)?;
+        }
         removed_backups.extend(old.backup.iter().cloned());
         db.record_remove(&old.name, &old.version, old.explicit)?;
-        if run_scripts {
+        crate::log::write("NATIVE", &format!("removed {} ({})", old.name, old.version));
+        if scriptlets {
             scriptlet(root, &old.name, script.as_deref(), "post_remove", &[&old.version])?;
         }
         let _ = std::fs::remove_dir_all(script_dir(root, &old.name));
@@ -264,14 +280,18 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         step += 1;
         crate::ui::step(step, steps, verb, &pf.info.name, new_ver);
         let script = pf.install.as_deref();
-        if run_scripts {
+        if scriptlets {
             match &old {
                 Some(o) => scriptlet(root, &pf.info.name, script, "pre_upgrade", &[new_ver, &o.version])?,
                 None => scriptlet(root, &pf.info.name, script, "pre_install", &[new_ver])?,
             }
         }
-        let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?;
-        if let Some(o) = &old {
+        let mut info = if opts.db_only {
+            pf.info.clone()
+        } else {
+            extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?
+        };
+        if let Some(o) = old.as_ref().filter(|_| !opts.db_only) {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
             remove_files(cfg, root, db, o, &keep, false, &mut outcome)?;
         }
@@ -285,6 +305,13 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             _ => "installed",
         };
         db.record_install(&info, action, old.as_ref().map(|o| o.version.as_str()))?;
+        crate::log::write(
+            "NATIVE",
+            &match &old {
+                Some(o) if o.version != info.version => format!("{action} {} ({} -> {})", info.name, o.version, info.version),
+                _ => format!("{action} {} ({})", info.name, info.version),
+            },
+        );
         // Keep the install script for this package's eventual removal.
         let sdir = script_dir(root, &pf.info.name);
         let _ = std::fs::remove_dir_all(&sdir);
@@ -292,7 +319,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             std::fs::create_dir_all(&sdir)?;
             std::fs::write(sdir.join("install"), s)?;
         }
-        if run_scripts {
+        if scriptlets {
             match &old {
                 Some(o) => scriptlet(root, &pf.info.name, script, "post_upgrade", &[new_ver, &o.version])?,
                 None => scriptlet(root, &pf.info.name, script, "post_install", &[new_ver])?,
@@ -301,6 +328,10 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     }
 
     db.finish_tx()?;
+    // Read again, like pacman: a hook this transaction installed or changed
+    // (dkms, an initramfs generator, a cache hook) acts on this transaction.
+    let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
+    hook_list.retain(|h| h.name != "native-sync.hook");
     hooks::run(&hook_list, false, &changes, root)?;
     Ok(outcome)
 }
@@ -349,7 +380,7 @@ pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, P
             safe(&name)?;
             let h = e.header().clone();
             let def_rel = format!("{DEFAULTS}/{name}");
-            write_file(&root.join(&def_rel), &mut e, h.mode()? & 0o7777, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
+            write_file(&root.join(&def_rel), &mut e, h.mode()? & 0o7777, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok(), &[])?;
             added.push(def_rel);
         }
         if added.is_empty() {
@@ -396,10 +427,23 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     if !script.contains(func) {
         return Ok(());
     }
-    let rel = format!("tmp/native-{}-{name}.install", std::process::id());
+    // Not /tmp: a predictable name there lets any local user plant a symlink
+    // or swap the script before root runs it. A root-only directory, a new file.
+    let dir_rel = "var/lib/native/run";
+    let dir = root.join(dir_rel);
+    std::fs::create_dir_all(&dir)?;
+    if dir.symlink_metadata()?.file_type().is_symlink() {
+        bail!("{} is a symlink; not running install scripts through it", dir.display());
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let rel = format!("{dir_rel}/{}-{name}.install", std::process::id());
     let host = root.join(&rel);
-    std::fs::create_dir_all(host.parent().unwrap())?;
-    std::fs::write(&host, script)?;
+    let _ = std::fs::remove_file(&host);
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&host)?;
+        std::io::Write::write_all(&mut f, script.as_bytes())?;
+    }
     let mut argv: Vec<String> = vec![
         "/usr/bin/bash".into(),
         "-c".into(),
@@ -447,7 +491,19 @@ fn same_on_disk(pkg: &Path, root: &Path, path: &str) -> bool {
 /// another package, or an unowned file already on disk (unless it's already
 /// exactly the package's).
 #[allow(clippy::too_many_arguments)]
-fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], files: &HashMap<String, PathBuf>, leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String], recovering: &BTreeSet<String>) -> Result<()> {
+/// Returns the (owner, path) pairs --overwrite lets a new package take.
+fn check_conflicts(
+    root: &Path,
+    db: &Db,
+    pkgs: &[(usize, PkgFile)],
+    files: &HashMap<String, PathBuf>,
+    leaving: &BTreeSet<&str>,
+    upgrading: &BTreeSet<&str>,
+    skip: &[String],
+    recovering: &BTreeSet<String>,
+    overwrite: &[String],
+) -> Result<Vec<(String, String)>> {
+    let mut takeovers = vec![];
     let owners = db.file_owners()?;
     let mut claimed: HashMap<&str, &str> = HashMap::new();
     // Directories the new packages have (or need, above their files), and
@@ -524,12 +580,16 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], files: &Hash
                 Some(list) => {
                     // Fine if every owner is this package, one leaving, or one being
                     // upgraded (a file moving between two packages in one go).
-                    if let Some(owner) = list.iter().find(|o| o.as_str() != name && !leaving.contains(o.as_str()) && !upgrading.contains(o.as_str())) {
-                        problems.push(format!("{name}: /{} belongs to {owner}", e.path));
+                    for owner in list.iter().filter(|o| o.as_str() != name && !leaving.contains(o.as_str()) && !upgrading.contains(o.as_str())) {
+                        if hooks::patterns_match(overwrite, &e.path) {
+                            takeovers.push((owner.clone(), e.path.clone()));
+                        } else {
+                            problems.push(format!("{name}: /{} belongs to {owner}  (--overwrite '/{}' takes it)", e.path, e.path));
+                        }
                     }
                 }
                 None => {
-                    if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) && !recovering.contains(name) {
+                    if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) && !recovering.contains(name) && !hooks::patterns_match(overwrite, &e.path) {
                         unowned.push((name, e.path.as_str()));
                     }
                 }
@@ -557,7 +617,7 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], files: &Hash
         problems.truncate(20);
         bail!("file conflicts, nothing was changed:\n  {}{more}", problems.join("\n  "));
     }
-    Ok(())
+    Ok(takeovers)
 }
 
 fn is_backup(pf: &PkgFile, path: &str) -> bool {
@@ -657,7 +717,9 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                     clear_dir_for_file(&target)?;
                     std::fs::rename(&tmp, &target).with_context(|| format!("placing /{rel}"))?;
                 } else {
-                    write_file(&target, &mut e, mode, owner, h.mtime().ok())?;
+                    // xattrs in security.*/trusted.* need root; a test run without it skips them.
+                    let xattrs = if as_root { entry_xattrs(&mut e)? } else { vec![] };
+                    write_file(&target, &mut e, mode, owner, h.mtime().ok(), &xattrs)?;
                 }
                 written.insert(rel.to_string(), target.clone());
                 if is_config {
@@ -718,7 +780,7 @@ fn copy_file(src: &Path, dest: &Path) -> Result<()> {
     let meta = src.metadata()?;
     let owner = running_as_root().then(|| (meta.uid() as u64, meta.gid() as u64));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    write_file(dest, &mut f, meta.permissions().mode() & 0o7777, owner, mtime)
+    write_file(dest, &mut f, meta.permissions().mode() & 0o7777, owner, mtime, &[])
 }
 
 fn set_link_mtime(path: &Path, mtime: u64) {
@@ -727,6 +789,33 @@ fn set_link_mtime(path: &Path, mtime: u64) {
     let t = libc::timespec { tv_sec: mtime as libc::time_t, tv_nsec: 0 };
     // SAFETY: c is a valid NUL-terminated path and times points at two timespecs.
     unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+}
+
+/// Extended attributes an archive entry carries (pax SCHILY.xattr.*), such
+/// as file capabilities (security.capability on newuidmap, mtr-packet...).
+fn entry_xattrs<R: Read>(e: &mut tar::Entry<R>) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut out = vec![];
+    if let Some(exts) = e.pax_extensions()? {
+        for ext in exts {
+            let ext = ext?;
+            if let Some(name) = ext.key().ok().and_then(|k| k.strip_prefix("SCHILY.xattr.")) {
+                out.push((name.to_string(), ext.value_bytes().to_vec()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn set_xattr(path: &Path, name: &str, value: &[u8]) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let n = std::ffi::CString::new(name)?;
+    // SAFETY: p and n are valid NUL-terminated strings; value is a valid slice.
+    let r = unsafe { libc::lsetxattr(p.as_ptr(), n.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }
 
 /// Temporary files an interrupted transaction left in these packages' directories.
@@ -766,7 +855,7 @@ fn tmp_name(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".native-{}-{name}", std::process::id()))
 }
 
-fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, u64)>, mtime: Option<u64>) -> Result<()> {
+fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, u64)>, mtime: Option<u64>, xattrs: &[(String, Vec<u8>)]) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -784,6 +873,10 @@ fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, 
     }
     // After chown, which clears setuid bits.
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    // After chown too, which clears file capabilities.
+    for (name, value) in xattrs {
+        set_xattr(&tmp, name, value).with_context(|| format!("setting {name} on {}", dest.display()))?;
+    }
     clear_dir_for_file(dest)?;
     std::fs::rename(&tmp, dest).with_context(|| format!("placing {}", dest.display()))?;
     Ok(())
@@ -917,7 +1010,7 @@ mod tests {
 
     fn apply(e: &mut Env, plan: &Plan, pkgs: &[&Path]) -> Outcome {
         let files: HashMap<String, PathBuf> = pkgs.iter().map(|p| (PkgFile::read(p).unwrap().info.name, p.to_path_buf())).collect();
-        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into() }).unwrap()
+        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into(), ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -1011,6 +1104,38 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_takes_owned_and_stray_files() {
+        let mut e = env("overwrite");
+        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
+        let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
+        apply(&mut e, &plan, &[&a]);
+        std::fs::write(e.root.join("usr/bin/stray"), b"x").unwrap();
+        let b = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"b")), ("usr/bin/stray", Some(b"b"))]);
+        let plan = resolve::install(&e.db.packages().unwrap(), &[sp(&b)], &["b".into()]).unwrap();
+        let files: HashMap<String, PathBuf> = [("b".to_string(), b.clone())].into();
+        commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { overwrite: vec!["usr/bin/*".into()], ..Default::default() }).unwrap();
+        assert_eq!(std::fs::read(e.root.join("usr/bin/tool")).unwrap(), b"b");
+        assert_eq!(std::fs::read(e.root.join("usr/bin/stray")).unwrap(), b"b");
+        assert_eq!(e.db.owners("usr/bin/tool").unwrap(), ["b"], "a no longer owns it");
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["a".into()], Default::default(), &[]).unwrap();
+        apply(&mut e, &plan, &[]);
+        assert!(e.root.join("usr/bin/tool").exists(), "removing a leaves b's file");
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn dbonly_records_without_touching_files() {
+        let mut e = env("dbonly");
+        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
+        let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
+        let files: HashMap<String, PathBuf> = [("a".to_string(), a.clone())].into();
+        commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { db_only: true, ..Default::default() }).unwrap();
+        assert!(!e.root.join("usr/bin/tool").exists());
+        assert_eq!(e.db.packages().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
     fn conflicts_stop_before_any_change() {
         let mut e = env("conflict");
         let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
@@ -1023,7 +1148,7 @@ mod tests {
         for (p, msg) in [(&b, "belongs to a"), (&c, "isn't owned by any package")] {
             let plan = resolve::install(&installed, &[sp(p)], &[sp(p).pkg.name]).unwrap();
             let files: HashMap<String, PathBuf> = [(sp(p).pkg.name, p.to_path_buf())].into();
-            let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "test".into() }).unwrap_err().to_string();
+            let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "test".into(), ..Default::default() }).unwrap_err().to_string();
             assert!(err.contains(msg), "{err}");
         }
         assert!(!e.root.join("usr/bin/b").exists(), "nothing of b was written");
@@ -1046,7 +1171,7 @@ mod tests {
         assert!(fresh.interrupted().unwrap().is_some());
         let plan = resolve::install(&[], &[sp(&p)], &["p".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("p".to_string(), p.clone())].into();
-        commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install p".into() }).unwrap();
+        commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install p".into(), ..Default::default() }).unwrap();
         assert_eq!(std::fs::read(e.root.join("usr/bin/p")).unwrap(), b"p");
         assert!(fresh.interrupted().unwrap().is_none());
         let t = fresh.last_tx().unwrap().unwrap();
@@ -1056,7 +1181,7 @@ mod tests {
         let s = make_pkg(&e.dir, "pkgname = s\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"s"))]);
         let plan = resolve::install(&fresh.packages().unwrap(), &[sp(&s)], &["s".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("s".to_string(), s.clone())].into();
-        assert!(commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install s".into() }).is_err());
+        assert!(commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install s".into(), ..Default::default() }).is_err());
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
@@ -1097,7 +1222,7 @@ mod tests {
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&v3)], &[]).unwrap();
         let files: HashMap<String, PathBuf> = [("t".to_string(), v3.clone())].into();
-        let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "t".into() }).unwrap_err().to_string();
+        let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "t".into(), ..Default::default() }).unwrap_err().to_string();
         assert!(err.contains("usr/lib/plugin"), "{err}");
         assert_eq!(std::fs::read(e.root.join("usr/lib/plugin/mine")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&e.dir);
@@ -1123,7 +1248,7 @@ mod tests {
 
     fn try_apply(e: &mut Env, plan: &Plan, pkgs: &[&Path]) -> Result<Outcome> {
         let files: HashMap<String, PathBuf> = pkgs.iter().map(|p| (PkgFile::read(p).unwrap().info.name, p.to_path_buf())).collect();
-        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into() })
+        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into(), ..Default::default() })
     }
 
     #[test]
