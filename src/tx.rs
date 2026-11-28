@@ -44,13 +44,30 @@ impl Lock {
     fn take(root: &Path) -> Result<Lock> {
         let path = in_root(root, Path::new("/var/lib/native/lock"));
         std::fs::create_dir_all(path.parent().unwrap())?;
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => Ok(Lock(path)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                bail!("another native transaction is running (or one crashed: remove {} if nothing is running)", path.display())
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    writeln!(f, "{}", std::process::id())?;
+                    return Ok(Lock(path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
+                    match pid {
+                        Some(pid) if Path::new(&format!("/proc/{pid}")).exists() => {
+                            bail!("another native transaction is running (process {pid})")
+                        }
+                        // The process that held it is gone: it crashed or was killed.
+                        _ => {
+                            eprintln!("note: taking over the lock of a native that's no longer running");
+                            std::fs::remove_file(&path)?;
+                        }
+                    }
+                }
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => Err(e.into()),
         }
+        bail!("couldn't take {}", path.display())
     }
 }
 
@@ -118,6 +135,9 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         None => BTreeSet::new(),
     };
     check_conflicts(root, db, &pkgs, &leaving, &upgrading, &cfg.skip, &recovering)?;
+    if !recovering.is_empty() {
+        remove_leftovers(root, &pkgs);
+    }
 
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
@@ -450,6 +470,29 @@ fn set_link_mtime(path: &Path, mtime: u64) {
     unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), [t, t].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
 }
 
+/// Temporary files an interrupted transaction left in these packages' directories.
+fn remove_leftovers(root: &Path, pkgs: &[(usize, PkgFile)]) {
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (_, pf) in pkgs {
+        for e in &pf.entries {
+            if e.kind == Kind::Dir {
+                dirs.insert(root.join(e.path.trim_end_matches('/')));
+            }
+        }
+    }
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(rest) = name.strip_prefix(".native-") else { continue };
+            let pid = rest.split('-').next().and_then(|p| p.parse::<u32>().ok());
+            if pid.is_some_and(|p| p != std::process::id() && !Path::new(&format!("/proc/{p}")).exists()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 fn tmp_name(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     dest.with_file_name(format!(".native-{}-{name}", std::process::id()))
@@ -499,7 +542,10 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
         // You never changed it: take the new default.
         return copy();
     }
-    outcome.kept_configs.push(format!("/{rel}"));
+    // Yours stays. Worth a mention only if the package's default moved on.
+    if old_default != Some(new_hash) {
+        outcome.kept_configs.push(format!("/{rel}"));
+    }
     Ok(())
 }
 

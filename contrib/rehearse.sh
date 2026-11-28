@@ -46,6 +46,16 @@ setup)
 	[[ -L /var/run ]] && cp -P /var/run "$root/var/run"
 	[[ -L /var/lock ]] && cp -P /var/lock "$root/var/lock"
 	mount_api
+	# Hooks that reach out (to a build server, over ssh, into the host's
+	# network namespace) would act on the real world: disabled in the copy.
+	mkdir -p "$root/etc/pacman.d/hooks"
+	for h in "$root"/usr/share/libalpm/hooks/*.hook "$root"/etc/pacman.d/hooks/*.hook; do
+		[[ -f $h && ! -L $h ]] || continue
+		if grep -qE '^Exec *=.*(nsenter|ssh|curl|wget|forge)' "$h"; then
+			ln -sf /dev/null "$root/etc/pacman.d/hooks/$(basename "$h")"
+			echo "disabled in the copy: $(basename "$h")"
+		fi
+	done
 	mkdir -p "$root/etc/native/keys"
 	gpg --homedir /etc/pacman.d/gnupg --export "$key" > "$root/etc/native/keys/forge.gpg"
 	native=$(command -v native || true)
