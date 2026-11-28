@@ -452,11 +452,42 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
     let mut problems = vec![];
     for (_, pf) in pkgs {
         let name = pf.info.name.as_str();
+        // Owned only by this package or ones being upgraded or removed with it.
+        let ours = |path: &str| owners.get(path).is_some_and(|list| list.iter().all(|o| o == name || leaving.contains(o.as_str()) || upgrading.contains(o.as_str())));
         for e in &pf.entries {
             if e.kind == Kind::Dir {
-                let dest = root.join(e.path.trim_end_matches('/'));
-                if dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) && !dest.is_dir() {
+                let rel = e.path.trim_end_matches('/');
+                let dest = root.join(rel);
+                if dest.symlink_metadata().is_ok_and(|m| !m.is_dir()) && !dest.is_dir() && !ours(rel) {
                     problems.push(format!("{name}: /{} is a file, but the package has a directory there", e.path));
+                }
+                continue;
+            }
+            // A directory becoming a file: everything in it has to be going away with the old version.
+            let dest = root.join(&e.path);
+            if dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                let mut stray = None;
+                if ours(&format!("{}/", e.path)) {
+                    let mut stack = vec![dest.clone()];
+                    while let Some(d) = stack.pop() {
+                        for c in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                            let rel = c.path().strip_prefix(root).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+                            let is_dir = c.file_type().is_ok_and(|t| t.is_dir());
+                            let key = if is_dir { format!("{rel}/") } else { rel.clone() };
+                            if !ours(&key) {
+                                stray = Some(rel);
+                                break;
+                            }
+                            if is_dir {
+                                stack.push(c.path());
+                            }
+                        }
+                    }
+                } else {
+                    stray = Some(e.path.clone());
+                }
+                if let Some(s) = stray {
+                    problems.push(format!("{name}: /{} is a directory that has to become a file, but /{s} in it isn't the package's", e.path));
                 }
                 continue;
             }
@@ -547,6 +578,10 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
         match h.entry_type() {
             tar::EntryType::Directory => {
                 let dest = root.join(rel);
+                // The old version had a file here (checked: it was the package's).
+                if dest.symlink_metadata().is_ok() && !dest.is_dir() {
+                    std::fs::remove_file(&dest).with_context(|| format!("replacing /{rel} with a directory"))?;
+                }
                 if !dest.is_dir() {
                     std::fs::create_dir_all(&dest).with_context(|| format!("creating /{rel}"))?;
                     std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))?;
@@ -587,6 +622,7 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                     std::os::unix::fs::lchown(&tmp, Some(h.uid()? as u32), Some(h.gid()? as u32))?;
                 }
                 set_link_mtime(&tmp, h.mtime().unwrap_or(0));
+                clear_dir_for_file(&dest)?;
                 std::fs::rename(&tmp, &dest).with_context(|| format!("placing /{rel}"))?;
             }
             tar::EntryType::Link => {
@@ -596,6 +632,7 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 let tmp = tmp_name(&dest);
                 let _ = std::fs::remove_file(&tmp);
                 std::fs::hard_link(root.join(&target), &tmp)?;
+                clear_dir_for_file(&dest)?;
                 std::fs::rename(&tmp, &dest).with_context(|| format!("placing /{rel}"))?;
             }
             t => bail!("{}: unsupported entry {t:?} for /{rel}", pf.info.name),
@@ -646,6 +683,15 @@ fn remove_leftovers(root: &Path, pkgs: &[(usize, PkgFile)]) {
     }
 }
 
+/// The old version had a directory where the new one has a file (checked:
+/// everything in it was the package's).
+fn clear_dir_for_file(dest: &Path) -> Result<()> {
+    if dest.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        std::fs::remove_dir_all(dest).with_context(|| format!("replacing {} with a file", dest.display()))?;
+    }
+    Ok(())
+}
+
 fn tmp_name(dest: &Path) -> PathBuf {
     let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     dest.with_file_name(format!(".native-{}-{name}", std::process::id()))
@@ -669,6 +715,7 @@ fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, 
     }
     // After chown, which clears setuid bits.
     std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+    clear_dir_for_file(dest)?;
     std::fs::rename(&tmp, dest).with_context(|| format!("placing {}", dest.display()))?;
     Ok(())
 }
@@ -731,9 +778,15 @@ fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &Hash
                 continue;
             }
         }
+        // The new version made this a directory.
+        if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A directory above it became a file: it's gone already.
+            Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {}
             Err(e) => return Err(e).with_context(|| format!("removing /{f}")),
         }
     }
@@ -925,6 +978,31 @@ mod tests {
         apply(&mut e, &plan, &[&a2, &b]);
         assert_eq!(std::fs::read(e.root.join("usr/bin/tui")).unwrap(), b"2", "scheds' upgrade must not delete the tools copy");
         assert_eq!(e.db.owners("usr/bin/tui").unwrap(), ["tools"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_path_changes_between_file_and_directory() {
+        let mut e = env("retype");
+        let v1 = make_pkg(&e.dir, "pkgname = t\npkgver = 1-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file")), ("usr/lib/data/", None), ("usr/lib/data/a", Some(b"a"))]);
+        let plan = resolve::install(&[], &[sp(&v1)], &["t".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        // plugin becomes a directory, data becomes a file.
+        let v2 = make_pkg(&e.dir, "pkgname = t\npkgver = 2-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin/", None), ("usr/lib/plugin/x.so", Some(b"x")), ("usr/lib/data", Some(b"now a file"))]);
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::update(&installed, &[sp(&v2)], &[]).unwrap();
+        apply(&mut e, &plan, &[&v2]);
+        assert_eq!(std::fs::read(e.root.join("usr/lib/plugin/x.so")).unwrap(), b"x");
+        assert_eq!(std::fs::read(e.root.join("usr/lib/data")).unwrap(), b"now a file");
+        // A directory with something of yours in it isn't swept away.
+        let v3 = make_pkg(&e.dir, "pkgname = t\npkgver = 3-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file again")), ("usr/lib/data", Some(b"f"))]);
+        std::fs::write(e.root.join("usr/lib/plugin/mine"), b"mine").unwrap();
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::update(&installed, &[sp(&v3)], &[]).unwrap();
+        let files: HashMap<String, PathBuf> = [("t".to_string(), v3.clone())].into();
+        let err = commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { run_scripts: false, command: "t".into() }).unwrap_err().to_string();
+        assert!(err.contains("usr/lib/plugin"), "{err}");
+        assert_eq!(std::fs::read(e.root.join("usr/lib/plugin/mine")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
