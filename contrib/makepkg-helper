@@ -1,0 +1,26 @@
+#!/bin/bash
+# What makepkg runs in pacman's place (PACMAN=/usr/lib/native/makepkg-helper
+# in /etc/makepkg.conf): it asks for pacman's -T, -Q, -S, -U and -R.
+op=$1
+shift
+opts=() args=()
+for a in "$@"; do
+    case $a in
+        --noconfirm) opts+=(-y) ;;
+        --asdeps | --asexplicit | --needed) opts+=("$a") ;;
+        --*) ;;
+        *) args+=("$a") ;;
+    esac
+done
+case $op in
+    -T) exec native missing "${args[@]}" ;;
+    -Qq) native list | cut -d' ' -f1 ;;
+    -Qi) native list --buildinfo | awk '{ print "Name : " $1; print "Version : " $2; print "Architecture : " $3; print "" }' ;;
+    -S*) exec native install "${opts[@]}" "${args[@]%%[<>=]*}" ;;
+    -U*) exec native install "${opts[@]}" "${args[@]}" ;;
+    -R*) exec native remove -y --purge "${args[@]}" ;;
+    *)
+        echo "makepkg-helper: native has no answer for pacman $op" >&2
+        exit 1
+        ;;
+esac

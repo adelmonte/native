@@ -175,7 +175,12 @@ enum Cmd {
         /// What `update` would change, as `name old new` (from the latest refresh, no root needed)
         #[arg(short, long)]
         upgradable: bool,
+        /// As name, version, arch: what makepkg records in a package it builds
+        #[arg(long, hide = true)]
+        buildinfo: bool,
     },
+    /// Print the dependencies (like `foo>=1.2` or `libfoo.so`) nothing installed satisfies
+    Missing { deps: Vec<String> },
     /// Change why packages are installed: --dep (removable once nothing needs them) or --explicit
     Mark {
         #[arg(required = true)]
@@ -603,6 +608,23 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             for r in &plan.remove {
                 println!("{} {} -", r.name, r.version);
+            }
+            Ok(())
+        }
+        Cmd::List { buildinfo: true, .. } => {
+            for p in Db::open(&cli.db)?.packages()? {
+                println!("{} {} {}", p.name, p.version, p.arch);
+            }
+            Ok(())
+        }
+        Cmd::Missing { deps } => {
+            let pkgs = Db::open(&cli.db)?.packages()?;
+            let missing: Vec<&String> = deps.iter().filter(|d| !pkgs.iter().any(|p| native_core::pkginfo::parse_dep(d).satisfied_by(p))).collect();
+            for d in &missing {
+                println!("{d}");
+            }
+            if !missing.is_empty() {
+                std::process::exit(127);
             }
             Ok(())
         }

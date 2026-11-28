@@ -29,8 +29,7 @@ package_native() {
     optdepends=('native-tui: the browser `native` opens with no command')
     cd "$_src"
     install -Dm755 target/release/native "$pkgdir/usr/bin/native"
-    install -Dm644 contrib/native-sync.hook "$pkgdir/usr/share/libalpm/hooks/native-sync.hook"
-    install -Dm755 contrib/rehearse.sh "$pkgdir/usr/share/native/rehearse.sh"
+    install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native/LICENSE"
 }
