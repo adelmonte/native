@@ -553,6 +553,19 @@ mod tests {
         assert_eq!(r.unwrap().len(), 1);
     }
 
+    #[test]
+    fn a_wal_database_is_converted() {
+        let dir = std::env::temp_dir().join(format!("native-db-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("native.db");
+        drop(Db::open_rw(&path).unwrap());
+        Connection::open(&path).unwrap().pragma_update(None, "journal_mode", "WAL").unwrap();
+        drop(Db::open_rw(&path).unwrap());
+        let mode: String = Connection::open(&path).unwrap().query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, "delete");
+    }
+
     fn pkg(name: &str, version: &str, deps: &[&str]) -> Package {
         Package {
             name: name.into(),
