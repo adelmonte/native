@@ -12,8 +12,8 @@ pub struct PacmanConf {
     pub parallel_downloads: Option<i64>,
     /// Repos with a direct Server line, in order.
     pub servers: Vec<(String, String)>,
-    /// Repos that come from a mirrorlist (Include): not install sources for native.
-    pub mirrored: Vec<String>,
+    /// Repos that come from a mirrorlist (Include), with its path.
+    pub mirrored: Vec<(String, String)>,
 }
 
 pub fn parse(text: &str) -> PacmanConf {
@@ -53,7 +53,7 @@ pub fn parse(text: &str) -> PacmanConf {
                 }
                 "Include" if !seen.contains_key(&section) => {
                     seen.insert(section.clone(), false);
-                    c.mirrored.push(section.clone());
+                    c.mirrored.push((section.clone(), value.to_string()));
                 }
                 _ => {}
             }
@@ -90,12 +90,22 @@ pub fn to_native(c: &PacmanConf) -> Result<String> {
         })
         .collect();
     t.insert("repos".into(), toml::Value::Array(repos));
+    let upstream: Vec<toml::Value> = c
+        .mirrored
+        .iter()
+        .map(|(name, list)| {
+            let mut r = toml::Table::new();
+            r.insert("name".into(), toml::Value::String(name.clone()));
+            r.insert("mirrorlist".into(), toml::Value::String(list.clone()));
+            toml::Value::Table(r)
+        })
+        .collect();
+    if !upstream.is_empty() {
+        t.insert("upstream".into(), toml::Value::Array(upstream));
+    }
     let mut out = String::from("# /etc/native.toml, converted from /etc/pacman.conf.\n");
     if !c.mirrored.is_empty() {
-        out += &format!(
-            "# Not carried over: {}. native installs only\n# from the repos below; those distros' recipes reach you through forge instead.\n",
-            c.mirrored.join(", ")
-        );
+        out += "# [[upstream]] repos supply what forge doesn't have yet; forge adopts it from there.\n";
     }
     out += "\n";
     out += &toml::to_string(&t)?;
@@ -113,10 +123,12 @@ mod tests {
         );
         assert_eq!(c.no_extract, ["usr/share/fonts/noto/*", "!*NotoMono-*", "usr/lib/firefox/pingsender"]);
         assert_eq!(c.servers, [("forge".to_string(), "http://forge:8081/forge".to_string())]);
-        assert_eq!(c.mirrored, ["extra"]);
+        assert_eq!(c.mirrored, [("extra".to_string(), "/etc/pacman.d/mirrorlist".to_string())]);
         let text = to_native(&c).unwrap();
         let cfg: crate::config::Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg.repos[0].name, "forge");
+        assert_eq!(cfg.upstream[0].name, "extra");
+        assert_eq!(cfg.upstream[0].mirrorlist, std::path::Path::new("/etc/pacman.d/mirrorlist"));
         assert!(cfg.protect.contains(&"glibc".to_string()) && !cfg.protect.contains(&"pacman".to_string()));
         assert_eq!(cfg.keep, ["etc/x"]);
     }

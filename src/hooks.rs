@@ -3,7 +3,6 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -148,27 +147,26 @@ impl Hook {
 /// Run the hooks for one side of a transaction. A failing PreTransaction hook
 /// with AbortOnFail stops the transaction; other failures are reported.
 pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<()> {
+    let mut titled = false;
     for h in hooks.iter().filter(|h| h.pre == pre) {
         let Some(targets) = h.matches(changes) else { continue };
+        if !titled {
+            out!("");
+            crate::ui::section(if pre { "Preparing" } else { "Hooks" }, "");
+            titled = true;
+        }
         let what = if h.description.is_empty() { &h.name } else { &h.description };
-        out!(":: {what}");
+        out!("   {} {}", crate::ui::c(crate::ui::FROST, "›"), what.trim_end_matches("..."));
         let mut cmd = Command::new(&h.exec[0]);
-        cmd.args(&h.exec[1..]).current_dir("/");
+        cmd.args(&h.exec[1..]).current_dir("/").stdin(Stdio::null());
         if root != Path::new("/") {
             cmd = chrooted(root, &h.exec);
         }
-        cmd.stdin(if h.needs_targets { Stdio::piped() } else { Stdio::null() });
-        let ok = match cmd.spawn() {
-            Ok(mut child) => {
-                if h.needs_targets
-                    && let Some(mut stdin) = child.stdin.take()
-                {
-                    let _ = stdin.write_all(targets.iter().map(|t| format!("{t}\n")).collect::<String>().as_bytes());
-                }
-                child.wait().map(|s| s.success()).unwrap_or(false)
-            }
+        let input = h.needs_targets.then(|| targets.iter().map(|t| format!("{t}\n")).collect::<String>());
+        let ok = match crate::ui::run_indented(cmd, 5, input) {
+            Ok(ok) => ok,
             Err(e) => {
-                err!("   {}: {e}", h.exec[0]);
+                err!("     {}: {e}", h.exec[0]);
                 false
             }
         };
@@ -176,7 +174,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
             if pre && h.abort_on_fail {
                 bail!("hook {} failed; stopping before any change", h.name);
             }
-            err!("   hook {} failed", h.name);
+            crate::ui::warn(format!("hook {} failed", h.name));
         }
     }
     Ok(())

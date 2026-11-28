@@ -359,6 +359,19 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// When native last changed something, and how many packages that touched.
+    pub fn last_change(&self) -> Result<Option<(i64, i64)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT max(time), count(*) FROM history WHERE tx = (SELECT max(tx) FROM history WHERE tx IS NOT NULL)",
+                [],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .and_then(|(t, n)| t.map(|t| (t, n))))
+    }
+
     /// Record one installed (or upgraded) package and its history entry.
     /// Replace a package's record without adding history (its file list grew).
     pub fn update_record(&mut self, p: &Package) -> Result<()> {

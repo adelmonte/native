@@ -12,10 +12,22 @@ pub struct Repo {
     pub server: String,
 }
 
+/// A distro repo reached through a pacman mirrorlist. Packages come from
+/// here only when forge doesn't have them; forge adopts what you install.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Upstream {
+    pub name: String,
+    pub mirrorlist: PathBuf,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub repos: Vec<Repo>,
+    pub upstream: Vec<Upstream>,
+    /// Keys the upstream repos sign with: pacman's keyring.
+    pub upstream_keyring: PathBuf,
     /// Downloaded packages.
     pub cache_dir: PathBuf,
     /// Downloaded repo databases.
@@ -47,6 +59,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             repos: vec![],
+            upstream: vec![],
+            upstream_keyring: "/etc/pacman.d/gnupg/pubring.gpg".into(),
             cache_dir: "/var/cache/native/pkg".into(),
             repo_dir: "/var/cache/native/repos".into(),
             keyring: "/etc/native/keys/forge.gpg".into(),
@@ -65,6 +79,10 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn is_upstream(&self, repo: &str) -> bool {
+        self.upstream.iter().any(|u| u.name == repo)
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),

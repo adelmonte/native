@@ -1,7 +1,7 @@
 //! Downloading repo databases and packages, and checking them: the sha256
 //! the repo lists, and forge's signature.
 
-use crate::config::{Config, Repo, in_root};
+use crate::config::{Config, Repo, Upstream, in_root};
 use crate::syncdb::{self, SyncPkg};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -11,14 +11,80 @@ use std::process::Command;
 
 /// Fetch `url` to `dest` (via a temporary file, so a failed download never
 /// leaves a partial file under the real name).
+/// Download only if the server's copy is newer than `dest`. False when unchanged.
+fn download_if_newer(url: &str, dest: &Path) -> Result<bool> {
+    if url.starts_with("file://") || !dest.exists() {
+        download(url, dest)?;
+        return Ok(true);
+    }
+    let since = dest.metadata()?.modified()?;
+    let resp = match ureq::get(url).set("If-Modified-Since", &http_date(since)).call() {
+        Ok(r) => r,
+        Err(e) => return Err(e).with_context(|| format!("downloading {url}")),
+    };
+    if resp.status() == 304 {
+        return Ok(false);
+    }
+    let modified = resp.header("Last-Modified").and_then(parse_http_date);
+    let tmp = PathBuf::from(format!("{}.part", dest.display()));
+    {
+        let mut out = std::fs::File::create(&tmp)?;
+        std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("downloading {url}"))?;
+        if let Some(t) = modified {
+            out.set_modified(t)?;
+        }
+    }
+    std::fs::rename(&tmp, dest)?;
+    Ok(true)
+}
+
+fn http_date(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as libc::time_t;
+    // SAFETY: gmtime_r and strftime with valid pointers and a sized buffer.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::gmtime_r(&secs, &mut tm);
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(buf.as_mut_ptr() as *mut libc::c_char, buf.len(), c"%a, %d %b %Y %H:%M:%S GMT".as_ptr(), &tm);
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+}
+
+fn parse_http_date(s: &str) -> Option<std::time::SystemTime> {
+    let c = std::ffi::CString::new(s).ok()?;
+    // SAFETY: strptime and timegm with valid pointers.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::strptime(c.as_ptr(), c"%a, %d %b %Y %H:%M:%S GMT".as_ptr(), &mut tm).is_null() {
+            return None;
+        }
+        let t = libc::timegm(&mut tm);
+        (t > 0).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(t as u64))
+    }
+}
+
+/// Bytes of package files downloaded so far, for progress bars.
+pub static DOWNLOADED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct Counting<R>(R);
+
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        DOWNLOADED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
 fn download(url: &str, dest: &Path) -> Result<()> {
     let tmp = PathBuf::from(format!("{}.part", dest.display()));
     if let Some(path) = url.strip_prefix("file://") {
-        std::fs::copy(path, &tmp).with_context(|| format!("copying {path}"))?;
+        let n = std::fs::copy(path, &tmp).with_context(|| format!("copying {path}"))?;
+        DOWNLOADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     } else {
         let resp = ureq::get(url).call().with_context(|| format!("downloading {url}"))?;
         let mut out = std::fs::File::create(&tmp)?;
-        std::io::copy(&mut resp.into_reader(), &mut out).with_context(|| format!("downloading {url}"))?;
+        std::io::copy(&mut Counting(resp.into_reader()), &mut out).with_context(|| format!("downloading {url}"))?;
     }
     std::fs::rename(&tmp, dest)?;
     Ok(())
@@ -29,7 +95,11 @@ pub fn verify_sig(cfg: &Config, root: &Path, file: &Path, sig: &Path) -> Result<
     if !cfg.verify {
         return Ok(());
     }
-    let keyring = in_root(root, &cfg.keyring);
+    verify_with(root, &cfg.keyring, file, sig)
+}
+
+fn verify_with(root: &Path, keyring: &Path, file: &Path, sig: &Path) -> Result<()> {
+    let keyring = in_root(root, keyring);
     if !keyring.exists() {
         bail!("no keyring at {}; can't check {}", keyring.display(), file.display());
     }
@@ -55,24 +125,81 @@ pub fn sha256(path: &Path) -> Result<String> {
 }
 
 /// Download every repo's database and return what they offer.
+/// How refreshing one repo went.
+pub struct RepoStatus {
+    pub name: String,
+    pub packages: usize,
+    pub upstream: bool,
+    /// Downloaded a newer database (false: unchanged, or the old copy kept).
+    pub updated: bool,
+    /// Why the old copy is in use, when a refresh failed.
+    pub stale: Option<String>,
+}
+
 pub fn refresh(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
+    Ok(refresh_report(cfg, root, &mut |_| {})?.0)
+}
+
+/// Refresh every repo: forge's must work; an upstream repo that can't be
+/// reached keeps its last copy. `each` hears about each repo as it's done.
+pub fn refresh_report(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
     let dir = in_root(root, &cfg.repo_dir);
     std::fs::create_dir_all(&dir)?;
     let mut all = vec![];
+    let mut report = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
-        download(&format!("{}/{}.db", r.server, r.name), &db)?;
+        let updated = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db)?;
         if cfg.verify {
             let sig = dir.join(format!("{}.db.sig", r.name));
-            download(&format!("{}/{}.db.sig", r.server, r.name), &sig)?;
+            if updated || !sig.exists() {
+                download(&format!("{}/{}.db.sig", r.server, r.name), &sig)?;
+            }
             verify_sig(cfg, root, &db, &sig)?;
         }
-        all.extend(syncdb::read(&r.name, &db)?);
+        let pkgs = syncdb::read(&r.name, &db)?;
+        let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, updated, stale: None };
+        each(&st);
+        report.push(st);
+        all.extend(pkgs);
     }
-    Ok(all)
+    for u in &cfg.upstream {
+        let db = dir.join(format!("{}.db", u.name));
+        let mut last_err = None;
+        let mut updated = false;
+        let servers = mirrors(root, u);
+        for server in servers.iter().take(3) {
+            match download_if_newer(&format!("{server}/{}.db", u.name), &db) {
+                Ok(fresh) => {
+                    updated = fresh;
+                    last_err = None;
+                    break;
+                }
+                Err(e) => last_err = Some(format!("{e:#}")),
+            }
+        }
+        if servers.is_empty() {
+            last_err = Some(format!("no servers in {}", u.mirrorlist.display()));
+        }
+        let pkgs = if db.exists() { syncdb::read(&u.name, &db).unwrap_or_default() } else { vec![] };
+        let st = RepoStatus { name: u.name.clone(), packages: pkgs.len(), upstream: true, updated, stale: last_err };
+        each(&st);
+        report.push(st);
+        all.extend(pkgs);
+    }
+    Ok((all, report))
 }
 
-/// The repo databases already downloaded, without refreshing.
+/// An upstream repo's servers from its mirrorlist, in order.
+pub fn mirrors(root: &Path, u: &Upstream) -> Vec<String> {
+    let text = std::fs::read_to_string(in_root(root, &u.mirrorlist)).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.split('#').next()?.trim().strip_prefix("Server"))
+        .filter_map(|l| l.trim_start().strip_prefix('='))
+        .map(|l| l.trim().replace("$repo", &u.name).replace("$arch_v3", "x86_64_v3").replace("$arch", "x86_64").trim_end_matches('/').to_string())
+        .collect()
+}
+
 pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     let dir = in_root(root, &cfg.repo_dir);
     let mut all = vec![];
@@ -83,18 +210,43 @@ pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
         }
         all.extend(syncdb::read(&r.name, &db)?);
     }
+    for u in &cfg.upstream {
+        let db = dir.join(format!("{}.db", u.name));
+        if db.exists() {
+            all.extend(syncdb::read(&u.name, &db).unwrap_or_default());
+        }
+    }
     Ok(all)
 }
 
-/// Download (or reuse from the cache) and check one package. Returns its path.
 pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
-    let repo: &Repo = cfg.repos.iter().find(|r| r.name == p.repo).context("package from an unknown repo")?;
+    let (servers, keyring): (Vec<String>, PathBuf) = match cfg.repos.iter().find(|r| r.name == p.repo) {
+        Some(Repo { server, .. }) => (vec![server.clone()], cfg.keyring.clone()),
+        None => {
+            let u = cfg.upstream.iter().find(|u| u.name == p.repo).context("package from an unknown repo")?;
+            (mirrors(root, u).into_iter().take(3).collect(), cfg.upstream_keyring.clone())
+        }
+    };
     let dir = in_root(root, &cfg.cache_dir);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(&p.filename);
     let fresh = !file.exists() || (!p.sha256.is_empty() && sha256(&file)? != p.sha256);
+    let mut server = servers.first().cloned().context("no servers for this repo")?;
     if fresh {
-        download(&format!("{}/{}", repo.server, p.filename), &file)?;
+        let mut last = None;
+        for s in &servers {
+            match download(&format!("{s}/{}", p.filename), &file) {
+                Ok(()) => {
+                    server = s.clone();
+                    last = None;
+                    break;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        if let Some(e) = last {
+            return Err(e);
+        }
     }
     if !p.sha256.is_empty() && sha256(&file)? != p.sha256 {
         let _ = std::fs::remove_file(&file);
@@ -103,9 +255,9 @@ pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
     if cfg.verify {
         let sig = dir.join(format!("{}.sig", p.filename));
         if fresh || !sig.exists() {
-            download(&format!("{}/{}.sig", repo.server, p.filename), &sig)?;
+            download(&format!("{server}/{}.sig", p.filename), &sig)?;
         }
-        verify_sig(cfg, root, &file, &sig)?;
+        verify_with(root, &keyring, &file, &sig)?;
     }
     Ok(file)
 }

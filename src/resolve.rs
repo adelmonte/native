@@ -78,8 +78,20 @@ impl<'a> Ctx<'a> {
         {
             return Ok(Some(sp));
         }
-        let mut found: Vec<&SyncPkg> = self.repo_list.iter().filter(|sp| d.satisfied_by(&sp.pkg)).collect();
-        found.dedup_by(|a, b| a.pkg.name == b.pkg.name);
+        // Each name once, as the repo that wins for it has it, in priority order.
+        let mut found: Vec<&SyncPkg> = vec![];
+        for sp in self.repo_list.iter().filter(|sp| d.satisfied_by(&sp.pkg)) {
+            if std::ptr::eq(self.repo[sp.pkg.name.as_str()], sp) && !found.iter().any(|f| f.pkg.name == sp.pkg.name) {
+                found.push(sp);
+            }
+        }
+        // One you have already, else the ones from the first repo that has any.
+        if let Some(sp) = found.iter().find(|sp| self.installed.contains_key(sp.pkg.name.as_str())) {
+            return Ok(Some(sp));
+        }
+        if let Some(first) = found.first().map(|f| f.repo.clone()) {
+            found.retain(|f| f.repo == first);
+        }
         match found.len() {
             0 => Ok(None),
             1 => Ok(Some(found[0])),

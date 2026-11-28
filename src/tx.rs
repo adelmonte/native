@@ -281,9 +281,23 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         incoming.extend(pf.info.backup.iter().map(|(b, _)| format!("{DEFAULTS}/{b}")));
     }
     let mut removed_backups: HashMap<String, String> = HashMap::new();
+    let steps = plan.remove.len() + pkgs.len();
+    let mut step = 0;
+    out!("");
+    crate::ui::section(
+        if pkgs.is_empty() {
+            "Removing"
+        } else if plan.remove.is_empty() {
+            "Installing"
+        } else {
+            "Applying"
+        },
+        "",
+    );
     for r in removal_order(db, plan)? {
         let Some(old) = db.package(&r.name)? else { continue };
-        out!("removing {} {}", old.name, old.version);
+        step += 1;
+        crate::ui::step(step, steps, "removing", &old.name, &old.version);
         // Read now: pacman's copy of it goes with its database entry.
         let script = db_install_script(root, &old.name, &old.version);
         if run_scripts {
@@ -316,7 +330,8 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             (Some(_), _) => "upgrading",
             (None, _) => "installing",
         };
-        out!("{verb} {} {new_ver}", pf.info.name);
+        step += 1;
+        crate::ui::step(step, steps, verb, &pf.info.name, new_ver);
         let script = pf.install.as_deref();
         if run_scripts {
             match &old {
@@ -492,17 +507,20 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
         func.into(),
     ];
     argv.extend(args.iter().map(|a| a.to_string()));
-    let status = if root == Path::new("/") {
-        std::process::Command::new(&argv[0]).args(&argv[1..]).current_dir("/").status()
+    let cmd = if root == Path::new("/") {
+        let mut c = std::process::Command::new(&argv[0]);
+        c.args(&argv[1..]).current_dir("/");
+        c
     } else {
-        hooks::chrooted(root, &argv).status()
+        hooks::chrooted(root, &argv)
     };
+    let status = crate::ui::run_indented(cmd, 9, None);
     let _ = std::fs::remove_file(&host);
     match status {
-        Ok(s) if s.success() => Ok(()),
+        Ok(true) => Ok(()),
         _ => {
             // Like pacman: a failing scriptlet is reported, not fatal.
-            err!("   {name}: {func} failed");
+            crate::ui::warn(format!("{name}: {func} failed"));
             Ok(())
         }
     }

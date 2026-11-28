@@ -25,7 +25,9 @@ mod pkgfile;
 mod pkginfo;
 mod resolve;
 mod syncdb;
+mod show;
 mod tx;
+mod ui;
 mod version;
 
 use anyhow::{Result, bail};
@@ -216,7 +218,7 @@ fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     match cli.cmd {
-        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, |cfg, _db, installed| {
+        Cmd::Install { ref packages, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
             // the repo's version; their dependencies come from the repos.
             let mut repo = vec![];
@@ -241,8 +243,8 @@ fn run(mut cli: Cli) -> Result<()> {
             resolve::install(installed, &repo, &names)
         })
         .map(drop),
-        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, |cfg, _db, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)).map(drop),
-        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, |cfg, db, installed| {
+        Cmd::Remove { ref packages, cascade, force, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| resolve::remove(installed, packages, cascade, force, &cfg.protect)).map(drop),
+        Cmd::Update { no_refresh, ref tx } => transact(&cli, tx, true, |cfg, db, installed| {
             let repo = if no_refresh {
                 fetch::cached(cfg, &cli.root)?
             } else if tx.dry_run && !running_as_root() {
@@ -250,8 +252,23 @@ fn run(mut cli: Cli) -> Result<()> {
                 err!("(not root: using the repo databases from the last refresh)");
                 fetch::cached(cfg, &cli.root)?
             } else {
-                fetch::refresh(cfg, &cli.root)?
+                refresh_shown(cfg, &cli.root)?
             };
+            // Upstream only upgrades what came from upstream and forge doesn't
+            // have yet; its replaces never apply.
+            let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
+            let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
+            let repo: Vec<syncdb::SyncPkg> = repo
+                .iter()
+                .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
+                .map(|sp| {
+                    let mut sp = sp.clone();
+                    if cfg.is_upstream(&sp.repo) {
+                        sp.pkg.replaces.clear();
+                    }
+                    sp
+                })
+                .collect();
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             resolve::update(installed, &repo, &hold)
@@ -259,7 +276,7 @@ fn run(mut cli: Cli) -> Result<()> {
         .map(drop),
         Cmd::Undo { ref tx } => {
             let mut to_hold = vec![];
-            let done = transact(&cli, tx, |cfg, db, installed| {
+            let done = transact(&cli, tx, false, |cfg, db, installed| {
                 let (plan, hold) = undo_plan(cfg, &cli.root, db, installed)?;
                 to_hold = hold;
                 Ok(plan)
@@ -270,7 +287,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Downgrade { ref package, ref version, ref tx } => {
-            let done = transact(&cli, tx, |cfg, _db, installed| {
+            let done = transact(&cli, tx, false, |cfg, _db, installed| {
                 let Some(cur) = installed.iter().find(|p| &p.name == package) else { bail!("{package} is not installed") };
                 let mut older: Vec<fetch::Cached> = fetch::cache_index(cfg, &cli.root)
                     .into_iter()
@@ -351,8 +368,11 @@ fn run(mut cli: Cli) -> Result<()> {
                 Err(_) => Default::default(),
             };
             let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
+            // Each name once, from the repo it would install from.
+            let mut seen = std::collections::HashSet::new();
             let mut hits: Vec<&syncdb::SyncPkg> = repo
                 .iter()
+                .filter(|sp| seen.insert(sp.pkg.name.as_str()))
                 .filter(|sp| {
                     let hay = format!("{} {}", sp.pkg.name, sp.pkg.description).to_lowercase();
                     terms.iter().all(|t| hay.contains(t.as_str()))
@@ -360,17 +380,12 @@ fn run(mut cli: Cli) -> Result<()> {
                 .collect();
             // Name matches first, then alphabetical.
             hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
-            for sp in hits {
-                if quiet {
+            if quiet {
+                for sp in hits {
                     println!("{}", sp.pkg.name);
-                    continue;
                 }
-                let mark = match installed.get(&sp.pkg.name) {
-                    Some(v) if v == &sp.pkg.version => " [installed]".to_string(),
-                    Some(v) => format!(" [installed {v}]"),
-                    None => String::new(),
-                };
-                println!("{}/{} {}{mark}\n    {}", sp.repo, sp.pkg.name, sp.pkg.version, sp.pkg.description);
+            } else {
+                show::search(&hits, &installed, |r| cfg.is_upstream(r));
             }
             Ok(())
         }
@@ -446,21 +461,14 @@ fn run(mut cli: Cli) -> Result<()> {
             let notes = db.notes()?;
             let g = Graph::new(&pkgs);
             let orphan_set: Vec<&str> = if orphans { g.orphans() } else { vec![] };
-            let width = pkgs.iter().map(|p| p.name.len()).max().unwrap_or(0);
-            for p in &pkgs {
+            show::list(&pkgs, &notes, |p| {
                 let note = notes.get(&p.name);
-                let keep = (!explicit || p.explicit)
+                (!explicit || p.explicit)
                     && (!deps || !p.explicit)
                     && (!orphans || orphan_set.contains(&p.name.as_str()))
                     && (!noted || note.is_some())
-                    && (!unnoted || note.is_none());
-                if keep {
-                    match note {
-                        Some(n) => println!("{:width$}  {:20}  {n}", p.name, p.version),
-                        None => println!("{:width$}  {}", p.name, p.version),
-                    }
-                }
-            }
+                    && (!unnoted || note.is_none())
+            });
             Ok(())
         }
         Cmd::Info { package } => {
@@ -468,29 +476,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let pkgs = db.packages()?;
             let g = Graph::new(&pkgs);
             let Some(p) = db.package(&package)? else { bail!("{package} is not installed") };
-            let row = |k: &str, v: &str| {
-                if !v.is_empty() {
-                    println!("{k:12} {v}");
-                }
-            };
-            row("Name", &p.name);
-            row("Version", &p.version);
-            row("Description", &p.description);
-            row("URL", &p.url);
-            row("Repo", &p.repo);
-            row("Installed", if p.explicit { "explicitly" } else { "as a dependency" });
-            row("Note", &db.note(&p.name)?.unwrap_or_default());
-            row("Size", &human(p.size));
-            row("Licenses", &p.licenses.join(" "));
-            row("Depends on", &p.depends.join(" "));
-            row("Provides", &p.provides.join(" "));
-            row("Needed by", &g.needed_by(&p.name).join(" "));
-            let opt: Vec<String> = g.optional_for(&p.name).iter().map(|(n, _)| n.to_string()).collect();
-            row("Optional for", &opt.join(" "));
-            row("Conflicts", &p.conflicts.join(" "));
-            row("Packager", &p.packager);
-            let config: Vec<String> = p.backup.iter().map(|(f, _)| format!("/{f}")).collect();
-            row("Config files", &config.join(" "));
+            show::info(&p, &g, db.note(&p.name)?);
             Ok(())
         }
         Cmd::Why { package } => {
@@ -505,30 +491,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 }
                 return Ok(());
             };
-            if let Some(n) = &note {
-                println!("note: {n}");
-            }
-            let chains = g.why(&package);
-            if p.explicit {
-                println!("{package} was installed explicitly{}", if note.is_none() { " (no note; add one with `native note`)" } else { "" });
-            }
-            if !chains.is_empty() {
-                println!("{}needed by:", if p.explicit { "also " } else { "" });
-                let mut chains = chains;
-                chains.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-                for c in chains {
-                    println!("  {}", c.join(" -> "));
-                }
-            } else if !p.explicit {
-                println!("{package} was installed as a dependency, but nothing needs it now (an orphan)");
-            }
-            let opt = g.optional_for(&package);
-            if !opt.is_empty() {
-                println!("optional for:");
-                for (n, why) in opt {
-                    println!("  {n}{}", if why.is_empty() { String::new() } else { format!(": {why}") });
-                }
-            }
+            show::why(&package, p, &g, note);
             Ok(())
         }
         Cmd::Note { package, text, clear } => {
@@ -575,15 +538,7 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         Cmd::History { package, count } => {
             let db = Db::open(&cli.db)?;
-            for h in db.history(package.as_deref(), count)? {
-                let v = match (&h.old_version, &h.new_version) {
-                    (Some(o), Some(n)) if o != n => format!("{o} -> {n}"),
-                    (_, Some(n)) => n.clone(),
-                    (Some(o), None) => o.clone(),
-                    _ => String::new(),
-                };
-                println!("{}  {:12} {} {v}", h.time, h.action, h.package);
-            }
+            show::history(&db.history(package.as_deref(), count)?);
             // Only worth saying while pacman does the installing.
             if db.last_tx()?.is_none()
                 && let Some(t) = db.last_sync()?
@@ -595,8 +550,66 @@ fn run(mut cli: Cli) -> Result<()> {
     }
 }
 
+/// Refresh every repo, showing each as it's done.
+fn refresh_shown(cfg: &Config, root: &Path) -> Result<Vec<syncdb::SyncPkg>> {
+    use std::io::Write;
+    let label = if cfg.upstream.is_empty() { String::new() } else { format!("{} + {} upstream", cfg.repos.len(), cfg.upstream.len()) };
+    ui::section("Refreshing", &label);
+    let cell = 24;
+    let per_row = (ui::width().saturating_sub(3) / cell).max(1);
+    let mut col = 0;
+    let mut stale = vec![];
+    let (pkgs, _) = fetch::refresh_report(cfg, root, &mut |st| {
+        let mark = match (&st.stale, st.updated) {
+            (Some(_), _) => ui::cb(ui::YELLOW, "!"),
+            (None, true) => ui::cb(ui::GREEN, "✓"),
+            (None, false) => ui::d("·"),
+        };
+        let name = if st.upstream { ui::c(ui::SNOW, &st.name) } else { ui::cb(ui::FROST, &st.name) };
+        let text = format!("{mark} {name} {}", ui::d(st.packages));
+        if col == 0 {
+            print!("   ");
+        }
+        print!("{}", ui::pad(&text, cell));
+        col += 1;
+        if col == per_row {
+            println!();
+            col = 0;
+        }
+        let _ = std::io::stdout().flush();
+        if let Some(e) = &st.stale {
+            stale.push(format!("{}: {e}; using the last copy", st.name));
+        }
+    })?;
+    if col != 0 {
+        println!();
+    }
+    for s in stale {
+        ui::warn(s);
+    }
+    Ok(pkgs)
+}
+
+fn header_stats(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package]) -> ui::Stats {
+    let cache = std::fs::read_dir(in_root(root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+    let repos = match cfg.upstream.len() {
+        0 => cfg.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "),
+        n => format!("{} + {n} upstream", cfg.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")),
+    };
+    ui::Stats {
+        packages: installed.len(),
+        explicit: installed.iter().filter(|p| p.explicit).count(),
+        orphans: Graph::new(installed).orphans().len(),
+        cache,
+        repos,
+        updates: None,
+        last: db.last_change().ok().flatten().map(|(t, n)| (ui::when(t), n)),
+    }
+}
+
 /// Plan with `make_plan`, show the plan, ask, download, and commit.
-fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
+fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
+    let started = std::time::Instant::now();
     let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
     if !args.dry_run && !running_as_root() && cli.root == Path::new("/") {
         bail!("changing the system needs root");
@@ -609,71 +622,113 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &Db, &[pkg
         db.sync(&pacman::read_local(&cli.pacman_db)?, "pacman")?;
     }
     let installed = if args.dry_run && cfg.pacman_compat && cli.pacman_db.is_dir() { pacman::read_local(&cli.pacman_db)? } else { db.packages()? };
+    if header {
+        ui::header(&header_stats(&cfg, &cli.root, &db, &installed));
+    }
     let plan = make_plan(&cfg, &db, &installed)?;
     for n in &plan.notes {
-        println!("{n}");
+        ui::warn(n);
     }
     if plan.is_empty() {
-        println!("nothing to do");
+        if header {
+            ui::section("Up to date", &format!("checked in {:.1}s", started.elapsed().as_secs_f64()));
+            out!("   {}", ui::d("nothing newer in any repo; forge rebuilds land here as they're published"));
+        } else {
+            ui::ok("nothing to do");
+        }
         return Ok(false);
     }
-    print_plan(&plan);
+    let to_download: u64 = plan
+        .install
+        .iter()
+        .filter(|i| i.sp.repo != LOCAL && !in_root(&cli.root, &cfg.cache_dir).join(&i.sp.filename).exists())
+        .map(|i| i.sp.csize)
+        .sum();
+    show::plan(&plan, to_download, |r| cfg.is_upstream(r));
     if args.dry_run {
         return Ok(false);
     }
     if !args.yes && std::io::stdin().is_terminal() {
-        eprint!("go ahead? [Y/n] ");
+        eprint!("\n{} {} {} ", ui::cb(ui::FROST, "::"), ui::b("Proceed?"), ui::d("[Y/n]"));
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if !matches!(answer.trim(), "" | "y" | "Y" | "yes") {
             bail!("stopped; nothing was changed");
         }
     }
-    let files = download_all(&cfg, &cli.root, &plan)?;
+    out!("");
+    let files = download_all(&cfg, &cli.root, &plan, to_download)?;
     let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options { run_scripts: true, command: std::env::args().skip(1).collect::<Vec<_>>().join(" ") })?;
     for c in &out.kept_configs {
-        println!("kept your {c}; the new default is /{}{c}  (native diff shows the change)", tx::DEFAULTS);
+        ui::warn(format!("kept your {c}; the new default is /{}{c}  {}", tx::DEFAULTS, ui::d("(native diff)")));
     }
     for c in &out.saved_configs {
-        println!("your changed config was kept as {c}");
+        ui::warn(format!("your changed config was kept as {c}"));
     }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for i in &plan.install {
+        let k = match (&i.old, &i.why) {
+            (_, resolve::Why::Rebuild) => "rebuilt",
+            (Some(o), _) if o == &i.sp.pkg.version => "reinstalled",
+            (Some(o), _) if version::vercmp(&i.sp.pkg.version, o).is_lt() => "downgraded",
+            (Some(_), _) => "upgraded",
+            (None, _) => "installed",
+        };
+        *counts.entry(k).or_default() += 1;
+    }
+    if !plan.remove.is_empty() {
+        counts.insert("removed", plan.remove.len());
+    }
+    let parts: Vec<String> = counts.iter().map(|(k, n)| format!("{n} {k}")).collect();
+    out!("");
+    ui::section("Done", &format!("{:.1}s", started.elapsed().as_secs_f64()));
+    out!("   {}  {}", ui::b(parts.join(" · ")), ui::d("native undo reverses it"));
     Ok(true)
 }
 
 /// Fetch every package in the plan, `cfg.downloads` at a time.
-fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan) -> Result<std::collections::HashMap<String, PathBuf>> {
+fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan, total_bytes: u64) -> Result<std::collections::HashMap<String, PathBuf>> {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let queue: Vec<&syncdb::SyncPkg> = plan.install.iter().map(|i| &i.sp).collect();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
+    let finished = AtomicBool::new(false);
     let results = Mutex::new(std::collections::HashMap::new());
     let errors = Mutex::new(vec![]);
-    let tty = std::io::stderr().is_terminal();
+    let base = fetch::DOWNLOADED.load(Ordering::Relaxed);
+    let bar = ui::Bar::new("Downloading");
     std::thread::scope(|s| {
-        for _ in 0..cfg.downloads.clamp(1, 64) {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(sp) = queue.get(i) else { break };
-                    let r = if sp.repo == LOCAL { fetch::keep_local(cfg, root, Path::new(&sp.filename)) } else { fetch::package(cfg, root, sp) };
-                    match r {
-                        Ok(p) => {
-                            results.lock().unwrap().insert(sp.pkg.name.clone(), p);
+        s.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                bar.draw(done.load(Ordering::Relaxed), queue.len(), fetch::DOWNLOADED.load(Ordering::Relaxed) - base, total_bytes);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+        });
+        let workers: Vec<_> = (0..cfg.downloads.clamp(1, 64))
+            .map(|_| {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(sp) = queue.get(i) else { break };
+                        let r = if sp.repo == LOCAL { fetch::keep_local(cfg, root, Path::new(&sp.filename)) } else { fetch::package(cfg, root, sp) };
+                        match r {
+                            Ok(p) => {
+                                results.lock().unwrap().insert(sp.pkg.name.clone(), p);
+                            }
+                            Err(e) => errors.lock().unwrap().push(format!("{}: {e:#}", sp.pkg.name)),
                         }
-                        Err(e) => errors.lock().unwrap().push(format!("{}: {e:#}", sp.pkg.name)),
+                        done.fetch_add(1, Ordering::SeqCst);
                     }
-                    let n = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    if tty {
-                        eprint!("\rdownloading {n}/{}", queue.len());
-                    }
-                }
-            });
+                })
+            })
+            .collect();
+        for w in workers {
+            let _ = w.join();
         }
+        finished.store(true, Ordering::Relaxed);
     });
-    if tty && !queue.is_empty() {
-        eprintln!();
-    }
+    bar.finish(queue.len(), fetch::DOWNLOADED.load(Ordering::Relaxed) - base);
     let errors = errors.into_inner().unwrap();
     if !errors.is_empty() {
         bail!("downloads failed, nothing was changed:\n  {}", errors.join("\n  "));
@@ -851,28 +906,6 @@ fn clean(cli: &Cli, keep: usize, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-fn print_plan(plan: &resolve::Plan) {
-    use resolve::Why;
-    for r in &plan.remove {
-        println!("  remove   {} {}  ({})", r.name, r.version, r.why);
-    }
-    for i in &plan.install {
-        let p = &i.sp.pkg;
-        let (verb, why) = match &i.why {
-            Why::Requested => ("install", String::new()),
-            Why::Dependency(by) => ("install", format!("  (needed by {by})")),
-            Why::Upgrade => ("upgrade", String::new()),
-            Why::Rebuild => ("rebuild", "  (same version, new build)".into()),
-            Why::Replaces(names) => ("install", format!("  (replaces {})", names.join(", "))),
-        };
-        match &i.old {
-            Some(o) if o != &p.version => println!("  {verb:8} {} {o} -> {}{why}", p.name, p.version),
-            _ => println!("  {verb:8} {} {}{why}", p.name, p.version),
-        }
-    }
-    let size: u64 = plan.install.iter().map(|i| i.sp.csize).sum();
-    println!("{} to install, {} to remove, {} to download (less what's cached)", plan.install.len(), plan.remove.len(), human(size as i64));
-}
 
 fn running_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;
