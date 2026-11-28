@@ -286,11 +286,19 @@ impl Db {
             let (p, k, v) = r?;
             by.entry(p).or_default().push((k, v));
         }
+        let mut bk = self.conn.prepare("SELECT package, path, hash FROM backup ORDER BY rowid")?;
+        let mut backups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for r in bk.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
+            let (p, f, h) = r?;
+            backups.entry(p).or_default().push((f, h));
+        }
         for p in &mut pkgs {
             for (k, v) in by.remove(&p.name).unwrap_or_default() {
                 relation_list(p, &k).push(v);
             }
+            p.backup = backups.remove(&p.name).unwrap_or_default();
         }
+        // File lists are left out (they're large); `package` has them.
         Ok(pkgs)
     }
 
@@ -350,6 +358,15 @@ impl Db {
     }
 
     /// Record one installed (or upgraded) package and its history entry.
+    /// Replace a package's record without adding history (its file list grew).
+    pub fn update_record(&mut self, p: &Package) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
+        insert_package(&tx, p)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn record_install(&mut self, p: &Package, action: &str, old_version: Option<&str>) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
@@ -429,9 +446,15 @@ impl Db {
         Ok(self.conn.execute("DELETE FROM holds WHERE package = ?1", [package])? > 0)
     }
 
-    pub fn file_owners(&self) -> Result<std::collections::HashMap<String, String>> {
+    /// Every path and all the packages that list it (directories are shared).
+    pub fn file_owners(&self) -> Result<std::collections::HashMap<String, Vec<String>>> {
         let mut st = self.conn.prepare("SELECT path, package FROM files")?;
-        Ok(st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+        let mut map: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (path, pkg) = row?;
+            map.entry(path).or_default().push(pkg);
+        }
+        Ok(map)
     }
 
     pub fn last_sync(&self) -> Result<Option<String>> {

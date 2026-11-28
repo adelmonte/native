@@ -128,7 +128,11 @@ pub fn write_local(dir: &Path, p: &Package) -> Result<()> {
         }
     }
     d += "%VALIDATION%\npgp\n\n";
-    let mut f = format!("%FILES%\n{}\n\n", p.files.join("\n"));
+    // pacman looks paths up by binary search: the list has to be sorted.
+    let mut files = p.files.clone();
+    files.sort();
+    files.dedup();
+    let mut f = format!("%FILES%\n{}\n\n", files.join("\n"));
     if !p.backup.is_empty() {
         let b: Vec<String> = p.backup.iter().map(|(path, h)| format!("{path}\t{h}")).collect();
         f += &format!("%BACKUP%\n{}\n\n", b.join("\n"));

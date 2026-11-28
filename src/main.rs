@@ -78,6 +78,13 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
+    /// Your config files against the packages' defaults; with a path, the diff
+    Diff { path: Option<PathBuf> },
+    /// Put the default config files of packages installed before native under /usr/share/defaults
+    Defaults {
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
     /// Search the repos by name and description
     Search {
         #[arg(required = true)]
@@ -251,6 +258,51 @@ fn run(mut cli: Cli) -> Result<()> {
             })?;
             if done {
                 hold_after(&cli, std::slice::from_ref(package), "downgraded")?;
+            }
+            Ok(())
+        }
+        Cmd::Diff { ref path } => diff(&cli, path.as_deref()),
+        Cmd::Defaults { dry_run } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            if !dry_run && !running_as_root() && cli.root == Path::new("/") {
+                bail!("this needs root");
+            }
+            let mut db = if dry_run { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
+            let index = fetch::cache_index(&cfg, &cli.root);
+            let repo = fetch::cached(&cfg, &cli.root).unwrap_or_default();
+            let mut items = vec![];
+            let mut missing = vec![];
+            for p in db.packages()? {
+                let lacking = p.backup.iter().any(|(f, _)| !in_root(&cli.root, &Path::new("/").join(tx::DEFAULTS).join(f)).exists());
+                if !lacking {
+                    continue;
+                }
+                // The full record, file list included: it's written back with the defaults added.
+                let Some(p) = db.package(&p.name)? else { continue };
+                let cached = index.iter().find(|c| c.name == p.name && c.version == p.version).map(|c| c.path.clone());
+                let file = match cached {
+                    Some(f) => Some(f),
+                    None => match repo.iter().find(|sp| sp.pkg.name == p.name && sp.pkg.version == p.version) {
+                        Some(sp) if !dry_run => Some(fetch::package(&cfg, &cli.root, sp)?),
+                        Some(_) => Some(PathBuf::from("(would download)")),
+                        None => None,
+                    },
+                };
+                match file {
+                    Some(f) => items.push((p, f)),
+                    None => missing.push(format!("{} {}", p.name, p.version)),
+                }
+            }
+            if dry_run {
+                for (p, f) in &items {
+                    println!("{} {}  {}", p.name, p.version, f.display());
+                }
+            } else {
+                let n = tx::add_defaults(&cfg, &cli.root, &mut db, &items)?;
+                println!("defaults in place for {n} packages");
+            }
+            if !missing.is_empty() {
+                println!("no package file for (defaults come with their next update): {}", missing.join(", "));
             }
             Ok(())
         }
@@ -572,6 +624,67 @@ fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan) -> Result<std::
         bail!("downloads failed, nothing was changed:\n  {}", errors.join("\n  "));
     }
     Ok(results.into_inner().unwrap())
+}
+
+/// Config files that differ from the package default, or one file's diff.
+fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
+    let db = Db::open(&cli.db)?;
+    let defaults = |f: &str| in_root(&cli.root, &Path::new("/").join(tx::DEFAULTS).join(f));
+    if let Some(path) = path {
+        let rel = path.to_string_lossy().trim_start_matches('/').to_string();
+        let def = defaults(&rel);
+        if !def.exists() {
+            bail!("no default for /{rel} (not a package config file, or `native defaults` hasn't run)");
+        }
+        let status = std::process::Command::new("diff").arg("-u").arg("--label").arg(format!("default /{rel}")).arg("--label").arg(format!("yours /{rel}")).arg(&def).arg(in_root(&cli.root, path)).status()?;
+        if status.code() == Some(0) {
+            println!("/{rel} is the same as the default");
+        }
+        return Ok(());
+    }
+    let (mut changed, mut missing, mut no_default) = (vec![], vec![], vec![]);
+    for p in db.packages()? {
+        for (f, _) in &p.backup {
+            let mine = in_root(&cli.root, &Path::new("/").join(f));
+            let def = defaults(f);
+            if !mine.exists() {
+                missing.push(format!("/{f}  ({})", p.name));
+            } else if !def.exists() {
+                no_default.push(format!("/{f}"));
+            } else if tx::md5_file(&mine).ok() != tx::md5_file(&def).ok() {
+                changed.push(format!("/{f}  ({})", p.name));
+            }
+        }
+    }
+    for c in &changed {
+        println!("changed  {c}");
+    }
+    for m in &missing {
+        println!("deleted  {m}");
+    }
+    if !no_default.is_empty() {
+        println!("({} config files have no default to compare yet; `native defaults` fills them in)", no_default.len());
+    }
+    // Leftovers from pacman's .pacnew/.pacsave days.
+    let mut stray = vec![];
+    let etc = in_root(&cli.root, Path::new("/etc"));
+    let mut stack = vec![etc];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x == "pacnew" || x == "pacsave" || x == "saved") {
+                stray.push(p.strip_prefix(&cli.root).map(|r| format!("/{}", r.display())).unwrap_or_default());
+            }
+        }
+    }
+    stray.sort();
+    for s in stray {
+        println!("leftover {s}");
+    }
+    Ok(())
 }
 
 /// A package file on disk, as something a plan can install.

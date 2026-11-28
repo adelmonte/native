@@ -71,6 +71,81 @@ impl Lock {
     }
 }
 
+/// pacman's own lock, held too while its database is kept, so pacman and
+/// native never change the system at the same time.
+struct PacmanLock(PathBuf);
+
+impl PacmanLock {
+    fn take(root: &Path) -> Result<PacmanLock> {
+        let path = in_root(root, Path::new("/var/lib/pacman/db.lck"));
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        for _ in 0..2 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(PacmanLock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if pacman_running() {
+                        bail!("pacman is running; wait for it to finish");
+                    }
+                    eprintln!("note: removing a stale pacman lock (no pacman is running)");
+                    std::fs::remove_file(&path)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        bail!("couldn't take {}", path.display())
+    }
+}
+
+impl Drop for PacmanLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn pacman_running() -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else { return false };
+    rd.flatten().any(|e| std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "pacman"))
+}
+
+extern "C" fn hold_signal(_: libc::c_int) {}
+
+/// While held, Ctrl-C, a closed terminal and SIGTERM don't stop the commit
+/// half way. A handler rather than SIG_IGN, so hooks and scripts run normally.
+struct SignalGuard;
+
+const GUARDED: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+impl SignalGuard {
+    fn new() -> SignalGuard {
+        for s in GUARDED {
+            // SAFETY: installing a handler that does nothing.
+            unsafe { libc::signal(s, hold_signal as *const () as libc::sighandler_t) };
+        }
+        SignalGuard
+    }
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        for s in GUARDED {
+            // SAFETY: restoring the default disposition.
+            unsafe { libc::signal(s, libc::SIG_DFL) };
+        }
+    }
+}
+
+/// Free bytes on the filesystem holding `path`.
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid path and st a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
@@ -106,6 +181,7 @@ fn safe(path: &str) -> Result<()> {
 /// Carry out `plan`. `files` maps each package to install to its downloaded file.
 pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashMap<String, PathBuf>, opts: &Options) -> Result<Outcome> {
     let _lock = Lock::take(root)?;
+    let _pacman_lock = if cfg.pacman_compat { Some(PacmanLock::take(root)?) } else { None };
     let mut outcome = Outcome::default();
     let run_scripts = opts.run_scripts && (root == Path::new("/") || running_as_root());
 
@@ -139,12 +215,29 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         remove_leftovers(root, &pkgs);
     }
 
+    // Room for the new packages (less what the versions they replace take),
+    // plus the defaults copies of config files and some headroom.
+    let mut need: i64 = 64 << 20;
+    for (_, pf) in &pkgs {
+        need += pf.info.size;
+        if let Some(old) = db.package(&pf.info.name)? {
+            need -= old.size;
+        }
+    }
+    if let Some(free) = free_space(root)
+        && need > 0
+        && (free as i64) < need
+    {
+        bail!("not enough space: {} MiB needed, {} MiB free; nothing was changed", need >> 20, free >> 20);
+    }
+
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
     // That hook mirrors pacman's transactions; native records its own.
     hook_list.retain(|h| h.name != "native-sync.hook");
     hooks::run(&hook_list, true, &changes, root)?;
     let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
+    let _signals = SignalGuard::new();
     db.begin_tx(&opts.command, &planned)?;
 
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
@@ -251,6 +344,63 @@ fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::
     Ok(out)
 }
 
+/// Put the packaged versions of installed packages' config files under
+/// /usr/share/defaults, for packages installed before native was (pacman
+/// left none there). `items` pairs each package with its package file.
+pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, PathBuf)]) -> Result<usize> {
+    let _lock = Lock::take(root)?;
+    let _pacman_lock = if cfg.pacman_compat { Some(PacmanLock::take(root)?) } else { None };
+    let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
+    let as_root = running_as_root();
+    let mut count = 0;
+    for (p, file) in items {
+        if p.files.is_empty() {
+            bail!("{}: record without its file list; not writing it back", p.name);
+        }
+        let backups: BTreeSet<&str> = p.backup.iter().map(|(f, _)| f.as_str()).collect();
+        let mut added: Vec<String> = vec![];
+        let mut archive = pkgfile::archive(file)?;
+        for e in archive.entries()? {
+            let mut e = e?;
+            let name = e.path()?.to_string_lossy().to_string();
+            if !backups.contains(name.as_str()) || !matches!(e.header().entry_type(), tar::EntryType::Regular | tar::EntryType::Continuous) {
+                continue;
+            }
+            safe(&name)?;
+            let h = e.header().clone();
+            let def_rel = format!("{DEFAULTS}/{name}");
+            write_file(&root.join(&def_rel), &mut e, h.mode()? & 0o7777, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
+            added.push(def_rel);
+        }
+        if added.is_empty() {
+            continue;
+        }
+        for f in added.clone() {
+            let mut dir = Path::new(&f).parent();
+            while let Some(d) = dir.filter(|d| d.as_os_str().len() > DEFAULTS.len()) {
+                added.push(format!("{}/", d.display()));
+                dir = d.parent();
+            }
+        }
+        let mut info = p.clone();
+        info.files.extend(added);
+        info.files.sort();
+        info.files.dedup();
+        db.update_record(&info)?;
+        if cfg.pacman_compat {
+            let pdir = pacman_db.join(format!("{}-{}", info.name, info.version));
+            // Keep pacman's mtree and install script, which write_local would drop.
+            let keep: Vec<(String, Vec<u8>)> = ["mtree", "install"].iter().filter_map(|n| std::fs::read(pdir.join(n)).ok().map(|b| (n.to_string(), b))).collect();
+            pacman::write_local(&pacman_db, &info)?;
+            for (n, b) in keep {
+                std::fs::write(pdir.join(n), b)?;
+            }
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 fn script_dir(root: &Path, name: &str) -> PathBuf {
     in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
@@ -319,10 +469,13 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
                 problems.push(format!("{name} and {other} both have /{}", e.path));
             }
             match owners.get(&e.path) {
-                Some(owner) if owner == name || leaving.contains(owner.as_str()) => {}
-                // Moving between two packages that are both being upgraded.
-                Some(owner) if upgrading.contains(owner.as_str()) => {}
-                Some(owner) => problems.push(format!("{name}: /{} belongs to {owner}", e.path)),
+                Some(list) => {
+                    // Fine if every owner is this package, one leaving, or one being
+                    // upgraded (a file moving between two packages in one go).
+                    if let Some(owner) = list.iter().find(|o| o.as_str() != name && !leaving.contains(o.as_str()) && !upgrading.contains(o.as_str())) {
+                        problems.push(format!("{name}: /{} belongs to {owner}", e.path));
+                    }
+                }
                 None => {
                     if root.join(&e.path).symlink_metadata().is_ok() && !is_backup(pf, &e.path) && !recovering.contains(name) {
                         problems.push(format!("{name}: /{} exists and isn't owned by any package", e.path));
@@ -552,14 +705,14 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
 /// Remove a package's files that aren't in `keep` (the new version's files)
 /// and aren't owned by another package. Changed config files are kept as
 /// .saved. Emptied directories go too.
-fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &HashMap<String, String>, outcome: &mut Outcome) -> Result<()> {
+fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &HashMap<String, Vec<String>>, outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
     for f in &p.files {
         if keep.contains(f) {
             continue;
         }
-        if owners.get(f).is_some_and(|o| o != &p.name) {
+        if owners.get(f).is_some_and(|list| list.iter().any(|o| o != &p.name)) {
             continue;
         }
         if f.ends_with('/') {
@@ -754,6 +907,24 @@ mod tests {
         let plan = resolve::install(&fresh.packages().unwrap(), &[sp(&s)], &["s".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("s".to_string(), s.clone())].into();
         assert!(commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install s".into() }).is_err());
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn file_moves_to_a_new_package_installed_first() {
+        // The scx case: tools moves out of scheds into a package that's new.
+        let mut e = env("move-new");
+        let a1 = make_pkg(&e.dir, "pkgname = scheds\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"1")), ("usr/bin/sched", Some(b"1"))]);
+        let plan = resolve::install(&[], &[sp(&a1)], &["scheds".into()]).unwrap();
+        apply(&mut e, &plan, &[&a1]);
+        let a2 = make_pkg(&e.dir, "pkgname = scheds\npkgver = 2-1\ndepend = tools\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/sched", Some(b"2"))]);
+        let b = make_pkg(&e.dir, "pkgname = tools\npkgver = 2-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"2"))]);
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::update(&installed, &[sp(&a2), sp(&b)], &[]).unwrap();
+        assert_eq!(plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect::<Vec<_>>(), ["tools", "scheds"], "tools goes first");
+        apply(&mut e, &plan, &[&a2, &b]);
+        assert_eq!(std::fs::read(e.root.join("usr/bin/tui")).unwrap(), b"2", "scheds' upgrade must not delete the tools copy");
+        assert_eq!(e.db.owners("usr/bin/tui").unwrap(), ["tools"]);
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
