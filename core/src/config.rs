@@ -53,6 +53,8 @@ pub struct Config {
     pub keep: Vec<String>,
     /// Packages downloaded at once.
     pub downloads: usize,
+    /// Show the AUR's packages in the browser (forge builds one before it's installed).
+    pub aur: bool,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             skip: vec![],
             keep: vec![],
             downloads: 8,
+            aur: true,
         }
     }
 }

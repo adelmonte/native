@@ -19,6 +19,7 @@ macro_rules! err {
     }};
 }
 
+pub mod aur;
 pub mod config;
 pub mod db;
 pub mod fetch;

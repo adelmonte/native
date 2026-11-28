@@ -12,7 +12,7 @@ use std::process::Command;
 /// Fetch `url` to `dest` (via a temporary file, so a failed download never
 /// leaves a partial file under the real name).
 /// Download only if the server's copy is newer than `dest`. False when unchanged.
-fn download_if_newer(url: &str, dest: &Path) -> Result<bool> {
+pub(crate) fn download_if_newer(url: &str, dest: &Path) -> Result<bool> {
     if url.starts_with("file://") || !dest.exists() {
         download(url, dest)?;
         return Ok(true);

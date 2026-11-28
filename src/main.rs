@@ -433,9 +433,20 @@ fn run(mut cli: Cli) -> Result<()> {
                         err!("native: {}: {e}; using the last copy", st.name);
                     }
                 }
+                if cfg.aur
+                    && let Err(e) = native_core::aur::refresh(&cfg, &cli.root)
+                {
+                    err!("native: the AUR's list: {e:#}");
+                }
                 return Ok(());
             }
             refresh_shown(&cfg, &cli.root, true)?;
+            if cfg.aur {
+                match native_core::aur::refresh(&cfg, &cli.root) {
+                    Ok(n) => out!("   {} {} {}", ui::d("·"), ui::c(ui::PURPLE, "aur"), ui::d(n)),
+                    Err(e) => ui::warn(format!("the AUR's list: {e:#}; using the last copy")),
+                }
+            }
             let db = Db::open(&cli.db)?;
             let installed = db.packages()?;
             let mut hold = cfg.hold.clone();

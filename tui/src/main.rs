@@ -153,6 +153,8 @@ struct Data {
     /// `repo` is the newest lists, which `native refresh` may have moved past these.
     installable: HashMap<String, String>,
     checked: Option<std::time::SystemTime>,
+    /// AUR packages no repo has, by name.
+    aur: HashMap<String, native_core::aur::AurPkg>,
 }
 
 impl Data {
@@ -190,7 +192,9 @@ impl Data {
             }
         }
         let cache = std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+        let aur = if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().filter(|a| !winner.contains_key(&a.name)).map(|a| (a.name.clone(), a)).collect() } else { HashMap::new() };
         Ok(Data {
+            aur,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
@@ -232,17 +236,20 @@ struct App {
     last_click: Option<(std::time::Instant, usize)>,
     /// The removal menu, when open: the highlighted choice and the packages.
     menu: Option<(usize, Vec<String>)>,
+    /// The first row on screen.
+    top: usize,
 }
 
-/// SPM's removal choices: what each does, pacman's flags for it, native's.
-const REMOVE_HOW: [(&str, &str, &[&str], bool); 7] = [
-    ("Full removal: package, dependencies, configs and what needs it", "-Rnsc", &["--cascade", "--purge"], false),
-    ("Standard removal: package, dependencies and configs", "-Rns", &["--purge"], false),
-    ("Package and configs only", "-Rn", &["--purge", "--keep-deps"], false),
-    ("Package and dependencies", "-Rs", &[], false),
-    ("Package only", "-R", &["--keep-deps"], false),
-    ("Force: ignore what needs it", "-Rdd", &["--nodeps", "--keep-deps"], true),
-    ("Force, with configs", "-Rddn", &["--nodeps", "--keep-deps", "--purge"], true),
+/// SPM's removal choices: what each does, native's flags for it, and
+/// whether it can break other packages.
+const REMOVE_HOW: [(&str, &[&str], bool); 7] = [
+    ("Everything: package, dependencies, configs and what needs it", &["--cascade", "--purge"], false),
+    ("Package, dependencies and configs", &["--purge"], false),
+    ("Package and configs", &["--purge", "--keep-deps"], false),
+    ("Package and dependencies", &[], false),
+    ("Package only", &["--keep-deps"], false),
+    ("Force: ignore what needs it", &["--nodeps", "--keep-deps"], true),
+    ("Force, with configs", &["--nodeps", "--keep-deps", "--purge"], true),
 ];
 
 #[derive(Default)]
@@ -304,7 +311,8 @@ impl App {
                 let mut seen = BTreeSet::new();
                 let mut pkgs: Vec<&SyncPkg> = data.repo.iter().filter(|sp| seen.insert(sp.pkg.name.as_str())).collect();
                 pkgs.sort_by_key(|sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.clone()));
-                pkgs.into_iter()
+                let mut rows: Vec<Row> = pkgs
+                    .into_iter()
                     .map(|sp| Row {
                         name: sp.pkg.name.clone(),
                         version: sp.pkg.version.clone(),
@@ -313,7 +321,19 @@ impl App {
                         installed: have.contains_key(sp.pkg.name.as_str()),
                         desc: sp.pkg.description.clone(),
                     })
-                    .collect()
+                    .collect();
+                // The AUR last, as SPM had it.
+                let mut aur: Vec<&native_core::aur::AurPkg> = data.aur.values().collect();
+                aur.sort_by(|a, b| a.name.cmp(&b.name));
+                rows.extend(aur.into_iter().map(|a| Row {
+                    name: a.name.clone(),
+                    version: a.version.clone(),
+                    extra: "aur".into(),
+                    extra_color: PURPLE,
+                    installed: have.contains_key(a.name.as_str()),
+                    desc: a.description.clone(),
+                }));
+                rows
             }
             View::Remove => data
                 .installed
@@ -541,6 +561,31 @@ fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
     items.iter().map(|i| (i.clone(), color)).collect()
 }
 
+/// An AUR package: what helps decide whether to trust it, and how it gets here.
+fn aur_details(lines: &mut Vec<Line<'static>>, a: &native_core::aur::AurPkg) {
+    lines.push(kv_line("status", vec![Span::styled("○ not installed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
+    lines.push(kv_line("source", vec![Span::styled("AUR", Style::new().fg(PURPLE)), Span::styled("  forge builds it (minutes), then it installs", Style::new().fg(DIM))]));
+    lines.push(kv_line("votes", vec![Span::raw(a.votes.to_string()), Span::styled(format!("  popularity {:.2}", a.popularity), Style::new().fg(DIM))]));
+    lines.push(kv_line(
+        "maintainer",
+        vec![match &a.maintainer {
+            Some(m) => Span::raw(m.clone()),
+            None => Span::styled("none (orphaned)", Style::new().fg(RED)),
+        }],
+    ));
+    lines.push(kv_line("updated", vec![Span::raw(native_core::ui::when(a.last_modified))]));
+    if let Some(t) = a.out_of_date {
+        lines.push(kv_line("out of date", vec![Span::styled(format!("flagged {}", native_core::ui::when(t)), Style::new().fg(RED))]));
+    }
+    if a.base != a.name {
+        lines.push(kv_line("base", vec![Span::raw(a.base.clone())]));
+    }
+    lines.push(kv_line("url", vec![Span::styled(a.url.clone(), Style::new().fg(BLUE))]));
+    lines.push(kv_line("page", vec![Span::styled(format!("https://aur.archlinux.org/packages/{}", a.name), Style::new().fg(BLUE))]));
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("Anyone can upload to the AUR: read its PKGBUILD on the page above before installing.", Style::new().fg(DIM)));
+}
+
 fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let Some(row) = app.current() else {
         let why = match app.view {
@@ -554,16 +599,17 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let installed = data.installed.iter().find(|p| p.name == row.name);
     let sp = data.winner.get(&row.name).map(|&i| &data.repo[i]);
     let mut lines: Vec<Line> = vec![];
-    let title_repo = installed.map(|p| p.repo.clone()).filter(|r| !r.is_empty()).or_else(|| sp.map(|s| s.repo.clone())).unwrap_or_default();
-    let version = installed.map(|p| p.version.clone()).or_else(|| sp.map(|s| s.pkg.version.clone())).unwrap_or_default();
+    let aur = data.aur.get(&row.name);
+    let title_repo = installed.map(|p| p.repo.clone()).filter(|r| !r.is_empty()).or_else(|| sp.map(|s| s.repo.clone())).or_else(|| aur.map(|_| "aur".into())).unwrap_or_default();
+    let version = installed.map(|p| p.version.clone()).or_else(|| sp.map(|s| s.pkg.version.clone())).or_else(|| aur.map(|a| a.version.clone())).unwrap_or_default();
     lines.push(Line::from(vec![
         Span::styled(row.name.clone(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
         Span::styled(version, Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
-        Span::styled(title_repo.clone(), Style::new().fg(if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
+        Span::styled(title_repo.clone(), Style::new().fg(if title_repo == "aur" { PURPLE } else if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
     ]));
-    let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).unwrap_or_default();
+    let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).or_else(|| aur.map(|a| a.description.clone())).unwrap_or_default();
     lines.push(Line::styled(desc, Style::new().fg(SNOW)));
     lines.push(Line::raw(""));
     let g = Graph::new(&data.installed);
@@ -625,7 +671,10 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 }
                 lines.push(kv_line("packager", vec![Span::styled(s.pkg.packager.clone(), Style::new().fg(DIM))]));
             }
-            None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
+            None => match data.aur.get(&row.name) {
+                Some(a) => aur_details(&mut lines, a),
+                None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
+            },
         },
     }
     Text::from(lines)
@@ -683,8 +732,17 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     app.page = (la.height as usize).max(1);
     app.hit.list = la;
     app.hit.preview = right;
+    // Only the rows on screen are built (the AUR alone is 100k+).
+    let h = la.height as usize;
+    let sel = app.state.selected().unwrap_or(0);
+    if sel < app.top {
+        app.top = sel;
+    } else if sel >= app.top + h {
+        app.top = sel + 1 - h;
+    }
+    app.top = app.top.min(app.shown.len().saturating_sub(h));
     // Columns sized to what's on screen, the description gets what's left.
-    let visible = app.shown.iter().skip(app.state.offset()).take(la.height as usize);
+    let visible = app.shown.iter().skip(app.top).take(h);
     let (mut nw, mut vw, mut ew) = (8, 6, 5);
     for &i in visible {
         let r = &app.rows[i];
@@ -703,6 +761,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let items: Vec<ListItem> = app
         .shown
         .iter()
+        .skip(app.top)
+        .take(h)
         .map(|&i| {
             let r = &app.rows[i];
             let mark = if app.marked.contains(&r.name) { Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
@@ -723,7 +783,9 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         })
         .collect();
     let list = List::new(items).highlight_style(Style::new().bg(SELECT)).highlight_symbol("");
-    f.render_stateful_widget(list, la, &mut app.state);
+    let mut window = ListState::default();
+    window.select(app.state.selected().map(|s| s - app.top));
+    f.render_stateful_widget(list, la, &mut window);
 
     let title = " Package Details ".to_string();
     let rb = block(title);
@@ -745,13 +807,14 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         f.render_widget(Clear, r);
         f.render_widget(b, r);
         let mut lines = vec![];
-        for (i, (label, flags, _, danger)) in REMOVE_HOW.iter().enumerate() {
+        let fw = REMOVE_HOW.iter().map(|(_, f, _)| f.join(" ").len()).max().unwrap_or(0);
+        for (i, (label, flags, danger)) in REMOVE_HOW.iter().enumerate() {
             let style = if i == *sel { Style::new().bg(SELECT) } else { Style::new() };
-            let room = (inner.width as usize).saturating_sub(5 + 7);
+            let room = (inner.width as usize).saturating_sub(4 + fw + 1);
             lines.push(Line::from(vec![
                 Span::styled(format!(" {}) ", i + 1), style.fg(FROST).add_modifier(Modifier::BOLD)),
                 Span::styled(format!("{label:<room$}"), style.fg(if *danger { RED } else { SNOW })),
-                Span::styled(format!("{flags:<7}"), style.fg(YELLOW)),
+                Span::styled(format!("{:<fw$} ", flags.join(" ")), style.fg(DIM)),
             ]));
         }
         lines.push(Line::raw(""));
@@ -812,7 +875,8 @@ fn leave() {
 }
 
 /// Leave the TUI, run native through sudo with each set of arguments in
-/// turn (stopping at one that fails), come back. `pause`: wait for Enter
+/// turn (stopping at one that fails; a set starting with "forge" runs forge,
+/// as you), come back. `pause`: wait for Enter
 /// first, so the output can be read; a failure always waits.
 fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     leave();
@@ -820,6 +884,14 @@ fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
     let mut ok = true;
     for args in cmds {
+        if args.first().is_some_and(|a| a == "forge") {
+            eprintln!("{} {}", native_core::ui::cb(native_core::ui::FROST, "::"), args.join(" "));
+            ok = std::process::Command::new("forge").args(&args[1..]).status().is_ok_and(|s| s.success());
+            if !ok {
+                break;
+            }
+            continue;
+        }
         let mut cmd = if native_core::running_as_root() {
             std::process::Command::new(&exe)
         } else {
@@ -863,7 +935,7 @@ fn menu_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
         _ => return None,
     };
     app.menu = None;
-    let flags = REMOVE_HOW[pick?].2.iter().map(|f| f.to_string());
+    let flags = REMOVE_HOW[pick?].1.iter().map(|f| f.to_string());
     Some((vec![std::iter::once("remove".to_string()).chain(flags).chain(targets).collect()], true))
 }
 
@@ -889,7 +961,7 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
             }
         }
         MouseEventKind::Down(MouseButton::Left) if app.hit.list.contains(at) => {
-            let i = app.state.offset() + (m.row - app.hit.list.y) as usize;
+            let i = app.top + (m.row - app.hit.list.y) as usize;
             if i >= app.shown.len() {
                 return None;
             }
@@ -903,7 +975,7 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
             app.last_click = Some((std::time::Instant::now(), i));
         }
         MouseEventKind::Down(MouseButton::Right) if app.hit.list.contains(at) => {
-            let i = app.state.offset() + (m.row - app.hit.list.y) as usize;
+            let i = app.top + (m.row - app.hit.list.y) as usize;
             if i < app.shown.len() {
                 app.state.select(Some(i));
                 return Some(KeyCode::Tab);
@@ -932,6 +1004,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         hit: Hit::default(),
         last_click: None,
         menu: None,
+        top: 0,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1056,7 +1129,20 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                         // goes in against the libraries it was built with.
                         View::Install if !t.is_empty() => {
                             let install = [vec!["install".to_string()], t.clone()].concat();
-                            Some((if t.iter().any(|n| data.is_new(n)) { vec![vec!["update".into()], install] } else { vec![install] }, true))
+                            let aur: Vec<String> = t.iter().filter(|n| data.aur.contains_key(*n)).cloned().collect();
+                            Some((
+                                if !aur.is_empty() {
+                                    // forge takes it in (with what it needs), builds it, then it's
+                                    // installed from forge after an update brings the new lists.
+                                    let add = [vec!["forge".to_string(), "add".into(), "--from".into(), "aur".into()], aur].concat();
+                                    vec![add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["update".into()], install]
+                                } else if t.iter().any(|n| data.is_new(n)) {
+                                    vec![vec!["update".into()], install]
+                                } else {
+                                    vec![install]
+                                },
+                                true,
+                            ))
                         }
                         View::Remove | View::Orphans if !t.is_empty() => {
                             app.menu = Some((0, t));
