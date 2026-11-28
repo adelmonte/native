@@ -156,6 +156,13 @@ pub mod tests {
             h.set_gid(0);
             h.set_mtime(1_700_000_000);
             match data {
+                // Test shorthand: "=>target" is a hard link to target.
+                Some(d) if d.starts_with(b"=>") => {
+                    h.set_entry_type(tar::EntryType::Link);
+                    h.set_size(0);
+                    h.set_mode(0o644);
+                    b.append_link(&mut h, p, std::str::from_utf8(&d[2..]).unwrap()).unwrap();
+                }
                 Some(d) => {
                     h.set_entry_type(tar::EntryType::Regular);
                     h.set_size(d.len() as u64);

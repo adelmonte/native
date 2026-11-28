@@ -402,6 +402,15 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Sync { quiet, log } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            // With pacman's database not kept, pacman's view is out of date.
+            if !cfg.pacman_compat {
+                if !quiet {
+                    println!("pacman_compat is off: not taking anything from pacman's database");
+                }
+                return Ok(());
+            }
+            let _lock = tx::Lock::native_only(&cli.root)?;
             let log = in_root(&cli.root, &log);
             let pkgs = pacman::read_local(&cli.pacman_db)?;
             let mut db = Db::open_rw(&cli.db)?;
@@ -592,6 +601,8 @@ fn transact(cli: &Cli, args: &TxArgs, make_plan: impl FnOnce(&Config, &Db, &[pkg
     if !args.dry_run && !running_as_root() && cli.root == Path::new("/") {
         bail!("changing the system needs root");
     }
+    // Held from before planning through the commit, so the plan can't go stale.
+    let _lock = if args.dry_run { None } else { Some(tx::Lock::take(&cfg, &cli.root)?) };
     let mut db = if args.dry_run && cli.db.exists() { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
     // Until native does all the installing, pick up whatever pacman did since.
     if cfg.pacman_compat && cli.pacman_db.is_dir() && !args.dry_run {
@@ -793,6 +804,7 @@ fn hold_after(cli: &Cli, packages: &[String], why: &str) -> Result<()> {
 /// older versions of each package stay for undo and downgrade.
 fn clean(cli: &Cli, keep: usize, dry_run: bool) -> Result<()> {
     let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let _lock = if dry_run { None } else { Some(tx::Lock::take(&cfg, &cli.root)?) };
     let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
         Ok(db) => db.packages()?.into_iter().map(|p| (p.name, p.version)).collect(),
         Err(_) => Default::default(),
@@ -815,7 +827,9 @@ fn clean(cli: &Cli, keep: usize, dry_run: bool) -> Result<()> {
             if current.is_some_and(|cur| version::vercmp(&c.version, cur).is_gt()) {
                 continue;
             }
-            if older_kept < keep && current.is_some() {
+            // Removed packages keep theirs too, so `undo` can bring them back.
+            let limit = if current.is_some() { keep } else { keep.max(1) };
+            if older_kept < limit {
                 older_kept += 1;
                 continue;
             }

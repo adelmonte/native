@@ -37,42 +37,65 @@ pub struct Outcome {
     pub saved_configs: Vec<String>,
 }
 
-/// Held for the length of a transaction, so two never run at once.
-struct Lock(PathBuf);
+thread_local! {
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// native's lock, and pacman's while its database is kept, held from before
+/// planning to the end of a commit, so nothing changes the system under a
+/// plan. Taking it again where it's already held does nothing.
+pub struct Lock {
+    root: Option<PathBuf>,
+    _file: Option<std::fs::File>,
+    _pacman: Option<PacmanLock>,
+}
 
 impl Lock {
-    fn take(root: &Path) -> Result<Lock> {
+    pub fn take(cfg: &Config, root: &Path) -> Result<Lock> {
+        Lock::take_with(root, cfg.pacman_compat)
+    }
+
+    /// native's lock alone, for `sync`, which pacman's hook runs while
+    /// pacman holds its own.
+    pub fn native_only(root: &Path) -> Result<Lock> {
+        Lock::take_with(root, false)
+    }
+
+    fn take_with(root: &Path, pacman_too: bool) -> Result<Lock> {
+        if HELD.with(|h| h.borrow().iter().any(|r| r == root)) {
+            return Ok(Lock { root: None, _file: None, _pacman: None });
+        }
+        use std::io::{Seek, Write};
+        use std::os::fd::AsRawFd;
         let path = in_root(root, Path::new("/var/lib/native/lock"));
         std::fs::create_dir_all(path.parent().unwrap())?;
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut f) => {
-                    use std::io::Write;
-                    writeln!(f, "{}", std::process::id())?;
-                    return Ok(Lock(path));
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid = std::fs::read_to_string(&path).ok().and_then(|s| s.trim().parse::<u32>().ok());
-                    match pid {
-                        Some(pid) if Path::new(&format!("/proc/{pid}")).exists() => {
-                            bail!("another native transaction is running (process {pid})")
-                        }
-                        // The process that held it is gone: it crashed or was killed.
-                        _ => {
-                            err!("note: taking over the lock of a native that's no longer running");
-                            std::fs::remove_file(&path)?;
-                        }
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            }
+        let mut f = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).with_context(|| format!("opening {}", path.display()))?;
+        // SAFETY: flock on an open descriptor.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let pid = std::fs::read_to_string(&path).unwrap_or_default();
+            bail!("another native is running (process {})", pid.trim());
         }
-        bail!("couldn't take {}", path.display())
+        // The kernel drops the lock when the process dies, however it dies.
+        f.set_len(0)?;
+        f.rewind()?;
+        writeln!(f, "{}", std::process::id())?;
+        let pacman = if pacman_too { Some(PacmanLock::take(root)?) } else { None };
+        HELD.with(|h| h.borrow_mut().push(root.to_path_buf()));
+        Ok(Lock { root: Some(root.to_path_buf()), _file: Some(f), _pacman: pacman })
     }
 }
 
-/// pacman's own lock, held too while its database is kept, so pacman and
-/// native never change the system at the same time.
+impl Drop for Lock {
+    fn drop(&mut self) {
+        if let Some(r) = &self.root {
+            HELD.with(|h| h.borrow_mut().retain(|x| x != r));
+        }
+    }
+}
+
+/// pacman's own lock, so pacman and native never change the system at the
+/// same time. native writes its pid into it; a lock left by a native that's
+/// gone is taken over, anyone else's never is.
 struct PacmanLock(PathBuf);
 
 impl PacmanLock {
@@ -81,13 +104,25 @@ impl PacmanLock {
         std::fs::create_dir_all(path.parent().unwrap())?;
         for _ in 0..2 {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(PacmanLock(path)),
+                Ok(mut f) => {
+                    use std::io::Write;
+                    writeln!(f, "native {}", std::process::id())?;
+                    return Ok(PacmanLock(path));
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if pacman_running() {
-                        bail!("pacman is running; wait for it to finish");
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    let ours = text.trim().strip_prefix("native ").and_then(|p| p.parse::<u32>().ok());
+                    match ours {
+                        Some(pid) if !Path::new(&format!("/proc/{pid}")).exists() => {
+                            err!("note: taking over pacman's lock from a native that's no longer running");
+                            std::fs::remove_file(&path)?;
+                        }
+                        _ if pacman_running() => bail!("pacman is running; wait for it to finish"),
+                        _ => bail!(
+                            "pacman's database is locked ({}). If no pacman or other package tool is running, remove that file",
+                            path.display()
+                        ),
                     }
-                    err!("note: removing a stale pacman lock (no pacman is running)");
-                    std::fs::remove_file(&path)?;
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -146,12 +181,6 @@ fn free_space(path: &Path) -> Option<u64> {
     Some(st.f_bavail as u64 * st.f_frsize as u64)
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 fn running_as_root() -> bool {
     std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
@@ -180,8 +209,7 @@ fn safe(path: &str) -> Result<()> {
 
 /// Carry out `plan`. `files` maps each package to install to its downloaded file.
 pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashMap<String, PathBuf>, opts: &Options) -> Result<Outcome> {
-    let _lock = Lock::take(root)?;
-    let _pacman_lock = if cfg.pacman_compat { Some(PacmanLock::take(root)?) } else { None };
+    let _lock = Lock::take(cfg, root)?;
     let mut outcome = Outcome::default();
     let run_scripts = opts.run_scripts && (root == Path::new("/") || running_as_root());
 
@@ -244,6 +272,15 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     }
 
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
+    // Files the incoming packages have stay on disk when the package that had
+    // them is removed (a package replaced by another): no gap without them,
+    // and your edits to shared config files carry over.
+    let mut incoming: BTreeSet<String> = BTreeSet::new();
+    for (_, pf) in &pkgs {
+        incoming.extend(pf.info.files.iter().filter(|f| f.ends_with('/') || !hooks::patterns_match(&cfg.skip, f)).cloned());
+        incoming.extend(pf.info.backup.iter().map(|(b, _)| format!("{DEFAULTS}/{b}")));
+    }
+    let mut removed_backups: HashMap<String, String> = HashMap::new();
     for r in removal_order(db, plan)? {
         let Some(old) = db.package(&r.name)? else { continue };
         out!("removing {} {}", old.name, old.version);
@@ -252,13 +289,16 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         if run_scripts {
             scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
         }
-        remove_files(root, db, &old, &BTreeSet::new(), &mut outcome)?;
+        remove_files(root, db, &old, &incoming, &cfg.keep, &mut outcome)?;
+        removed_backups.extend(old.backup.iter().cloned());
+        // pacman's entry first: a crash in between leaves both saying the
+        // package is gone (its files are), never pacman bringing it back.
+        if cfg.pacman_compat {
+            pacman::remove_local(&pacman_db, &old.name)?;
+        }
         db.record_remove(&old.name, &old.version, old.explicit)?;
         if cfg.pacman_compat {
             pacman::log(root, "ALPM", &format!("removed {} ({})", old.name, old.version));
-        }
-        if cfg.pacman_compat {
-            pacman::remove_local(&pacman_db, &old.name)?;
         }
         if run_scripts {
             scriptlet(root, &old.name, script.as_deref(), "post_remove", &[&old.version])?;
@@ -284,10 +324,10 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
                 None => scriptlet(root, &pf.info.name, script, "pre_install", &[new_ver])?,
             }
         }
-        let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &mut outcome)?;
+        let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?;
         if let Some(o) = &old {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
-            remove_files(root, db, o, &keep, &mut outcome)?;
+            remove_files(root, db, o, &keep, &cfg.keep, &mut outcome)?;
         }
         info.explicit = inst.explicit;
         info.repo = inst.sp.repo.clone();
@@ -298,6 +338,18 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             "upgrading" => "upgraded",
             _ => "installed",
         };
+        // pacman's entry first: if a crash comes in between, the next sync
+        // takes the new version from it, which is what's on disk.
+        if cfg.pacman_compat {
+            let mut extra: Vec<(&str, &[u8])> = vec![];
+            if let Some(m) = &pf.mtree {
+                extra.push(("mtree", m));
+            }
+            if let Some(s) = script {
+                extra.push(("install", s.as_bytes()));
+            }
+            pacman::write_local_with(&pacman_db, &info, &extra)?;
+        }
         db.record_install(&info, action, old.as_ref().map(|o| o.version.as_str()))?;
         if cfg.pacman_compat {
             let vers = match &old {
@@ -305,16 +357,6 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
                 _ => info.version.clone(),
             };
             pacman::log(root, "ALPM", &format!("{action} {} ({vers})", info.name));
-        }
-        if cfg.pacman_compat {
-            pacman::write_local(&pacman_db, &info)?;
-            let pdir = pacman_db.join(format!("{}-{}", info.name, info.version));
-            if let Some(m) = &pf.mtree {
-                std::fs::write(pdir.join("mtree"), m)?;
-            }
-            if let Some(s) = script {
-                std::fs::write(pdir.join("install"), s)?;
-            }
         }
         // Keep the install script for this package's eventual removal.
         let sdir = script_dir(root, &pf.info.name);
@@ -364,8 +406,7 @@ fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::
 /// /usr/share/defaults, for packages installed before native was (pacman
 /// left none there). `items` pairs each package with its package file.
 pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, PathBuf)]) -> Result<usize> {
-    let _lock = Lock::take(root)?;
-    let _pacman_lock = if cfg.pacman_compat { Some(PacmanLock::take(root)?) } else { None };
+    let _lock = Lock::take(cfg, root)?;
     let pacman_db = in_root(root, Path::new("/var/lib/pacman/local"));
     let as_root = running_as_root();
     let mut count = 0;
@@ -406,11 +447,9 @@ pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, P
         if cfg.pacman_compat {
             let pdir = pacman_db.join(format!("{}-{}", info.name, info.version));
             // Keep pacman's mtree and install script, which write_local would drop.
-            let keep: Vec<(String, Vec<u8>)> = ["mtree", "install"].iter().filter_map(|n| std::fs::read(pdir.join(n)).ok().map(|b| (n.to_string(), b))).collect();
-            pacman::write_local(&pacman_db, &info)?;
-            for (n, b) in keep {
-                std::fs::write(pdir.join(n), b)?;
-            }
+            let keep: Vec<(&str, Vec<u8>)> = ["mtree", "install"].iter().filter_map(|n| std::fs::read(pdir.join(n)).ok().map(|b| (*n, b))).collect();
+            let extra: Vec<(&str, &[u8])> = keep.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+            pacman::write_local_with(&pacman_db, &info, &extra)?;
         }
         count += 1;
     }
@@ -469,9 +508,28 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
 fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BTreeSet<&str>, upgrading: &BTreeSet<&str>, skip: &[String], recovering: &BTreeSet<String>) -> Result<()> {
     let owners = db.file_owners()?;
     let mut claimed: HashMap<&str, &str> = HashMap::new();
+    // Directories the new packages have (or need, above their files), and
+    // their other entries: one's file must not land on another's directory.
+    let mut dir_claims: HashMap<String, BTreeSet<&str>> = HashMap::new();
+    let mut nondirs: Vec<(&str, &str, bool)> = vec![];
     let mut problems = vec![];
     for (_, pf) in pkgs {
         let name = pf.info.name.as_str();
+        for e in &pf.entries {
+            let rel = e.path.trim_end_matches('/');
+            if e.kind == Kind::Dir {
+                dir_claims.entry(rel.to_string()).or_default().insert(name);
+            } else if !hooks::patterns_match(skip, rel) {
+                nondirs.push((rel, name, matches!(e.kind, Kind::Symlink(_))));
+            } else {
+                continue;
+            }
+            let mut up = Path::new(rel).parent();
+            while let Some(d) = up.filter(|d| !d.as_os_str().is_empty()) {
+                dir_claims.entry(d.to_string_lossy().to_string()).or_default().insert(name);
+                up = d.parent();
+            }
+        }
         // Owned only by this package or ones being upgraded or removed with it.
         let ours = |path: &str| owners.get(path).is_some_and(|list| list.iter().all(|o| o == name || leaving.contains(o.as_str()) || upgrading.contains(o.as_str())));
         for e in &pf.entries {
@@ -535,6 +593,15 @@ fn check_conflicts(root: &Path, db: &Db, pkgs: &[(usize, PkgFile)], leaving: &BT
             }
         }
     }
+    for (path, name, symlink) in nondirs {
+        let Some(others) = dir_claims.get(path) else { continue };
+        let Some(other) = others.iter().find(|o| **o != name) else { continue };
+        // A symlink to a directory already in place (usr/lib64 -> lib) stays one.
+        if symlink && root.join(path).symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        problems.push(format!("{name} has a file at /{path}, where {other} has a directory"));
+    }
     if !problems.is_empty() {
         problems.sort();
         problems.dedup();
@@ -574,13 +641,18 @@ fn changes(db: &Db, plan: &Plan, pkgs: &[(usize, PkgFile)]) -> Result<Changes> {
 }
 
 /// Write a package's files into the root. Returns its metadata with the file
-/// list (including the defaults it placed) and config file hashes.
-fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, outcome: &mut Outcome) -> Result<Package> {
+/// list (including the defaults it placed, less what `skip` left out) and
+/// config file hashes. `removed_backups` has the config file hashes of
+/// packages removed in this transaction, for one replacing another.
+fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, removed_backups: &HashMap<String, String>, outcome: &mut Outcome) -> Result<Package> {
     let as_root = running_as_root();
     let backups: BTreeSet<&str> = pf.info.backup.iter().map(|(p, _)| p.as_str()).collect();
     let mut info = pf.info.clone();
     let mut extra_files: Vec<String> = vec![];
     let mut new_backup: Vec<(String, String)> = vec![];
+    // Where each regular file's packaged content went, for hard links to it.
+    let mut written: HashMap<String, PathBuf> = HashMap::new();
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut archive = pkgfile::archive(file)?;
     for e in archive.entries()? {
         let mut e = e?;
@@ -591,8 +663,10 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
         safe(&name)?;
         let h = e.header().clone();
         let mode = h.mode()? & 0o7777;
+        let owner = as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0)));
         let rel = name.trim_end_matches('/');
         if h.entry_type() != tar::EntryType::Directory && hooks::patterns_match(&cfg.skip, rel) {
+            skipped.insert(rel.to_string());
             continue;
         }
         match h.entry_type() {
@@ -610,26 +684,49 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                     }
                 }
             }
-            tar::EntryType::Regular | tar::EntryType::Continuous => {
-                if backups.contains(rel) {
-                    // The default goes under /usr/share/defaults; /etc is decided below.
-                    let def_rel = format!("{DEFAULTS}/{rel}");
-                    let def = root.join(&def_rel);
-                    write_file(&def, &mut e, mode, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Link => {
+                let def_rel = format!("{DEFAULTS}/{rel}");
+                let def = root.join(&def_rel);
+                let is_config = backups.contains(rel);
+                let is_kept = hooks::patterns_match(&cfg.keep, rel);
+                // Config and keep files: the package's version goes to the
+                // defaults, and the live copy is decided from there.
+                let target = if is_config || is_kept { def.clone() } else { root.join(rel) };
+                if h.entry_type() == tar::EntryType::Link {
+                    let to = e.link_name()?.context("hard link without target")?.to_string_lossy().to_string();
+                    safe(&to)?;
+                    let Some(src) = written.get(to.trim_end_matches('/')).cloned() else {
+                        // Its target was skipped: so is the link.
+                        skipped.insert(rel.to_string());
+                        continue;
+                    };
+                    if let Some(dir) = target.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    let tmp = tmp_name(&target);
+                    let _ = std::fs::remove_file(&tmp);
+                    std::fs::hard_link(&src, &tmp).with_context(|| format!("linking /{rel}"))?;
+                    clear_dir_for_file(&target)?;
+                    std::fs::rename(&tmp, &target).with_context(|| format!("placing /{rel}"))?;
+                } else {
+                    write_file(&target, &mut e, mode, owner, h.mtime().ok())?;
+                }
+                written.insert(rel.to_string(), target.clone());
+                if is_config {
                     extra_files.push(def_rel);
                     let hash = md5_file(&def)?;
-                    place_config(root, rel, &def, &hash, old, outcome)?;
+                    place_config(root, rel, &def, &hash, old, removed_backups, outcome)?;
                     new_backup.push((rel.to_string(), hash));
-                } else if hooks::patterns_match(&cfg.keep, rel) && root.join(rel).symlink_metadata().is_ok() {
-                    // Yours to keep: the package's version only goes to the defaults.
-                    let def_rel = format!("{DEFAULTS}/{rel}");
-                    write_file(&root.join(&def_rel), &mut e, mode, None, h.mtime().ok())?;
+                } else if is_kept {
                     extra_files.push(def_rel);
-                    if md5_file(&root.join(rel)).ok() != md5_file(&root.join(format!("{DEFAULTS}/{rel}"))).ok() {
-                        outcome.kept_configs.push(format!("/{rel}"));
+                    if root.join(rel).symlink_metadata().is_ok() {
+                        // Yours to keep: the package's version only goes to the defaults.
+                        if md5_file(&root.join(rel)).ok() != md5_file(&def).ok() {
+                            outcome.kept_configs.push(format!("/{rel}"));
+                        }
+                    } else {
+                        copy_file(&def, &root.join(rel))?;
                     }
-                } else {
-                    write_file(&root.join(rel), &mut e, mode, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok())?;
                 }
             }
             tar::EntryType::Symlink => {
@@ -645,16 +742,6 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 clear_dir_for_file(&dest)?;
                 std::fs::rename(&tmp, &dest).with_context(|| format!("placing /{rel}"))?;
             }
-            tar::EntryType::Link => {
-                let target = e.link_name()?.context("hard link without target")?.to_string_lossy().to_string();
-                safe(&target)?;
-                let dest = root.join(rel);
-                let tmp = tmp_name(&dest);
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::hard_link(root.join(&target), &tmp)?;
-                clear_dir_for_file(&dest)?;
-                std::fs::rename(&tmp, &dest).with_context(|| format!("placing /{rel}"))?;
-            }
             t => bail!("{}: unsupported entry {t:?} for /{rel}", pf.info.name),
         }
     }
@@ -667,9 +754,23 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
     }
     extra_files.sort();
     extra_files.dedup();
+    // What skip left out isn't the package's: removing it later must not
+    // take a file of yours that sits there.
+    info.files.retain(|f| !skipped.contains(f.as_str()));
     info.files.extend(extra_files);
+    info.files.sort();
+    info.files.dedup();
     info.backup = new_backup;
     Ok(info)
+}
+
+/// Copy a file with its mode, owner and time, through a temporary name.
+fn copy_file(src: &Path, dest: &Path) -> Result<()> {
+    let mut f = std::fs::File::open(src)?;
+    let meta = src.metadata()?;
+    let owner = running_as_root().then(|| (meta.uid() as u64, meta.gid() as u64));
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    write_file(dest, &mut f, meta.permissions().mode() & 0o7777, owner, mtime)
 }
 
 fn set_link_mtime(path: &Path, mtime: u64) {
@@ -741,26 +842,22 @@ fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, 
 }
 
 /// Put a config file's default in place under /etc unless you've changed yours.
-fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Option<&Package>, outcome: &mut Outcome) -> Result<()> {
+fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Option<&Package>, removed_backups: &HashMap<String, String>, outcome: &mut Outcome) -> Result<()> {
     let dest = root.join(rel);
-    let copy = || -> Result<()> {
-        let mut src = std::fs::File::open(default)?;
-        let meta = default.metadata()?;
-        let owner = running_as_root().then(|| (meta.uid() as u64, meta.gid() as u64));
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-        write_file(&dest, &mut src, meta.permissions().mode() & 0o7777, owner, mtime)
-    };
     if dest.symlink_metadata().is_err() {
-        return copy();
+        return copy_file(default, &dest);
     }
     let current = md5_file(&dest).unwrap_or_default();
     if current == new_hash {
         return Ok(());
     }
-    let old_default = old.and_then(|o| o.backup.iter().find(|(p, _)| p == rel)).map(|(_, h)| h.as_str());
+    let old_default = old
+        .and_then(|o| o.backup.iter().find(|(p, _)| p == rel))
+        .map(|(_, h)| h.as_str())
+        .or_else(|| removed_backups.get(rel).map(String::as_str));
     if old_default == Some(current.as_str()) {
         // You never changed it: take the new default.
-        return copy();
+        return copy_file(default, &dest);
     }
     // Yours stays. Worth a mention only if the package's default moved on.
     if old_default != Some(new_hash) {
@@ -769,17 +866,18 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
     Ok(())
 }
 
-/// Remove a package's files that aren't in `keep` (the new version's files)
-/// and aren't owned by another package. Changed config files are kept as
-/// .saved. Emptied directories go too.
-fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, outcome: &mut Outcome) -> Result<()> {
+/// Remove a package's files that aren't in `keep` (files the new version or
+/// an incoming package has) and aren't owned by another package. Config
+/// files you changed, and files under `keep_patterns` that differ from the
+/// package's version, are kept as .saved. Emptied directories go too.
+fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, keep_patterns: &[String], outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
+    let mut doomed = vec![];
+    let mut saved = vec![];
+    // Decided before anything goes, while the defaults are still there to compare.
     for f in &p.files {
-        if keep.contains(f) {
-            continue;
-        }
-        if db.owners(f)?.iter().any(|o| o != &p.name) {
+        if keep.contains(f) || db.owners(f)?.iter().any(|o| o != &p.name) {
             continue;
         }
         if f.ends_with('/') {
@@ -787,17 +885,31 @@ fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, outc
             continue;
         }
         let path = root.join(f);
-        if let Some(hash) = backups.get(f.as_str()) {
-            if keep.contains(f) {
-                continue;
-            }
-            if path.exists() && md5_file(&path).ok().as_deref() != Some(*hash) {
-                let saved = PathBuf::from(format!("{}.saved", path.display()));
-                std::fs::rename(&path, &saved)?;
-                outcome.saved_configs.push(format!("/{f}.saved"));
-                continue;
-            }
+        let reference = match backups.get(f.as_str()) {
+            Some(hash) => Some(Some(hash.to_string())),
+            None if hooks::patterns_match(keep_patterns, f) => Some(md5_file(&root.join(DEFAULTS).join(f)).ok()),
+            None => None,
+        };
+        if let Some(reference) = reference
+            && path.is_file()
+            && md5_file(&path).ok() != reference
+        {
+            saved.push((f.clone(), path));
+            continue;
         }
+        doomed.push((f.clone(), path));
+    }
+    for (_, path) in saved {
+        let mut to = PathBuf::from(format!("{}.saved", path.display()));
+        let mut n = 1;
+        while to.symlink_metadata().is_ok() {
+            to = PathBuf::from(format!("{}.saved.{n}", path.display()));
+            n += 1;
+        }
+        std::fs::rename(&path, &to)?;
+        outcome.saved_configs.push(format!("/{}", to.strip_prefix(root).unwrap_or(&to).display()));
+    }
+    for (f, path) in doomed {
         // The new version made this a directory.
         if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             continue;
@@ -953,7 +1065,9 @@ mod tests {
         }
         assert!(!e.root.join("usr/bin/b").exists(), "nothing of b was written");
         assert_eq!(std::fs::read(e.root.join("usr/bin/tool")).unwrap(), b"a");
-        assert!(!e.root.join("var/lib/native/lock").exists(), "lock released after a failure");
+        let root = e.root.clone();
+        let cfg = e.cfg.clone();
+        assert!(std::thread::spawn(move || Lock::take(&cfg, &root).is_ok()).join().unwrap(), "lock released after a failure");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
@@ -1041,6 +1155,115 @@ mod tests {
         apply(&mut e, &plan, &[&a2, &b2]);
         assert_eq!(std::fs::read(e.root.join("usr/lib/x.so")).unwrap(), b"2", "b's copy stays even though a dropped it");
         assert_eq!(e.db.owners("usr/lib/x.so").unwrap(), ["b"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    fn try_apply(e: &mut Env, plan: &Plan, pkgs: &[&Path]) -> Result<Outcome> {
+        let files: HashMap<String, PathBuf> = pkgs.iter().map(|p| (PkgFile::read(p).unwrap().info.name, p.to_path_buf())).collect();
+        commit(&e.cfg, &e.root, &mut e.db, plan, &files, &Options { run_scripts: false, command: "test".into() })
+    }
+
+    #[test]
+    fn skipped_paths_are_not_owned() {
+        let mut e = env("skipown");
+        e.cfg.skip = vec!["usr/share/x/*".into()];
+        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &[("usr/", None), ("usr/share/", None), ("usr/share/x/", None), ("usr/share/x/a", Some(b"a")), ("usr/bin/l", Some(b"=>usr/share/x/a"))]);
+        std::fs::create_dir_all(e.root.join("usr/share/x")).unwrap();
+        std::fs::write(e.root.join("usr/share/x/a"), b"mine").unwrap();
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        assert!(e.db.owners("usr/share/x/a").unwrap().is_empty());
+        assert!(!e.root.join("usr/bin/l").exists(), "a link to a skipped file is skipped too");
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], false, false, &[]).unwrap();
+        apply(&mut e, &plan, &[]);
+        assert_eq!(std::fs::read(e.root.join("usr/share/x/a")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn keep_files_are_saved_on_removal() {
+        let mut e = env("keeprm");
+        e.cfg.keep = vec!["etc/thing".into(), "etc/other".into()];
+        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &[("etc/", None), ("etc/thing", Some(b"1")), ("etc/other", Some(b"1"))]);
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"1");
+        std::fs::write(e.root.join("etc/thing"), b"edited").unwrap();
+        std::fs::write(e.root.join("etc/thing.saved"), b"older").unwrap();
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], false, false, &[]).unwrap();
+        let out = apply(&mut e, &plan, &[]);
+        assert_eq!(std::fs::read(e.root.join("etc/thing.saved.1")).unwrap(), b"edited");
+        assert_eq!(std::fs::read(e.root.join("etc/thing.saved")).unwrap(), b"older", "an earlier .saved isn't overwritten");
+        assert!(!e.root.join("etc/other").exists(), "an unchanged keep file goes");
+        assert_eq!(out.saved_configs, ["/etc/thing.saved.1"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_replacing_package_keeps_your_config() {
+        let mut e = env("replcfg");
+        let a = make_pkg(&e.dir, "pkgname = foo\npkgver = 1-1\nbackup = etc/foo.conf\nbackup = etc/plain.conf\n", None, &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"old\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"1"))]);
+        let plan = resolve::install(&[], &[sp(&a)], &["foo".into()]).unwrap();
+        apply(&mut e, &plan, &[&a]);
+        std::fs::write(e.root.join("etc/foo.conf"), b"mine\n").unwrap();
+        let g = make_pkg(&e.dir, "pkgname = foo-git\npkgver = 2-1\nbackup = etc/foo.conf\nbackup = etc/plain.conf\nprovides = foo\nconflict = foo\n", None, &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"new\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"2"))]);
+        let plan = resolve::install(&e.db.packages().unwrap(), &[sp(&g)], &["foo-git".into()]).unwrap();
+        assert_eq!(plan.remove.len(), 1);
+        let out = apply(&mut e, &plan, &[&g]);
+        assert_eq!(std::fs::read(e.root.join("etc/foo.conf")).unwrap(), b"mine\n");
+        assert!(!e.root.join("etc/foo.conf.saved").exists());
+        assert_eq!(std::fs::read(e.root.join("etc/plain.conf")).unwrap(), b"new\n", "an unchanged config follows the new default");
+        assert_eq!(std::fs::read(e.root.join("usr/lib/libfoo.so")).unwrap(), b"2");
+        assert!(out.saved_configs.is_empty());
+        assert_eq!(e.db.owners("etc/foo.conf").unwrap(), ["foo-git"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_file_on_another_new_packages_directory_is_a_conflict() {
+        let mut e = env("newfd");
+        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/x/", None), ("usr/x/lib.so", Some(b"a"))]);
+        let b = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/x", Some(b"b"))]);
+        let plan = resolve::install(&[], &[sp(&a), sp(&b)], &["a".into(), "b".into()]).unwrap();
+        let err = try_apply(&mut e, &plan, &[&a, &b]).unwrap_err().to_string();
+        assert!(err.contains("where a has a directory"), "{err}");
+        assert!(!e.root.join("usr/x").exists(), "nothing written");
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn hard_links_to_config_files_go_to_the_defaults() {
+        let mut e = env("hlcfg");
+        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\nbackup = etc/a.conf\n", None, &[("etc/", None), ("etc/a.conf", Some(b"d\n")), ("usr/", None), ("usr/share/", None), ("usr/share/a.conf", Some(b"=>etc/a.conf"))]);
+        std::fs::create_dir_all(e.root.join("etc")).unwrap();
+        std::fs::write(e.root.join("etc/a.conf"), b"mine\n").unwrap();
+        let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
+        apply(&mut e, &plan, &[&a]);
+        assert_eq!(std::fs::read(e.root.join("usr/share/a.conf")).unwrap(), b"d\n");
+        assert_eq!(std::fs::read(e.root.join("etc/a.conf")).unwrap(), b"mine\n");
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn the_lock_is_exclusive_and_reentrant() {
+        let e = env("lock");
+        let cfg = Config { pacman_compat: true, ..Default::default() };
+        let held = Lock::take(&cfg, &e.root).unwrap();
+        let again = Lock::take(&cfg, &e.root).unwrap();
+        drop(again);
+        let root = e.root.clone();
+        let other = std::thread::spawn(move || Lock::take(&Config { pacman_compat: true, ..Default::default() }, &root).map(|_| ()).unwrap_err().to_string()).join().unwrap();
+        assert!(other.contains("another native is running"), "{other}");
+        assert!(e.root.join("var/lib/pacman/db.lck").exists());
+        drop(held);
+        assert!(!e.root.join("var/lib/pacman/db.lck").exists());
+        // A db.lck that isn't native's is never taken over.
+        std::fs::write(e.root.join("var/lib/pacman/db.lck"), "").unwrap();
+        let err = Lock::take(&cfg, &e.root).map(|_| ()).unwrap_err().to_string();
+        assert!(err.contains("locked") || err.contains("pacman is running"), "{err}");
+        // One a dead native left is.
+        std::fs::write(e.root.join("var/lib/pacman/db.lck"), "native 999999999\n").unwrap();
+        drop(Lock::take(&cfg, &e.root).unwrap());
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 }

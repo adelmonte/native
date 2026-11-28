@@ -85,15 +85,23 @@ fn parse_files(text: &str, p: &mut Package) {
 /// Write one package into a pacman local database, replacing any other
 /// version of it, so pacman (and anything reading its database) still sees
 /// what native installed.
+#[cfg(test)]
 pub fn write_local(dir: &Path, p: &Package) -> Result<()> {
-    remove_local(dir, &p.name)?;
+    write_local_with(dir, p, &[])
+}
+
+/// The same, with extra files (mtree, install) in the entry. The entry is
+/// written beside the database and renamed in, so it's never seen half done.
+pub fn write_local_with(dir: &Path, p: &Package, extra: &[(&str, &[u8])]) -> Result<()> {
     // pacman refuses a local database without this.
     let marker = dir.join("ALPM_DB_VERSION");
     if !marker.exists() {
         std::fs::create_dir_all(dir)?;
         std::fs::write(&marker, "9\n")?;
     }
-    let pdir = dir.join(format!("{}-{}", p.name, p.version));
+    let parent = dir.parent().context("pacman's database has no parent directory")?;
+    let pdir = parent.join(format!(".native-entry-{}", p.name));
+    let _ = std::fs::remove_dir_all(&pdir);
     std::fs::create_dir_all(&pdir)?;
     let mut d = String::new();
     let mut one = |k: &str, v: &str| {
@@ -139,6 +147,19 @@ pub fn write_local(dir: &Path, p: &Package) -> Result<()> {
     }
     std::fs::write(pdir.join("desc"), d)?;
     std::fs::write(pdir.join("files"), f)?;
+    for (name, data) in extra {
+        std::fs::write(pdir.join(name), data)?;
+    }
+    let dest = dir.join(format!("{}-{}", p.name, p.version));
+    // A reinstall: the same name is taken, so the old entry steps aside first.
+    let aside = parent.join(format!(".native-old-{}", p.name));
+    let _ = std::fs::remove_dir_all(&aside);
+    if dest.exists() {
+        std::fs::rename(&dest, &aside)?;
+    }
+    remove_local(dir, &p.name)?;
+    std::fs::rename(&pdir, &dest)?;
+    let _ = std::fs::remove_dir_all(&aside);
     Ok(())
 }
 
