@@ -244,17 +244,18 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     for r in removal_order(db, plan)? {
         let Some(old) = db.package(&r.name)? else { continue };
         out!("removing {} {}", old.name, old.version);
+        // Read now: pacman's copy of it goes with its database entry.
+        let script = db_install_script(root, &old.name, &old.version);
         if run_scripts {
-            scriptlet(root, &old.name, db_install_script(root, &old.name).as_deref(), "pre_remove", &[&old.version])?;
+            scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
         }
-        let owners = db.file_owners()?;
-        remove_files(root, &old, &BTreeSet::new(), &owners, &mut outcome)?;
+        remove_files(root, db, &old, &BTreeSet::new(), &mut outcome)?;
         db.record_remove(&old.name, &old.version, old.explicit)?;
         if cfg.pacman_compat {
             pacman::remove_local(&pacman_db, &old.name)?;
         }
         if run_scripts {
-            scriptlet(root, &old.name, db_install_script(root, &old.name).as_deref(), "post_remove", &[&old.version])?;
+            scriptlet(root, &old.name, script.as_deref(), "post_remove", &[&old.version])?;
         }
         let _ = std::fs::remove_dir_all(script_dir(root, &old.name));
     }
@@ -280,8 +281,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &mut outcome)?;
         if let Some(o) = &old {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
-            let owners = db.file_owners()?;
-            remove_files(root, o, &keep, &owners, &mut outcome)?;
+            remove_files(root, db, o, &keep, &mut outcome)?;
         }
         info.explicit = inst.explicit;
         info.repo = inst.sp.repo.clone();
@@ -405,8 +405,12 @@ fn script_dir(root: &Path, name: &str) -> PathBuf {
     in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
 
-fn db_install_script(root: &Path, name: &str) -> Option<String> {
-    std::fs::read_to_string(script_dir(root, name).join("install")).ok()
+/// The install script kept for an installed package: native's copy, or
+/// pacman's for packages pacman installed.
+fn db_install_script(root: &Path, name: &str, version: &str) -> Option<String> {
+    std::fs::read_to_string(script_dir(root, name).join("install"))
+        .or_else(|_| std::fs::read_to_string(in_root(root, Path::new("/var/lib/pacman/local")).join(format!("{name}-{version}")).join("install")))
+        .ok()
 }
 
 /// Run one function of an install script, if the script defines it.
@@ -752,14 +756,14 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
 /// Remove a package's files that aren't in `keep` (the new version's files)
 /// and aren't owned by another package. Changed config files are kept as
 /// .saved. Emptied directories go too.
-fn remove_files(root: &Path, p: &Package, keep: &BTreeSet<String>, owners: &HashMap<String, Vec<String>>, outcome: &mut Outcome) -> Result<()> {
+fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
     for f in &p.files {
         if keep.contains(f) {
             continue;
         }
-        if owners.get(f).is_some_and(|list| list.iter().any(|o| o != &p.name)) {
+        if db.owners(f)?.iter().any(|o| o != &p.name) {
             continue;
         }
         if f.ends_with('/') {
