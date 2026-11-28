@@ -161,6 +161,8 @@ struct App {
     marked: BTreeSet<String>,
     preview_pct: u16,
     preview_scroll: u16,
+    /// Rows the list showed last frame: a page for PgUp/PgDn.
+    page: usize,
 }
 
 /// How well `name` matches `q`: lower is better; None if it doesn't.
@@ -535,6 +537,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_widget(Paragraph::new(vec![qline, Line::styled("─".repeat(qw), Style::new().fg(BORDER))]), qa);
 
     let width = la.width as usize;
+    app.page = (la.height as usize).max(1);
     // Columns sized to what's on screen, the description gets what's left.
     let visible = app.shown.iter().skip(app.state.offset()).take(la.height as usize);
     let (mut nw, mut vw, mut ew) = (8, 6, 5);
@@ -582,7 +585,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let pw = rb.inner(right).width as usize;
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
-    let keys = format!(" {} · type to filter · ←/→ views · PgUp/PgDn details · Alt+[ ] width · Esc quit", app.view.hint());
+    let keys = format!(" {} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Esc quit", app.view.hint());
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 }
 
@@ -658,7 +661,7 @@ fn run_outside(args: &[String], sudo: bool) -> Result<()> {
 
 pub fn run(cli: &crate::Cli) -> Result<()> {
     let mut data = Data::load(cli)?;
-    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: load_width(), preview_scroll: 0 };
+    let mut app = App { view: View::Install, query: String::new(), rows: vec![], shown: vec![], state: ListState::default(), marked: BTreeSet::new(), preview_pct: load_width(), preview_scroll: 0, page: 20 };
     if !data.updates.is_empty() {
         app.view = View::Updates;
     }
@@ -690,6 +693,7 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
             let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = event::read()? else { continue };
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let alt = modifiers.contains(KeyModifiers::ALT);
+            let shift = modifiers.contains(KeyModifiers::SHIFT);
             let mut action: Option<(Vec<String>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
@@ -721,12 +725,15 @@ pub fn run(cli: &crate::Cli) -> Result<()> {
                     app.query.pop();
                     app.refilter();
                 }
+                // As fzf: Shift scrolls the details, plain keys move the list.
+                KeyCode::Down if shift => app.preview_scroll = app.preview_scroll.saturating_add(1),
+                KeyCode::Up if shift => app.preview_scroll = app.preview_scroll.saturating_sub(1),
+                KeyCode::PageDown if shift => app.preview_scroll = app.preview_scroll.saturating_add(10),
+                KeyCode::PageUp if shift => app.preview_scroll = app.preview_scroll.saturating_sub(10),
                 KeyCode::Down => app.step(1),
                 KeyCode::Up => app.step(-1),
-                KeyCode::PageDown if ctrl => app.step(20),
-                KeyCode::PageUp if ctrl => app.step(-20),
-                KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_add(10),
-                KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_sub(10),
+                KeyCode::PageDown => app.step(app.page as isize),
+                KeyCode::PageUp => app.step(-(app.page as isize)),
                 KeyCode::Home => app.state.select(if app.shown.is_empty() { None } else { Some(0) }),
                 KeyCode::End => app.state.select(app.shown.len().checked_sub(1)),
                 KeyCode::Right | KeyCode::Left => {
