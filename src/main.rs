@@ -172,6 +172,9 @@ enum Cmd {
         /// Only packages no repo has (nothing will update them)
         #[arg(long)]
         foreign: bool,
+        /// What `update` would change, as `name old new` (from the latest refresh, no root needed)
+        #[arg(short, long)]
+        upgradable: bool,
     },
     /// Change why packages are installed: --dep (removable once nothing needs them) or --explicit
     Mark {
@@ -587,7 +590,23 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign } => {
+        Cmd::List { upgradable: true, .. } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let db = Db::open(&cli.db)?;
+            let installed = db.packages()?;
+            let mut hold = cfg.hold.clone();
+            hold.extend(db.holds()?.into_keys());
+            let (newest, _) = fetch::newest(&cfg, &cli.root)?;
+            let plan = resolve::update(&installed, &resolve::update_repo(&cfg, &installed, &newest), &hold)?;
+            for i in &plan.install {
+                println!("{} {} {}", i.sp.pkg.name, i.old.as_deref().unwrap_or("-"), i.sp.pkg.version);
+            }
+            for r in &plan.remove {
+                println!("{} {} -", r.name, r.version);
+            }
+            Ok(())
+        }
+        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, .. } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let in_repos: std::collections::HashSet<String> = if foreign {
