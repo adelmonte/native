@@ -172,10 +172,13 @@ impl App {
         };
         match view {
             View::Install => {
+                // SPM's order: installed first, then repo priority (forge, then
+                // upstream as pacman.conf had them), then name. Matches keep it.
+                let rank: HashMap<&str, usize> = data.cfg.repos.iter().map(|r| r.name.as_str()).chain(data.cfg.upstream.iter().map(|u| u.name.as_str())).enumerate().map(|(i, n)| (n, i)).collect();
                 let mut seen = BTreeSet::new();
-                data.repo
-                    .iter()
-                    .filter(|sp| seen.insert(sp.pkg.name.as_str()))
+                let mut pkgs: Vec<&SyncPkg> = data.repo.iter().filter(|sp| seen.insert(sp.pkg.name.as_str())).collect();
+                pkgs.sort_by_key(|sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.clone()));
+                pkgs.into_iter()
                     .map(|sp| Row {
                         name: sp.pkg.name.clone(),
                         version: sp.pkg.version.clone(),
@@ -247,8 +250,8 @@ impl App {
     fn refilter(&mut self) {
         let q = self.query.to_lowercase();
         let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(&r.name, &q).map(|s| (s, i))).collect();
-        // History keeps its order (newest first); the rest go best match, then shortest name.
-        if self.view != View::History {
+        // No query: the list's own order. A query: best match, then shortest name, then that order.
+        if self.view != View::History && !q.is_empty() {
             hits.sort_by_key(|&(s, i)| (s, self.rows[i].name.len(), i));
         }
         self.shown = hits.into_iter().map(|(_, i)| i).collect();
