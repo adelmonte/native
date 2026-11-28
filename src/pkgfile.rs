@@ -11,6 +11,7 @@ pub struct PkgFile {
     pub info: Package,
     /// The .INSTALL script, if the package has one.
     pub install: Option<String>,
+    pub install_mtime: Option<u64>,
     /// The .MTREE (gzipped), which pacman keeps to check files against.
     pub mtree: Option<Vec<u8>>,
     pub entries: Vec<Entry>,
@@ -53,6 +54,7 @@ impl PkgFile {
     pub fn read(path: &Path) -> Result<PkgFile> {
         let mut info = None;
         let mut install = None;
+        let mut install_mtime = None;
         let mut mtree = None;
         let mut entries = vec![];
         for e in archive(path)?.entries()? {
@@ -68,6 +70,7 @@ impl PkgFile {
                     let mut s = String::new();
                     e.read_to_string(&mut s)?;
                     install = Some(s);
+                    install_mtime = e.header().mtime().ok();
                 }
                 ".MTREE" => {
                     let mut b = vec![];
@@ -80,7 +83,7 @@ impl PkgFile {
         }
         let Some(mut info) = info else { bail!("{}: no .PKGINFO", path.display()) };
         info.files = entries.iter().map(|e| e.path.clone()).collect();
-        Ok(PkgFile { info, install, mtree, entries })
+        Ok(PkgFile { info, install, install_mtime, mtree, entries })
     }
 }
 

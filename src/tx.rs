@@ -349,6 +349,11 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
                 extra.push(("install", s.as_bytes()));
             }
             pacman::write_local_with(&pacman_db, &info, &extra)?;
+            // As pacman extracts it, with the package's time (pacman -Qkk checks).
+            if let Some(t) = pf.install_mtime {
+                let f = std::fs::File::options().write(true).open(pacman_db.join(format!("{}-{}/install", info.name, info.version)));
+                let _ = f.and_then(|f| f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t)));
+            }
         }
         db.record_install(&info, action, old.as_ref().map(|o| o.version.as_str()))?;
         if cfg.pacman_compat {
