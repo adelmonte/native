@@ -163,6 +163,30 @@ every cycle:
 Later: a scheduled full rebuild in dependency order, to catch packages that
 only build because of something stale in the chroot.
 
+### Where the tree stands (2026-11-27)
+
+A first closure check over the 726 recipes found:
+
+- **Build dependencies:** 333 names aren't in the tree, so builds still install
+  them from Artix/Arch binaries. This is the real gap to self-hosting. Most are
+  documentation tools (sphinx and its themes, docbook, gtk-doc, doxygen, xmlto,
+  asciidoc, pandoc, help2man, po4a), code generators (vala, swig, gperf),
+  headers (vulkan-headers, wayland-protocols, spirv-headers) and language
+  toolchains (nodejs, npm, nasm, yasm, cython, the python build backends).
+- **Runtime dependencies:** 125 names aren't in the tree. Nearly all belong to
+  split packages that are built but never installed (gstreamer's plugin sets,
+  ruby's bundled gems, syslog-ng's modules), so nothing installed is missing
+  a library today. `spm tree check` should only count split packages a client
+  actually has.
+- **Test dependencies:** 111 names. They only matter for the packages whose
+  tests run.
+
+The way down: turn off documentation builds by default (a flag in forge's
+build settings, kept as trim patches where a recipe needs it), which removes
+most of the documentation tools. Then add the remaining build tools to the
+tree, worst-offender first, until `forge selfhost-check` passes for every
+package, not just base-devel.
+
 ## Arch and Artix as upstreams
 
 forge pulls 648 recipes from Artix. About 460 of those are Arch's recipe
