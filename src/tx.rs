@@ -289,7 +289,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         if run_scripts {
             scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
         }
-        remove_files(root, db, &old, &incoming, &cfg.keep, &mut outcome)?;
+        remove_files(cfg, root, db, &old, &incoming, &mut outcome)?;
         removed_backups.extend(old.backup.iter().cloned());
         // pacman's entry first: a crash in between leaves both saying the
         // package is gone (its files are), never pacman bringing it back.
@@ -327,7 +327,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let mut info = extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?;
         if let Some(o) = &old {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
-            remove_files(root, db, o, &keep, &cfg.keep, &mut outcome)?;
+            remove_files(cfg, root, db, o, &keep, &mut outcome)?;
         }
         info.explicit = inst.explicit;
         info.repo = inst.sp.repo.clone();
@@ -869,8 +869,10 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
 /// Remove a package's files that aren't in `keep` (files the new version or
 /// an incoming package has) and aren't owned by another package. Config
 /// files you changed, and files under `keep_patterns` that differ from the
-/// package's version, are kept as .saved. Emptied directories go too.
-fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, keep_patterns: &[String], outcome: &mut Outcome) -> Result<()> {
+/// package's version, are kept as .saved. Paths under `skip` are never the
+/// package's to remove, even where an older record lists them. Emptied
+/// directories go too.
+fn remove_files(cfg: &Config, root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, outcome: &mut Outcome) -> Result<()> {
     let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
     let mut dirs = vec![];
     let mut doomed = vec![];
@@ -880,6 +882,9 @@ fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, keep
         if keep.contains(f) || db.owners(f)?.iter().any(|o| o != &p.name) {
             continue;
         }
+        if !f.ends_with('/') && hooks::patterns_match(&cfg.skip, f) {
+            continue;
+        }
         if f.ends_with('/') {
             dirs.push(f.clone());
             continue;
@@ -887,7 +892,7 @@ fn remove_files(root: &Path, db: &Db, p: &Package, keep: &BTreeSet<String>, keep
         let path = root.join(f);
         let reference = match backups.get(f.as_str()) {
             Some(hash) => Some(Some(hash.to_string())),
-            None if hooks::patterns_match(keep_patterns, f) => Some(md5_file(&root.join(DEFAULTS).join(f)).ok()),
+            None if hooks::patterns_match(&cfg.keep, f) => Some(md5_file(&root.join(DEFAULTS).join(f)).ok()),
             None => None,
         };
         if let Some(reference) = reference
@@ -1264,6 +1269,27 @@ mod tests {
         // One a dead native left is.
         std::fs::write(e.root.join("var/lib/pacman/db.lck"), "native 999999999\n").unwrap();
         drop(Lock::take(&cfg, &e.root).unwrap());
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_skipped_config_the_old_record_owns_stays_yours() {
+        let mut e = env("skipcfg");
+        let files = |v: &'static [u8]| -> Vec<(&'static str, Option<&'static [u8]>)> { vec![("etc/", None), ("etc/u.toml", Some(v)), ("usr/", None), ("usr/bin/", None), ("usr/bin/u", Some(v))] };
+        let v1 = make_pkg(&e.dir, "pkgname = u\npkgver = 1-1\nbackup = etc/u.toml\n", None, &files(b"1"));
+        let plan = resolve::install(&[], &[sp(&v1)], &["u".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        // As pacman leaves it with NoExtract: the record lists the file, yours is on disk.
+        std::fs::write(e.root.join("etc/u.toml"), b"mine").unwrap();
+        e.cfg.skip = vec!["etc/u.toml".into()];
+        let v2 = make_pkg(&e.dir, "pkgname = u\npkgver = 2-1\nbackup = etc/u.toml\n", None, &files(b"2"));
+        let plan = resolve::update(&e.db.packages().unwrap(), &[sp(&v2)], &[]).unwrap();
+        let out = apply(&mut e, &plan, &[&v2]);
+        assert_eq!(std::fs::read(e.root.join("etc/u.toml")).unwrap(), b"mine");
+        assert!(out.saved_configs.is_empty() && !e.root.join("etc/u.toml.saved").exists());
+        let plan = resolve::remove(&e.db.packages().unwrap(), &["u".into()], false, false, &[]).unwrap();
+        apply(&mut e, &plan, &[]);
+        assert_eq!(std::fs::read(e.root.join("etc/u.toml")).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 }
