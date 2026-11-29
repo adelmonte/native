@@ -907,6 +907,50 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
     Ok(())
 }
 
+/// A config file that removing with `purge` deletes.
+#[derive(Debug)]
+pub struct Purged {
+    pub path: String,
+    pub package: String,
+    /// Differs from what the package installed: without purge it would be kept as .saved.
+    pub changed: bool,
+}
+
+/// What a config file is compared against to tell whether you changed it;
+/// None for a file that isn't a config file.
+fn config_reference(cfg: &Config, root: &Path, backups: &HashMap<&str, &str>, f: &str) -> Option<Option<String>> {
+    match backups.get(f) {
+        Some(hash) => Some(Some(hash.to_string())),
+        None if hooks::patterns_match(&cfg.keep, f) => Some(md5_file(&root.join(DEFAULTS).join(f)).ok()),
+        None => None,
+    }
+}
+
+/// The config files a purging `plan` deletes, for showing before it's agreed to.
+pub fn purged_configs(cfg: &Config, root: &Path, db: &Db, plan: &Plan) -> Result<Vec<Purged>> {
+    let mut out = vec![];
+    if !plan.purge {
+        return Ok(out);
+    }
+    let going: BTreeSet<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
+    for r in &plan.remove {
+        let Some(p) = db.package(&r.name)? else { continue };
+        let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
+        for f in &p.files {
+            if f.ends_with('/') || hooks::patterns_match(&cfg.skip, f) || db.owners(f)?.iter().any(|o| !going.contains(o.as_str())) {
+                continue;
+            }
+            let path = root.join(f);
+            let Some(reference) = config_reference(cfg, root, &backups, f) else { continue };
+            if !path.is_file() {
+                continue;
+            }
+            out.push(Purged { path: format!("/{f}"), package: p.name.clone(), changed: md5_file(&path).ok() != reference });
+        }
+    }
+    Ok(out)
+}
+
 /// Remove a package's files that aren't in `keep` (files the new version or
 /// an incoming package has) and aren't owned by another package. Config
 /// files you changed, and files under `keep_patterns` that differ from the
@@ -931,11 +975,7 @@ fn remove_files(cfg: &Config, root: &Path, db: &Db, p: &Package, keep: &BTreeSet
             continue;
         }
         let path = root.join(f);
-        let reference = match backups.get(f.as_str()) {
-            Some(hash) => Some(Some(hash.to_string())),
-            None if hooks::patterns_match(&cfg.keep, f) => Some(md5_file(&root.join(DEFAULTS).join(f)).ok()),
-            None => None,
-        };
+        let reference = config_reference(cfg, root, &backups, f);
         if let Some(reference) = reference
             && !purge
             && path.is_file()
@@ -1316,6 +1356,9 @@ mod tests {
         std::fs::write(e.root.join("etc/f.conf"), b"edited").unwrap();
         let how = resolve::RemoveHow { purge: true, ..Default::default() };
         let plan = resolve::remove(&e.db.packages().unwrap(), &["f".into()], how, &[]).unwrap();
+        let going = purged_configs(&e.cfg, &e.root, &e.db, &plan).unwrap();
+        assert_eq!(going.len(), 1);
+        assert_eq!((going[0].path.as_str(), going[0].package.as_str(), going[0].changed), ("/etc/f.conf", "f", true));
         let out = apply(&mut e, &plan, &[]);
         assert!(!e.root.join("etc/f.conf").exists());
         assert!(!e.root.join("etc/f.conf.saved").exists());

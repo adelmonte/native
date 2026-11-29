@@ -862,6 +862,17 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
     for n in &plan.notes {
         ui::warn(n);
     }
+    if plan.purge {
+        let going = tx::purged_configs(&cfg, &cli.root, &db, &plan)?;
+        let w = going.iter().map(|g| g.path.len()).max().unwrap_or(0);
+        for g in &going {
+            let changed = if g.changed { ui::c(ui::YELLOW, "  changed") } else { String::new() };
+            out!("     {:w$}  {}{changed}", g.path, ui::d(&g.package));
+        }
+        if going.is_empty() {
+            out!("     {}", ui::d("none of these packages has a config file here"));
+        }
+    }
     if plan.is_empty() {
         if header {
             ui::section("Up to date", &format!("checked in {:.1}s", started.elapsed().as_secs_f64()));

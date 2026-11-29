@@ -4,7 +4,7 @@
 pkgbase=native
 pkgname=('native' 'native-tui')
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Package manager for packages built by forge: notes, history, undo, no .pacnew"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
