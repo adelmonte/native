@@ -162,9 +162,18 @@ impl Data {
         let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let repo = native_core::fetch::newest(&cfg, &cli.root).map(|(r, _)| r).unwrap_or_default();
+        let ((repo, cached), index, cache, aur) = std::thread::scope(|s| {
+            let repos = s.spawn(|| {
+                let (newest, cached) = native_core::fetch::newest_and_cached(&cfg, &cli.root);
+                (newest.map(|(r, _)| r).unwrap_or_default(), cached.unwrap_or_default())
+            });
+            let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
+            let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
+            let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root) } else { vec![] });
+            (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default())
+        });
         let mut installable = HashMap::new();
-        for sp in native_core::fetch::cached(&cfg, &cli.root).unwrap_or_default() {
+        for sp in cached {
             installable.entry(sp.pkg.name.clone()).or_insert(sp.pkg.version);
         }
         let mut winner = HashMap::new();
@@ -179,7 +188,7 @@ impl Data {
         let mut older: BTreeMap<String, Vec<String>> = BTreeMap::new();
         {
             let have: HashMap<&str, &str> = installed.iter().map(|p| (p.name.as_str(), p.version.as_str())).collect();
-            for c in native_core::fetch::cache_index(&cfg, &cli.root) {
+            for c in index {
                 if let Some(cur) = have.get(c.name.as_str())
                     && native_core::version::vercmp(&c.version, cur).is_lt()
                 {
@@ -191,8 +200,7 @@ impl Data {
                 v.dedup();
             }
         }
-        let cache = std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
-        let aur = if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().filter(|a| !winner.contains_key(&a.name)).map(|a| (a.name.clone(), a)).collect() } else { HashMap::new() };
+        let aur = aur.into_iter().filter(|a| !winner.contains_key(&a.name)).map(|a| (a.name.clone(), a)).collect();
         Ok(Data {
             aur,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
@@ -312,7 +320,7 @@ impl App {
                 let rank: HashMap<&str, usize> = data.cfg.repos.iter().map(|r| r.name.as_str()).chain(data.cfg.upstream.iter().map(|u| u.name.as_str())).enumerate().map(|(i, n)| (n, i)).collect();
                 let mut seen = BTreeSet::new();
                 let mut pkgs: Vec<&SyncPkg> = data.repo.iter().filter(|sp| seen.insert(sp.pkg.name.as_str())).collect();
-                pkgs.sort_by_key(|sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.clone()));
+                pkgs.sort_by_cached_key(|&sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.as_str()));
                 let mut rows: Vec<Row> = pkgs
                     .into_iter()
                     .map(|sp| Row {
@@ -423,8 +431,11 @@ impl App {
 
     fn refilter(&mut self) {
         let q = self.query.to_lowercase();
-        let key = |r: &Row| if self.versions_of.is_some() { r.version.clone() } else { r.name.clone() };
-        let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(&key(r), &q).map(|s| (s, i))).collect();
+        let by_version = self.versions_of.is_some();
+        fn key(r: &Row, by_version: bool) -> &str {
+            if by_version { &r.version } else { &r.name }
+        }
+        let mut hits: Vec<(usize, usize)> = self.rows.iter().enumerate().filter_map(|(i, r)| score(key(r, by_version), &q).map(|s| (s, i))).collect();
         // No query: the list's own order. A query: best match, then shortest name, then that order.
         if self.view != View::History && !q.is_empty() {
             hits.sort_by_key(|&(s, i)| (s, self.rows[i].name.len(), i));

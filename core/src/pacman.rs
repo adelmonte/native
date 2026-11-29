@@ -42,35 +42,62 @@ fn sections(text: &str) -> BTreeMap<&str, Vec<&str>> {
     out
 }
 
-pub fn parse_desc(text: &str) -> Package {
-    let s = sections(text);
-    let one = |k: &str| s.get(k).and_then(|v| v.first()).map(|v| v.to_string()).unwrap_or_default();
-    let many = |k: &str| s.get(k).map(|v| v.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
-    let num = |k: &str| one(k).parse().unwrap_or(0);
-    Package {
-        name: one("NAME"),
-        version: one("VERSION"),
-        base: one("BASE"),
-        description: one("DESC"),
-        url: one("URL"),
-        arch: one("ARCH"),
-        build_date: num("BUILDDATE"),
-        install_date: num("INSTALLDATE"),
-        packager: one("PACKAGER"),
-        size: num("SIZE"),
-        // pacman writes REASON 1 for dependencies and leaves it out for explicit installs.
-        explicit: one("REASON") != "1",
-        repo: one("INSTALLED_DB"),
-        licenses: many("LICENSE"),
-        groups: many("GROUPS"),
-        depends: many("DEPENDS"),
-        optdepends: many("OPTDEPENDS"),
-        provides: many("PROVIDES"),
-        conflicts: many("CONFLICTS"),
-        replaces: many("REPLACES"),
-        files: vec![],
-        backup: vec![],
+/// Each value line of a desc file with its section's key, and whether it's
+/// the section's first line.
+pub fn desc_lines<'a>(text: &'a str, mut f: impl FnMut(&'a str, &'a str, bool)) {
+    let mut key = None;
+    let mut first = false;
+    for line in text.lines() {
+        if line.len() > 2 && line.starts_with('%') && line.ends_with('%') {
+            key = Some(&line[1..line.len() - 1]);
+            first = true;
+        } else if line.is_empty() {
+            key = None;
+        } else if let Some(k) = key {
+            f(k, line, first);
+            first = false;
+        }
     }
+}
+
+pub fn parse_desc(text: &str) -> Package {
+    let mut p = Package { explicit: true, ..Default::default() };
+    desc_lines(text, |k, v, first| {
+        let one = |s: &mut String| {
+            if first {
+                *s = v.to_string()
+            }
+        };
+        let num = |n: &mut i64| {
+            if first {
+                *n = v.parse().unwrap_or(0)
+            }
+        };
+        match k {
+            "NAME" => one(&mut p.name),
+            "VERSION" => one(&mut p.version),
+            "BASE" => one(&mut p.base),
+            "DESC" => one(&mut p.description),
+            "URL" => one(&mut p.url),
+            "ARCH" => one(&mut p.arch),
+            "BUILDDATE" => num(&mut p.build_date),
+            "INSTALLDATE" => num(&mut p.install_date),
+            "PACKAGER" => one(&mut p.packager),
+            "SIZE" => num(&mut p.size),
+            // pacman writes REASON 1 for dependencies and leaves it out for explicit installs.
+            "REASON" if first => p.explicit = v != "1",
+            "INSTALLED_DB" => one(&mut p.repo),
+            "LICENSE" => p.licenses.push(v.to_string()),
+            "GROUPS" => p.groups.push(v.to_string()),
+            "DEPENDS" => p.depends.push(v.to_string()),
+            "OPTDEPENDS" => p.optdepends.push(v.to_string()),
+            "PROVIDES" => p.provides.push(v.to_string()),
+            "CONFLICTS" => p.conflicts.push(v.to_string()),
+            "REPLACES" => p.replaces.push(v.to_string()),
+            _ => {}
+        }
+    });
+    p
 }
 
 fn parse_files(text: &str, p: &mut Package) {

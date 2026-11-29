@@ -196,8 +196,15 @@ pub fn last_checked(cfg: &Config, root: &Path) -> Option<std::time::SystemTime> 
 /// The newest copy of each repo's database, installable or preview, and
 /// whether any preview copy was newer: what's out there now, for looking.
 pub fn newest(cfg: &Config, root: &Path) -> Result<(Vec<SyncPkg>, bool)> {
+    let (dbs, newer) = newest_dbs(cfg, root)?;
+    Ok((read_dbs(&dbs)?, newer))
+}
+
+type Dbs<'a> = Vec<(&'a str, PathBuf, bool)>;
+
+fn newest_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<(Dbs<'a>, bool)> {
     let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
-    let mut all = vec![];
+    let mut dbs = vec![];
     let mut newer = false;
     let names = cfg.repos.iter().map(|r| (&r.name, true)).chain(cfg.upstream.iter().map(|u| (&u.name, false)));
     for (name, required) in names {
@@ -212,9 +219,72 @@ pub fn newest(cfg: &Config, root: &Path) -> Result<(Vec<SyncPkg>, bool)> {
             }
             continue;
         }
-        all.extend(if required { syncdb::read(name, &db)? } else { syncdb::read(name, &db).unwrap_or_default() });
+        dbs.push((name.as_str(), db, required));
     }
-    Ok((all, newer))
+    Ok((dbs, newer))
+}
+
+fn cached_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<Dbs<'a>> {
+    let dir = in_root(root, &cfg.repo_dir);
+    let mut dbs = vec![];
+    for r in &cfg.repos {
+        let db = dir.join(format!("{}.db", r.name));
+        if !db.exists() {
+            bail!("no {} database yet; run `native update` first", r.name);
+        }
+        dbs.push((r.name.as_str(), db, true));
+    }
+    for u in &cfg.upstream {
+        let db = dir.join(format!("{}.db", u.name));
+        if db.exists() {
+            dbs.push((u.name.as_str(), db, false));
+        }
+    }
+    Ok(dbs)
+}
+
+/// Read repo databases side by side, each file once, giving each one's
+/// packages by path. One that isn't required reads as empty when it can't be read.
+fn read_each(dbs: &[&(&str, PathBuf, bool)]) -> std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>> {
+    let mut seen = std::collections::HashSet::new();
+    let dbs: Vec<_> = dbs.iter().filter(|(_, db, _)| seen.insert(db.clone())).collect();
+    std::thread::scope(|s| {
+        let hs: Vec<_> = dbs.iter().map(|(name, db, required)| (db, s.spawn(move || if *required { syncdb::read(name, db) } else { Ok(syncdb::read(name, db).unwrap_or_default()) }))).collect();
+        hs.into_iter().map(|(db, h)| (db.clone(), h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading a repo database panicked"))))).collect()
+    })
+}
+
+fn gather(dbs: &Dbs, read: &mut std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>>, last_use: impl Fn(&Path) -> bool) -> Result<Vec<SyncPkg>> {
+    let mut all = vec![];
+    for (_, db, _) in dbs {
+        if last_use(db) {
+            all.extend(read.remove(db).context("a repo database went unread")??);
+        } else {
+            match read.get(db).context("a repo database went unread")? {
+                Ok(p) => all.extend(p.iter().cloned()),
+                Err(e) => bail!("{e:#}"),
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn read_dbs(dbs: &Dbs) -> Result<Vec<SyncPkg>> {
+    let mut read = read_each(&dbs.iter().collect::<Vec<_>>());
+    gather(dbs, &mut read, |_| true)
+}
+
+/// `newest` and `cached` together, reading a database both would read only once.
+pub fn newest_and_cached(cfg: &Config, root: &Path) -> (Result<(Vec<SyncPkg>, bool)>, Result<Vec<SyncPkg>>) {
+    let (newest, cached) = (newest_dbs(cfg, root), cached_dbs(cfg, root));
+    let both: Vec<_> = newest.iter().flat_map(|(d, _)| d).chain(cached.iter().flatten()).collect();
+    let mut read = read_each(&both);
+    let cached = cached.and_then(|dbs| {
+        let used_later = |db: &Path| newest.as_ref().is_ok_and(|(n, _)| n.iter().any(|(_, d, _)| d == db));
+        gather(&dbs, &mut read, |db| !used_later(db))
+    });
+    let newest = newest.and_then(|(dbs, newer)| Ok((gather(&dbs, &mut read, |_| true)?, newer)));
+    (newest, cached)
 }
 
 fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
@@ -282,22 +352,7 @@ pub fn mirrors(root: &Path, u: &Upstream) -> Vec<String> {
 }
 
 pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
-    let dir = in_root(root, &cfg.repo_dir);
-    let mut all = vec![];
-    for r in &cfg.repos {
-        let db = dir.join(format!("{}.db", r.name));
-        if !db.exists() {
-            bail!("no {} database yet; run `native update` first", r.name);
-        }
-        all.extend(syncdb::read(&r.name, &db)?);
-    }
-    for u in &cfg.upstream {
-        let db = dir.join(format!("{}.db", u.name));
-        if db.exists() {
-            all.extend(syncdb::read(&u.name, &db).unwrap_or_default());
-        }
-    }
-    Ok(all)
+    read_dbs(&cached_dbs(cfg, root)?)
 }
 
 pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {

@@ -37,14 +37,18 @@ pub fn from_desc(repo: &str, text: &str) -> SyncPkg {
     // A repo desc has no install reason; whether it's explicit is decided at install.
     pkg.explicit = false;
     pkg.repo = repo.to_string();
-    let field = |k: &str| {
-        let tag = format!("%{k}%\n");
-        text.split_once(&tag).and_then(|(_, rest)| rest.lines().next()).unwrap_or("").to_string()
-    };
+    let (mut filename, mut csize, mut sha256, mut isize) = ("", 0, "", 0);
+    crate::pacman::desc_lines(text, |k, v, first| match k {
+        "FILENAME" if first => filename = v,
+        "CSIZE" if first => csize = v.parse().unwrap_or(0),
+        "SHA256SUM" if first => sha256 = v,
+        "ISIZE" if first => isize = v.parse().unwrap_or(0),
+        _ => {}
+    });
     if pkg.size == 0 {
-        pkg.size = field("ISIZE").parse().unwrap_or(0);
+        pkg.size = isize;
     }
-    SyncPkg { repo: repo.to_string(), filename: field("FILENAME"), csize: field("CSIZE").parse().unwrap_or(0), sha256: field("SHA256SUM"), pkg }
+    SyncPkg { repo: repo.to_string(), filename: filename.to_string(), csize, sha256: sha256.to_string(), pkg }
 }
 
 #[cfg(test)]
