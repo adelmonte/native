@@ -532,6 +532,10 @@ pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[S
 pub fn app_repo(cfg: &crate::config::Config, repo: &[SyncPkg]) -> Vec<SyncPkg> {
     let upstream: std::collections::HashSet<&str> = repo.iter().filter(|sp| cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
     let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| cfg.is_upstream(&sp.repo) || !upstream.contains(sp.pkg.name.as_str())).cloned().collect();
+    // forge's replacements (makepkg for pacman) are for the system, not an app.
+    for sp in v.iter_mut().filter(|sp| !cfg.is_upstream(&sp.repo)) {
+        sp.pkg.replaces.clear();
+    }
     v.sort_by_key(|sp| !cfg.is_upstream(&sp.repo));
     v
 }

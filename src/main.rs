@@ -1208,8 +1208,11 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             let hold: Vec<String> = db.holds()?.into_keys().collect();
             resolve::update(installed, &repo, &hold)
         })?;
-        if changed {
+        // Every time, not only on a change: a newer native's fixes reach every app.
+        if !tx.dry_run {
             apps::prepare(name)?;
+        }
+        if changed {
             apps::export(&app)?;
         }
     }

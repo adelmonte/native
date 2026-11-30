@@ -399,8 +399,37 @@ pub fn prepare(name: &str) -> Result<()> {
             "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<!-- native: the host's fonts -->\n<fontconfig>\n  <dir>/run/host/fonts</dir>\n  <dir>/run/host/user-fonts</dir>\n</fontconfig>\n",
         )?;
     }
+    // What sees /.flatpak-info runs helpers through flatpak-spawn (glycin's
+    // image loaders): the app is sandboxed already, so they just run.
+    let spawn = root(name).join("usr/bin/flatpak-spawn");
+    if spawn.parent().is_some_and(|d| d.is_dir()) {
+        std::fs::write(&spawn, FLATPAK_SPAWN)?;
+        std::fs::set_permissions(&spawn, std::fs::Permissions::from_mode(0o755))?;
+    }
     Ok(())
 }
+
+const FLATPAK_SPAWN: &str = r#"#!/bin/sh
+# native: the app is sandboxed already; run the command as it is.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --*) shift ;;
+        *) break ;;
+    esac
+done
+if [ "$1" = prlimit ]; then
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --as=*) ulimit -v $(( ${1#--as=} / 1024 )) ;;
+            --*) ;;
+            *) break ;;
+        esac
+        shift
+    done
+fi
+exec "$@"
+"#;
 
 /// The record of what an app exported, for taking it back.
 fn exports_file(name: &str) -> PathBuf {
@@ -858,6 +887,8 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
         ("XCURSOR_PATH", format!("/run/host/share/icons:{}/.icons", e.home.display())),
         // Wayland only: there's no X server to fall back to.
         ("GDK_BACKEND", "wayland".into()),
+        // glycin (gdk-pixbuf's image loaders) sees /.flatpak-info and reaches for flatpak-spawn; the app is sandboxed already.
+        ("GLYCIN_DISABLE_SANDBOX", "1".into()),
         ("QT_QPA_PLATFORM", "wayland".into()),
         ("SDL_VIDEODRIVER", "wayland".into()),
         ("MOZ_ENABLE_WAYLAND", "1".into()),
