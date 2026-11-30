@@ -1,5 +1,7 @@
 package = "xemu-bin"
 id = "app.xemu.xemu"
+# An AppImage inside: it expects what a desktop has without saying so.
+with = ["glib2", "libgpg-error", "libusb", "wayland", "libxkbcommon", "libdecor", "libpulse"]
 
 [allow]
 wayland = true
