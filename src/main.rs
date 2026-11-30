@@ -1199,16 +1199,37 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let _lists = AppLists::on();
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
+    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let repo = resolve::app_repo(&cfg, &fetch::cached(&cfg, &cli.root)?);
+    let mut current = vec![];
     for name in &names {
         let app = apps::load(name)?;
         resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
+        // A look first, so apps with nothing to take stay one line between them.
+        let db = Db::open(&apps::db_path(name))?;
+        let hold: Vec<String> = db.holds()?.into_keys().collect();
+        let plan = resolve::update(&db.packages()?, &repo, &hold)?;
+        let ahead = plan.notes.iter().filter(|n| n.contains("is newer than")).count();
+        if plan.is_empty() {
+            if ahead > 0 {
+                current.push(format!("{name} ({ahead} ahead of the repos)"));
+            } else {
+                current.push(name.clone());
+            }
+            if !tx.dry_run {
+                apps::prepare(name)?;
+            }
+            continue;
+        }
         out!("");
         ui::section(&format!("App {name}"), "");
         let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
             let repo = fetch::cached(cfg, &cli.root)?;
             let repo = resolve::app_repo(cfg, &repo);
             let hold: Vec<String> = db.holds()?.into_keys().collect();
-            resolve::update(installed, &repo, &hold)
+            let mut plan = resolve::update(installed, &repo, &hold)?;
+            plan.notes.retain(|n| !n.contains("is newer than"));
+            Ok(plan)
         })?;
         // Every time, not only on a change: a newer native's fixes reach every app.
         if !tx.dry_run {
@@ -1217,6 +1238,11 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         if changed {
             apps::export(&app)?;
         }
+    }
+    if !current.is_empty() {
+        out!("");
+        ui::section("Apps up to date", &current.len().to_string());
+        out!("   {}", ui::d(&current.join(", ")));
     }
     if !tx.dry_run {
         apps::prune_store();
