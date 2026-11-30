@@ -36,7 +36,7 @@ const SELECT: Color = Color::Rgb(0x4c, 0x56, 0x6a);
 #[derive(Parser)]
 #[command(name = "native-tui", version, about = "Browse, install, remove and downgrade packages with native")]
 struct Cli {
-    /// The view to open: install, remove, update, downgrade, orphans, history or apps
+    /// The view to open: install, remove, update, downgrade, orphans, history or sandboxed
     view: Option<String>,
     /// A search to start with; with downgrade, a package goes straight to its versions
     query: Vec<String>,
@@ -55,7 +55,7 @@ fn main() {
         None => None,
         Some((_, Some(v))) => Some(v),
         Some((v, None)) => {
-            eprintln!("native-tui: no view called {v}: install, remove, update, downgrade, orphans, history or apps");
+            eprintln!("native-tui: no view called {v}: install, remove, update, downgrade, orphans, history or sandboxed");
             std::process::exit(2);
         }
     };
@@ -89,7 +89,7 @@ impl View {
             "downgrade" | "d" => View::Downgrade,
             "orphan" | "orphans" | "o" => View::Orphans,
             "history" | "h" => View::History,
-            "apps" | "app" | "a" => View::Apps,
+            "sandboxed" | "sandbox" | "apps" | "s" => View::Apps,
             _ => return None,
         })
     }
@@ -103,7 +103,7 @@ impl View {
             View::Downgrade => "Downgrade",
             View::Orphans => "Orphans",
             View::History => "History",
-            View::Apps => "Apps",
+            View::Apps => "Sandboxed",
         }
     }
 
@@ -115,7 +115,7 @@ impl View {
             View::Downgrade => "Downgrade Packages",
             View::Orphans => "Clean Orphans",
             View::History => "History",
-            View::Apps => "Sandboxed Apps",
+            View::Apps => "Sandboxed",
         }
     }
 
@@ -828,7 +828,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             View::Downgrade => "no cached older version matches: native goes back to versions kept in the package cache",
             View::Updates => "everything is up to date",
             View::Orphans => "no orphans",
-            View::Apps => "no apps: native has settings for none, and none are sandboxed",
+            View::Apps => "nothing sandboxed, and native has settings for no app",
             _ => "nothing matches",
         };
         return Text::from(Span::styled(why, Style::new().fg(DIM)));

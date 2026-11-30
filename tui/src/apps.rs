@@ -86,7 +86,7 @@ pub fn load() -> Vec<Info> {
 /// The list's row for an app: what to show after its version.
 pub fn extra(i: &Info) -> (String, Color) {
     match (i.installed(), i.flatpak) {
-        (true, _) => ("sandboxed".into(), GREEN),
+        (true, _) => ("installed".into(), GREEN),
         (false, true) => ("flatpak".into(), YELLOW),
         (false, false) => ("available".into(), DIM),
     }
