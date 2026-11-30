@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod apps;
 mod source;
 
 const FROST: Color = Color::Rgb(0x88, 0xc0, 0xd0);
@@ -35,7 +36,7 @@ const SELECT: Color = Color::Rgb(0x4c, 0x56, 0x6a);
 #[derive(Parser)]
 #[command(name = "native-tui", version, about = "Browse, install, remove and downgrade packages with native")]
 struct Cli {
-    /// The view to open: install, remove, update, downgrade, orphans or history
+    /// The view to open: install, remove, update, downgrade, orphans, history or apps
     view: Option<String>,
     /// A search to start with; with downgrade, a package goes straight to its versions
     query: Vec<String>,
@@ -54,7 +55,7 @@ fn main() {
         None => None,
         Some((_, Some(v))) => Some(v),
         Some((v, None)) => {
-            eprintln!("native-tui: no view called {v}: install, remove, update, downgrade, orphans or history");
+            eprintln!("native-tui: no view called {v}: install, remove, update, downgrade, orphans, history or apps");
             std::process::exit(2);
         }
     };
@@ -73,9 +74,10 @@ enum View {
     Downgrade,
     Orphans,
     History,
+    Apps,
 }
 
-const VIEWS: [View; 6] = [View::Install, View::Remove, View::Updates, View::Downgrade, View::Orphans, View::History];
+const VIEWS: [View; 7] = [View::Install, View::Remove, View::Updates, View::Downgrade, View::Orphans, View::History, View::Apps];
 
 impl View {
     /// The view a name on the command line means: its tab name or SPM's word for it.
@@ -87,6 +89,7 @@ impl View {
             "downgrade" | "d" => View::Downgrade,
             "orphan" | "orphans" | "o" => View::Orphans,
             "history" | "h" => View::History,
+            "apps" | "app" | "a" => View::Apps,
             _ => return None,
         })
     }
@@ -100,6 +103,7 @@ impl View {
             View::Downgrade => "Downgrade",
             View::Orphans => "Orphans",
             View::History => "History",
+            View::Apps => "Apps",
         }
     }
 
@@ -111,6 +115,7 @@ impl View {
             View::Downgrade => "Downgrade Packages",
             View::Orphans => "Clean Orphans",
             View::History => "History",
+            View::Apps => "Sandboxed Apps",
         }
     }
 
@@ -122,6 +127,7 @@ impl View {
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
             View::History => "Ctrl+Z undo the last change",
+            View::Apps => "Enter permissions or sandbox it · Ctrl+O open · Ctrl+D unsandbox",
         }
     }
 }
@@ -159,6 +165,8 @@ struct Data {
     foreign: BTreeSet<String>,
     /// AUR packages no repo has, by name.
     aur: BTreeMap<String, native_core::aur::AurPkg>,
+    /// Sandboxed apps and the ones native has settings for.
+    apps: Vec<apps::Info>,
 }
 
 impl Data {
@@ -166,7 +174,7 @@ impl Data {
         let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let ((repo, installable), index, cache, mut aur) = std::thread::scope(|s| {
+        let ((repo, installable), index, cache, mut aur, apps) = std::thread::scope(|s| {
             let repos = s.spawn(|| {
                 let (newest, installable) = native_core::fetch::newest_and_installable(&cfg, &cli.root);
                 (newest.map(|(r, _)| r).unwrap_or_default(), installable.unwrap_or_default())
@@ -174,7 +182,8 @@ impl Data {
             let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
             let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
             let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().map(|a| (a.name.clone(), a)).collect() } else { BTreeMap::new() });
-            (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default())
+            let apps = s.spawn(apps::load);
+            (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default(), apps.join().unwrap_or_default())
         });
         let mut winner = HashMap::new();
         for (i, sp) in repo.iter().enumerate() {
@@ -205,6 +214,7 @@ impl Data {
         Ok(Data {
             foreign,
             aur,
+            apps,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
@@ -256,6 +266,8 @@ struct App {
     help: Option<u16>,
     /// The furthest the keys popup scrolled last frame.
     help_max: u16,
+    /// The permissions box over an app, when open.
+    perms: Option<apps::Perms>,
 }
 
 /// The keys every view has, as the footer lists them.
@@ -593,6 +605,14 @@ impl App {
                     desc: h.time.clone(),
                 })
                 .collect(),
+            View::Apps => data
+                .apps
+                .iter()
+                .map(|i| {
+                    let (extra, extra_color) = apps::extra(i);
+                    Row { name: i.name.clone(), version: i.version.clone().unwrap_or_default(), extra, extra_color, installed: i.installed(), desc: apps::desc(i) }
+                })
+                .collect(),
         }
     }
 
@@ -808,10 +828,14 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             View::Downgrade => "no cached older version matches: native goes back to versions kept in the package cache",
             View::Updates => "everything is up to date",
             View::Orphans => "no orphans",
+            View::Apps => "no apps: native has settings for none, and none are sandboxed",
             _ => "nothing matches",
         };
         return Text::from(Span::styled(why, Style::new().fg(DIM)));
     };
+    if app.view == View::Apps {
+        return data.apps.iter().find(|i| i.name == row.name).map(|i| apps::preview(i, width)).unwrap_or_default();
+    }
     let installed = data.installed.iter().find(|p| p.name == row.name);
     let sp = data.winner.get(&row.name).map(|&i| &data.repo[i]);
     let mut lines: Vec<Line> = vec![];
@@ -1068,6 +1092,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         f.render_widget(Paragraph::new(lines), inner);
     }
 
+    if let Some(p) = &mut app.perms {
+        p.draw(f);
+    }
+
     if let Some(scroll) = app.help {
         app.help_max = help(f, f.area(), &help_rows(), scroll);
         app.help = Some(scroll.min(app.help_max));
@@ -1228,6 +1256,12 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     if app.note.is_some() {
         return None;
     }
+    if let Some(p) = &mut app.perms {
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            p.click(m.row);
+        }
+        return None;
+    }
     if app.help.is_some() {
         return match m.kind {
             MouseEventKind::ScrollDown => Some(KeyCode::Down),
@@ -1301,6 +1335,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         source: None,
         help: None,
         help_max: 0,
+        perms: None,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1330,6 +1365,11 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         }
         if std::env::var_os("NATIVE_TUI_NOTE").is_some() {
             app.open_note(&data);
+        }
+        if std::env::var_os("NATIVE_TUI_PERMS").is_some()
+            && let Some(i) = app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name))
+        {
+            app.perms = Some(apps::Perms::open(i));
         }
         // NATIVE_TUI_HELP=n: the keys popup, scrolled n lines.
         if let Some(n) = std::env::var_os("NATIVE_TUI_HELP") {
@@ -1387,6 +1427,14 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
+                _ if app.perms.is_some() => {
+                    if let Some(cmds) = app.perms.as_mut().and_then(|p| p.key(code, ctrl)) {
+                        app.perms = None;
+                        if !cmds.is_empty() {
+                            action = Some((cmds, false));
+                        }
+                    }
+                }
                 _ if app.help.is_some() => help_key(&mut app, code),
                 KeyCode::Char('?') | KeyCode::F(1) if !ctrl && !alt => app.help = Some(0),
                 KeyCode::Char('n') if ctrl => app.open_note(&data),
@@ -1416,6 +1464,22 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 KeyCode::Char(']') if alt => {
                     app.preview_pct = app.preview_pct.saturating_sub(10).max(10);
                     save_width(app.preview_pct);
+                }
+                KeyCode::Char('o') if ctrl && app.view == View::Apps => {
+                    if let Some(i) = app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name && i.installed())) {
+                        // Its own session: it outlives the TUI and its terminal.
+                        let _ = std::process::Command::new("setsid")
+                            .args(["-f", "native", "run", &i.name])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
+                KeyCode::Char('d') if ctrl && app.view == View::Apps => {
+                    if let Some(r) = app.current().filter(|r| r.installed) {
+                        action = Some((vec![vec!["unsandbox".into(), r.name.clone()]], true));
+                    }
                 }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),
                 KeyCode::Char('r') if ctrl => action = Some((vec![vec!["refresh".into(), "--quiet".into()]], false)),
@@ -1503,6 +1567,14 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             None
                         }
                         View::Updates if !data.updates.is_empty() => Some((vec![vec!["update".into()]], true)),
+                        View::Apps => match app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name)) {
+                            Some(i) if i.installed() => {
+                                app.perms = Some(apps::Perms::open(i));
+                                None
+                            }
+                            Some(i) => Some((vec![vec!["sandbox".into(), i.name.clone()]], true)),
+                            None => None,
+                        },
                         View::Downgrade => match (&app.versions_of, app.current()) {
                             (Some(n), Some(r)) => Some((vec![vec!["downgrade".to_string(), n.clone(), r.version.clone()]], true)),
                             (None, Some(r)) => {

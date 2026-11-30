@@ -172,6 +172,11 @@ pub fn known(name: &str) -> bool {
     [DEFAULTS, SETTINGS].iter().any(|d| Path::new(d).join(format!("{name}.toml")).exists())
 }
 
+/// Whether native ships defaults for this name.
+pub fn known_default(name: &str) -> bool {
+    Path::new(DEFAULTS).join(format!("{name}.toml")).exists()
+}
+
 fn load_from(name: &str, defaults: &Path, settings: &Path) -> Result<App> {
     let mut t = defaults_table(name, defaults)?;
     let have_any = !t.is_empty() || settings.join(format!("{name}.toml")).exists();

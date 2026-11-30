@@ -255,6 +255,8 @@ enum Cmd {
     Allow { app: String, permission: String, value: Option<String> },
     /// Take a permission back (`native deny zoom network`)
     Deny { app: String, permission: String, value: Option<String> },
+    /// Put an app's permissions back to native's defaults (forgets your changes)
+    Reset { app: String },
 }
 
 /// The repo name for package files installed from disk.
@@ -454,6 +456,22 @@ fn run(mut cli: Cli) -> Result<()> {
             apps::set(&mut a, permission, value.as_deref(), on)?;
             apps::save(&a)?;
             ui::ok(format!("{app}: {} {permission}{}", if on { "allowed" } else { "denied" }, value.as_deref().map(|v| format!(" {v}")).unwrap_or_default()));
+            Ok(())
+        }
+        Cmd::Reset { ref app } => {
+            if !running_as_root() {
+                bail!("changing an app's permissions needs root (they're in {})", apps::SETTINGS);
+            }
+            let path = Path::new(apps::SETTINGS).join(format!("{app}.toml"));
+            if !path.exists() {
+                ui::ok(format!("{app} already has the defaults"));
+                return Ok(());
+            }
+            if !apps::known_default(app) {
+                bail!("native has no defaults for {app}: its settings are all in {}", path.display());
+            }
+            std::fs::remove_file(&path)?;
+            ui::ok(format!("{app}: back to the defaults"));
             Ok(())
         }
         Cmd::Undo { ref tx } => {
