@@ -311,3 +311,123 @@ impl Perms {
         f.render_widget(Paragraph::new(lines), inner);
     }
 }
+
+/// Why a package may make a poor app, from what it is: no list of packages.
+/// `files`: an installed package's files (none for one not installed yet).
+pub fn warnings(files: &[String], needed_by: &[&str]) -> Vec<String> {
+    let mut w = vec![];
+    if !needed_by.is_empty() {
+        let some: Vec<&str> = needed_by.iter().take(4).copied().collect();
+        w.push(format!(
+            "{} other package{} need{} it ({}{}): it stays on the system for them, and the app is a second copy",
+            needed_by.len(),
+            if needed_by.len() == 1 { "" } else { "s" },
+            if needed_by.len() == 1 { "s" } else { "" },
+            some.join(", "),
+            if needed_by.len() > 4 { ", …" } else { "" }
+        ));
+    }
+    if files.is_empty() {
+        return w;
+    }
+    let has = |p: &str| files.iter().any(|f| f.starts_with(p) && !f.ends_with('/'));
+    if !files.iter().any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop")) {
+        if has("usr/bin/") {
+            w.push("no launcher: probably a command-line tool. Sandboxed, it can't see your files or run your other programs".into());
+        } else {
+            w.push("no launcher and no programs: probably a library or data, nothing to run".into());
+        }
+    }
+    let system: Vec<&str> = [
+        ("usr/lib/systemd/", "services"),
+        ("etc/dinit.d/", "services"),
+        ("etc/init.d/", "services"),
+        ("usr/share/polkit-1/", "polkit rules"),
+        ("usr/lib/udev/rules.d/", "udev rules"),
+        ("usr/share/dbus-1/system-services/", "system services"),
+        ("usr/lib/modules-load.d/", "kernel modules"),
+    ]
+    .iter()
+    .filter(|(p, _)| has(p))
+    .map(|(_, what)| *what)
+    .collect();
+    if !system.is_empty() {
+        let mut s = system.clone();
+        s.dedup();
+        w.push(format!("it hooks into the system ({}): those won't work from a sandbox", s.join(", ")));
+    }
+    if has("usr/share/xsessions/") || has("usr/share/wayland-sessions/") {
+        w.push("it's a desktop session: it can't run sandboxed".into());
+    }
+    w
+}
+
+/// The box that asks before sandboxing a package, with any warnings.
+pub struct Confirm {
+    pub name: String,
+    pub warnings: Vec<String>,
+    /// native has settings made for it.
+    pub known: bool,
+}
+
+impl Confirm {
+    pub fn draw(&self, f: &mut ratatui::Frame) {
+        let area = f.area();
+        let w = 72.min(area.width.saturating_sub(4));
+        let text_w = (w as usize).saturating_sub(6);
+        let mut lines: Vec<Line> = vec![];
+        let say = |lines: &mut Vec<Line>, t: &str, style: Style, lead: &str| {
+            for (i, part) in crate::wrap(t, text_w.saturating_sub(lead.chars().count())).into_iter().enumerate() {
+                let l = if i == 0 { lead.to_string() } else { " ".repeat(lead.chars().count()) };
+                lines.push(Line::styled(format!("{l}{part}"), style));
+            }
+        };
+        let what = if self.known {
+            format!("{} moves into its own root with its libraries, using the settings native has for it. Its data stays where Flatpak kept it.", self.name)
+        } else {
+            format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It starts with the screen, sound and the GPU: no network, no folders. The permissions box opens after, to add what it needs.", self.name)
+        };
+        say(&mut lines, &what, Style::new().fg(SNOW), "");
+        if !self.warnings.is_empty() {
+            lines.push(Line::raw(""));
+            for wn in &self.warnings {
+                say(&mut lines, wn, Style::new().fg(YELLOW), "! ");
+            }
+        }
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(if self.warnings.is_empty() { "Enter sandbox it · Esc cancel" } else { "Enter sandbox it anyway · Esc cancel" }, Style::new().fg(DIM)));
+        let h = (lines.len() as u16 + 4).min(area.height);
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
+        let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(format!(" Sandbox {} ", self.name), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
+        let inner = b.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(b, r);
+        f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), inner.height.saturating_sub(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn files(f: &[&str]) -> Vec<String> {
+        f.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_plain_gui_app_has_no_warnings() {
+        assert!(warnings(&files(&["usr/bin/gimp", "usr/share/applications/gimp.desktop"]), &[]).is_empty());
+    }
+
+    #[test]
+    fn warns_from_what_the_package_is() {
+        let w = warnings(&files(&["usr/bin/htop"]), &[]);
+        assert!(w[0].contains("command-line"));
+        let w = warnings(&files(&["usr/bin/bluetoothctl", "usr/lib/systemd/system/bluetooth.service", "usr/lib/udev/rules.d/69-bluez.rules"]), &["blueman"]);
+        assert_eq!(w.len(), 3);
+        assert!(w[0].contains("1 other package needs it (blueman)"));
+        assert!(w[2].contains("services, udev rules"));
+        // Not installed yet: only what's known without its files.
+        assert!(warnings(&[], &[]).is_empty());
+    }
+}

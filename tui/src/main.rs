@@ -121,8 +121,8 @@ impl View {
 
     fn hint(self) -> &'static str {
         match self {
-            View::Install => "Tab mark · Enter install · Ctrl+N note",
-            View::Remove => "Tab mark · Enter remove · Ctrl+E explicit/dependency · Ctrl+N note",
+            View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+N note",
+            View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+E explicit/dependency · Ctrl+N note",
             View::Updates => "Enter update everything",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
@@ -268,6 +268,10 @@ struct App {
     help_max: u16,
     /// The permissions box over an app, when open.
     perms: Option<apps::Perms>,
+    /// The box asking before sandboxing a package, when open.
+    confirm: Option<apps::Confirm>,
+    /// An app just sandboxed with plain settings: its permissions box opens next.
+    then_perms: Option<String>,
 }
 
 /// The keys every view has, as the footer lists them.
@@ -693,6 +697,18 @@ impl App {
         self.source = Some(source::Source::open(&name, aur, missing));
     }
 
+    /// Ask before sandboxing the highlighted package, with what makes it a poor app.
+    fn ask_sandbox(&mut self, data: &Data) {
+        let Some(name) = self.current().map(|r| r.name.clone()) else { return };
+        if !data.winner.contains_key(&name) && !data.installed.iter().any(|p| p.name == name) {
+            return;
+        }
+        let files = if data.installed.iter().any(|p| p.name == name) { data.db.package(&name).ok().flatten().map(|p| p.files).unwrap_or_default() } else { vec![] };
+        let g = Graph::new(&data.installed);
+        let needed = g.needed_by(&name);
+        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), name });
+    }
+
     fn targets(&self) -> Vec<String> {
         if self.marked.is_empty() { self.current().map(|r| vec![r.name.clone()]).unwrap_or_default() } else { self.marked.iter().cloned().collect() }
     }
@@ -1095,6 +1111,9 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     if let Some(p) = &mut app.perms {
         p.draw(f);
     }
+    if let Some(c) = &app.confirm {
+        c.draw(f);
+    }
 
     if let Some(scroll) = app.help {
         app.help_max = help(f, f.area(), &help_rows(), scroll);
@@ -1256,6 +1275,9 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     if app.note.is_some() {
         return None;
     }
+    if app.confirm.is_some() {
+        return None;
+    }
     if let Some(p) = &mut app.perms {
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             p.click(m.row);
@@ -1336,6 +1358,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         help: None,
         help_max: 0,
         perms: None,
+        confirm: None,
+        then_perms: None,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1427,6 +1451,18 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
+                _ if app.confirm.is_some() => match code {
+                    KeyCode::Enter => {
+                        if let Some(c) = app.confirm.take() {
+                            if !c.known {
+                                app.then_perms = Some(c.name.clone());
+                            }
+                            action = Some((vec![vec!["sandbox".into(), c.name]], true));
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => app.confirm = None,
+                    _ => {}
+                },
                 _ if app.perms.is_some() => {
                     if let Some(cmds) = app.perms.as_mut().and_then(|p| p.key(code, ctrl)) {
                         app.perms = None;
@@ -1465,6 +1501,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                     app.preview_pct = app.preview_pct.saturating_sub(10).max(10);
                     save_width(app.preview_pct);
                 }
+                KeyCode::Char('s') if ctrl && matches!(app.view, View::Install | View::Remove) => app.ask_sandbox(&data),
                 KeyCode::Char('o') if ctrl && app.view == View::Apps => {
                     if let Some(i) = app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name && i.installed())) {
                         // Its own session: it outlives the TUI and its terminal.
@@ -1603,6 +1640,16 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 } else {
                     app.marked.clear();
                     app.reload(&data);
+                }
+                // Just sandboxed with plain settings: straight to its permissions.
+                if let Some(n) = app.then_perms.take()
+                    && let Some(i) = data.apps.iter().find(|i| i.name == n && i.installed())
+                {
+                    app.switch(View::Apps, &data);
+                    if let Some(at) = app.shown.iter().position(|&r| app.rows[r].name == n) {
+                        app.state.select(Some(at));
+                    }
+                    app.perms = Some(apps::Perms::open(i));
                 }
             }
         }
