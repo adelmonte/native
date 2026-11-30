@@ -444,7 +444,17 @@ pub fn export(app: &App) -> Result<Vec<PathBuf>> {
     let r = root(&app.name);
     let out = Path::new(EXPORTS);
     let mut written: Vec<PathBuf> = vec![];
+    // Only what the app's own package installs: not the launchers of tools that came along (a Qt style's settings).
+    let own: std::collections::HashSet<PathBuf> = crate::db::Db::open(&db_path(&app.name))
+        .and_then(|db| db.package(&app.package))
+        .ok()
+        .flatten()
+        .map(|p| p.files.iter().map(|f| r.join(f)).collect())
+        .unwrap_or_default();
     let mut launchers: Vec<PathBuf> = std::fs::read_dir(r.join("usr/share/applications")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "desktop")).collect();
+    if launchers.iter().any(|l| own.contains(l)) {
+        launchers.retain(|l| own.contains(l));
+    }
     launchers.sort();
     let main = launchers
         .iter()
@@ -477,6 +487,9 @@ pub fn export(app: &App) -> Result<Vec<PathBuf>> {
                 }
                 let rel = p.strip_prefix(&from).unwrap();
                 if sub == "icons/hicolor" && !rel.components().any(|c| c.as_os_str() == "apps") {
+                    continue;
+                }
+                if !own.is_empty() && !own.contains(&p) {
                     continue;
                 }
                 let dest = out.join(sub).join(rel);
