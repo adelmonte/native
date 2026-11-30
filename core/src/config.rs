@@ -110,6 +110,16 @@ impl Config {
         self.repos.iter().any(|r| r.name == repo && r.apps)
     }
 
+    /// Read config text (as `load` reads the file).
+    pub fn parse(text: &str) -> Result<Config> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// `prebuilt = [...]` as a native.toml line.
+    pub fn prebuilt_line(list: &[String]) -> String {
+        format!("prebuilt = {}", toml::Value::Array(list.iter().map(|s| toml::Value::String(s.clone())).collect()))
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),

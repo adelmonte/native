@@ -121,8 +121,8 @@ impl View {
 
     fn hint(self) -> &'static str {
         match self {
-            View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+N note",
-            View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+E explicit/dependency · Ctrl+N note",
+            View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+N note",
+            View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+E explicit/dependency · Ctrl+N note",
             View::Updates => "Enter update everything",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
@@ -868,6 +868,9 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).or_else(|| aur.map(|a| a.description.clone())).unwrap_or_default();
     lines.push(Line::styled(desc, Style::new().fg(SNOW)));
     lines.push(Line::raw(""));
+    if data.cfg.is_prebuilt(&row.name) {
+        lines.push(kv_line("prebuilt", vec![Span::styled("the distro's binary", Style::new().fg(YELLOW)), Span::styled("  forge doesn't build it (Ctrl+B)", Style::new().fg(DIM))]));
+    }
     let g = Graph::new(&data.installed);
     match installed {
         Some(p) => {
@@ -1521,6 +1524,23 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 KeyCode::Delete if app.view == View::Apps => {
                     if let Some(r) = app.current().filter(|r| r.installed) {
                         action = Some((vec![vec!["unsandbox".into(), "--delete".into(), r.name.clone()]], true));
+                    }
+                }
+                // Keep the distro's binary (forge never builds it), or let forge build it again.
+                KeyCode::Char('b') if ctrl && matches!(app.view, View::Install | View::Remove) => {
+                    let (mut on, mut off) = (vec![], vec![]);
+                    for n in app.targets() {
+                        if data.cfg.is_prebuilt(&n) { off.push(n) } else { on.push(n) }
+                    }
+                    let mut cmds = vec![];
+                    if !on.is_empty() {
+                        cmds.push([vec!["prebuilt".to_string()], on].concat());
+                    }
+                    if !off.is_empty() {
+                        cmds.push([vec!["unprebuilt".to_string()], off].concat());
+                    }
+                    if !cmds.is_empty() {
+                        action = Some((cmds, false));
                     }
                 }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),

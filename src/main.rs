@@ -139,6 +139,13 @@ enum Cmd {
     },
     /// Let a held package update again
     Unhold { package: String },
+    /// Keep packages as the distro's binaries: forge never builds them (no names: list them)
+    Prebuilt { packages: Vec<String> },
+    /// Let forge build packages again
+    Unprebuilt {
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
     /// Remove cached package files, keeping installed versions and a few older ones
     Clean {
         /// Older versions to keep for each package besides the installed one
@@ -648,6 +655,15 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::Prebuilt { ref packages } if packages.is_empty() => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            for p in &cfg.prebuilt {
+                println!("{p}");
+            }
+            Ok(())
+        }
+        Cmd::Prebuilt { ref packages } => set_prebuilt(&cli, packages, true),
+        Cmd::Unprebuilt { ref packages } => set_prebuilt(&cli, packages, false),
         Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
         Cmd::ImportPacmanConf { ref path } => {
             let text = std::fs::read_to_string(in_root(&cli.root, path))?;
@@ -1277,6 +1293,59 @@ impl Drop for AppLists {
     fn drop(&mut self) {
         fetch::for_apps(false);
     }
+}
+
+/// Add names to, or take them from, `prebuilt` in native.toml: only that
+/// line changes (or is added above the first table), the rest stays as written.
+fn set_prebuilt(cli: &Cli, names: &[String], on: bool) -> Result<()> {
+    if !running_as_root() {
+        bail!("changing native.toml needs root");
+    }
+    let path = in_root(&cli.root, &cli.config);
+    let text = std::fs::read_to_string(&path)?;
+    let mut list = Config::load(&path)?.prebuilt;
+    for n in names {
+        if on && !list.contains(n) {
+            list.push(n.clone());
+        } else if !on {
+            if !list.contains(n) {
+                println!("{n} wasn't prebuilt (a pattern that covers it stays: edit native.toml)");
+            }
+            list.retain(|p| p != n);
+        }
+    }
+    let line = Config::prebuilt_line(&list);
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    if let Some(i) = lines.iter().position(|l| l.trim_start().starts_with("prebuilt") && l.contains('=')) {
+        lines[i] = line;
+    } else {
+        let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
+        lines.insert(at, line);
+        lines.insert(at + 1, String::new());
+    }
+    let new = lines.join("\n") + "\n";
+    anyhow::Context::context(Config::parse(&new), "the edited native.toml doesn't read back")?;
+    let tmp = path.with_extension("toml.new");
+    std::fs::write(&tmp, &new)?;
+    std::fs::rename(&tmp, &path)?;
+    if on {
+        ui::ok(format!("prebuilt: {}. The next update puts in the distro's build; forge stops building it once told (forge track)", names.join(" ")));
+    } else {
+        ui::ok(format!("forge builds {} again: the next update takes its build once it has one", names.join(" ")));
+    }
+    // Tell forge now, as the forge-track hook does after a transaction: as
+    // the user whose SSH key reaches the server, in the background.
+    if let Ok(user) = std::env::var("SUDO_USER")
+        && (Path::new("/usr/local/bin/forge").exists() || Path::new("/usr/bin/forge").exists())
+    {
+        let _ = std::process::Command::new("setsid")
+            .args(["-f", "runuser", "-u", &user, "--", "forge", "track"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    Ok(())
 }
 
 /// Deletes a scratch file when dropped.
