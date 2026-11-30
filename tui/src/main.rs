@@ -252,6 +252,155 @@ struct App {
     top: usize,
     /// The source viewer, when open: it takes the whole screen.
     source: Option<source::Source>,
+    /// The keys popup, when open: how far it's scrolled.
+    help: Option<u16>,
+    /// The furthest the keys popup scrolled last frame.
+    help_max: u16,
+}
+
+/// The keys every view has, as the footer lists them.
+const KEYS: [(&str, &str); 8] = [
+    ("?", "all keys"),
+    ("type", "to filter"),
+    ("←/→", "views"),
+    ("Shift+↑↓/PgUp/PgDn", "details"),
+    ("Alt+[ ]", "width"),
+    ("Ctrl+P", "source"),
+    ("Ctrl+R", "check repos"),
+    ("Esc", "quit"),
+];
+
+/// One row of the keys popup.
+enum HelpRow {
+    Section(String),
+    Key(String, String),
+    Text(String),
+}
+
+fn help_rows() -> Vec<HelpRow> {
+    let key = |k: &str, d: &str| HelpRow::Key(k.into(), d.into());
+    let mut rows = vec![HelpRow::Section("Everywhere".into())];
+    rows.extend(KEYS.iter().map(|(k, d)| key(k, d)));
+    rows.extend([
+        key("↑↓", "move in the list"),
+        key("PgUp/PgDn", "a page up or down"),
+        key("Home/End", "the first or last row"),
+        key("Backspace", "the filter's last letter"),
+        key("Ctrl+U", "clear the filter"),
+        key("Ctrl+C", "quit"),
+        HelpRow::Text("Esc first clears the filter and the marks, and in a package's versions goes back; with nothing left to clear it quits.".into()),
+        HelpRow::Text("The mouse wheel scrolls what it's over, a click picks a row or a tab, a second click acts on it, a right click marks it.".into()),
+    ]);
+    for v in VIEWS {
+        rows.push(HelpRow::Section(v.heading().into()));
+        rows.extend(v.hint().split(" · ").filter_map(|p| p.split_once(' ')).map(|(k, d)| key(k, d)));
+        if v == View::Downgrade {
+            rows.push(HelpRow::Text("In a package's versions: Enter downgrade to it · Esc back".into()));
+        }
+    }
+    rows
+}
+
+/// Word-wrap `text` to `width` columns; a word longer than that is split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = vec![];
+    let mut cur = String::new();
+    for word in text.split(' ') {
+        let n = cur.chars().count();
+        if n > 0 && n + 1 + word.chars().count() > width {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+        while cur.chars().count() > width {
+            let head: String = cur.chars().take(width).collect();
+            cur = cur.chars().skip(width).collect();
+            lines.push(head);
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// The keys popup, sized to its table. Returns how far it can scroll.
+fn help(f: &mut ratatui::Frame, area: Rect, rows: &[HelpRow], scroll: u16) -> u16 {
+    let len = |s: &String| s.chars().count();
+    let key_w = rows.iter().filter_map(|r| if let HelpRow::Key(k, _) = r { Some(len(k)) } else { None }).max().unwrap_or(8).min(20);
+    let longest = rows.iter().filter_map(|r| if let HelpRow::Key(_, d) = r { Some(len(d)) } else { None }).max().unwrap_or(30);
+    let room = (area.width as usize).saturating_sub(10);
+    let desc_w = longest.max(40).min(60).min(room.saturating_sub(key_w + 3)).max(10);
+    let title = " Keys ";
+    let pw = ((key_w + 3 + desc_w + 6) as u16).max(title.len() as u16 + 8).min(area.width);
+    let w = (pw as usize).saturating_sub(6);
+    // Each section's description column is only as wide as its longest entry.
+    let mut sec_w = vec![0; rows.len()];
+    let mut start = 0;
+    for i in 0..=rows.len() {
+        if i == rows.len() || matches!(rows[i], HelpRow::Section(_)) {
+            let m = rows[start..i].iter().filter_map(|r| if let HelpRow::Key(_, d) = r { Some(len(d)) } else { None }).max().unwrap_or(0);
+            sec_w[start..i].fill(m.min(w.saturating_sub(key_w + 3)).max(1));
+            start = i;
+        }
+    }
+    let mut lines: Vec<Line> = vec![];
+    for (ri, r) in rows.iter().enumerate() {
+        match r {
+            HelpRow::Section(s) => {
+                if !lines.is_empty() {
+                    lines.push(Line::raw(""));
+                }
+                let rule = w.saturating_sub(len(s) + 1);
+                lines.push(Line::from(vec![Span::styled(format!("{s} "), Style::new().fg(FROST)), Span::styled("─".repeat(rule), Style::new().fg(BORDER))]));
+            }
+            HelpRow::Key(k, d) => {
+                let dw = sec_w[ri];
+                for (i, part) in wrap(d, dw).into_iter().enumerate() {
+                    let k = if i == 0 { k.chars().take(key_w).collect() } else { String::new() };
+                    lines.push(Line::from(vec![Span::styled(format!(" {k:<key_w$}  "), Style::new().fg(FROST)), Span::styled(part, Style::new().fg(SNOW))]));
+                }
+            }
+            HelpRow::Text(t) => {
+                for part in wrap(t, w.saturating_sub(1)) {
+                    lines.push(Line::styled(format!(" {part}"), Style::new().fg(DIM)));
+                }
+            }
+        }
+    }
+    let ph = (lines.len() as u16 + 4).min(area.height.saturating_sub(2).max(area.height.min(6)));
+    let r = Rect::new(area.x + (area.width - pw) / 2, area.y + area.height.saturating_sub(ph) / 2, pw, ph);
+    let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(title, Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
+    let inner = b.inner(r);
+    f.render_widget(Clear, r);
+    f.render_widget(b, r);
+    let body = Rect::new(inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), inner.height.saturating_sub(2));
+    let max = (lines.len() as u16).saturating_sub(body.height);
+    let scroll = scroll.min(max);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    let pos = if max == 0 { String::new() } else { format!("{}% · ", scroll as usize * 100 / max as usize) };
+    let foot = format!(" {pos}j/k scroll · Esc close ");
+    let fw = (foot.chars().count() as u16).min(r.width.saturating_sub(4));
+    f.render_widget(Span::styled(foot, Style::new().fg(DIM)), Rect::new(r.right().saturating_sub(fw + 2), r.bottom().saturating_sub(1), fw, 1));
+    max
+}
+
+fn help_key(app: &mut App, code: KeyCode) {
+    let Some(s) = app.help else { return };
+    app.help = match code {
+        KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('q' | '?') => None,
+        KeyCode::Down | KeyCode::Char('j') => Some(s.saturating_add(1)),
+        KeyCode::Up | KeyCode::Char('k') => Some(s.saturating_sub(1)),
+        KeyCode::PageDown | KeyCode::Char(' ') => Some(s.saturating_add(10)),
+        KeyCode::PageUp => Some(s.saturating_sub(10)),
+        KeyCode::Home | KeyCode::Char('g') => Some(0),
+        KeyCode::End | KeyCode::Char('G') => Some(app.help_max),
+        _ => Some(s),
+    }
+    .map(|s| s.min(app.help_max));
 }
 
 /// SPM's removal choices: what each does, native's flags for it, and
@@ -866,7 +1015,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
     let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
-    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Ctrl+P source · Ctrl+R check repos · Esc quit");
+    let keys = std::iter::once(format!(" {hint}")).chain(KEYS.iter().map(|(k, d)| format!("{k} {d}"))).collect::<Vec<_>>().join(" · ");
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 
     if let Some((sel, targets)) = &app.menu {
@@ -917,6 +1066,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
             Line::styled(" Enter save (empty clears it) · Esc cancel", Style::new().fg(DIM)),
         ];
         f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    if let Some(scroll) = app.help {
+        app.help_max = help(f, f.area(), &help_rows(), scroll);
+        app.help = Some(scroll.min(app.help_max));
     }
 
     if let Some(s) = &mut app.source {
@@ -1074,6 +1228,13 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     if app.note.is_some() {
         return None;
     }
+    if app.help.is_some() {
+        return match m.kind {
+            MouseEventKind::ScrollDown => Some(KeyCode::Down),
+            MouseEventKind::ScrollUp => Some(KeyCode::Up),
+            _ => None,
+        };
+    }
     if app.menu.is_some() {
         if m.kind == MouseEventKind::Down(MouseButton::Left) && app.hit.menu.contains(at) {
             return char::from_digit((m.row - app.hit.menu.y) as u32 + 1, 10).map(KeyCode::Char);
@@ -1138,6 +1299,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         note: None,
         top: 0,
         source: None,
+        help: None,
+        help_max: 0,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1167,6 +1330,10 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         }
         if std::env::var_os("NATIVE_TUI_NOTE").is_some() {
             app.open_note(&data);
+        }
+        // NATIVE_TUI_HELP=n: the keys popup, scrolled n lines.
+        if let Some(n) = std::env::var_os("NATIVE_TUI_HELP") {
+            app.help = Some(n.to_string_lossy().parse().unwrap_or(0));
         }
         // NATIVE_TUI_SOURCE=keys: the source viewer, loaded, with these keys pressed in it.
         if let Some(keys) = std::env::var_os("NATIVE_TUI_SOURCE") {
@@ -1220,6 +1387,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
+                _ if app.help.is_some() => help_key(&mut app, code),
+                KeyCode::Char('?') | KeyCode::F(1) if !ctrl && !alt => app.help = Some(0),
                 KeyCode::Char('n') if ctrl => app.open_note(&data),
                 KeyCode::Char('p') if ctrl => app.open_source(&data),
                 KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
@@ -1388,7 +1557,7 @@ fn t_keys(s: &mut source::Source, keys: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::*;
 
     #[test]
     fn closer_names_score_better() {
@@ -1399,5 +1568,37 @@ mod tests {
         assert!(s("librewolf-firefox") < s("fiorefox"));
         assert_eq!(score("thunderbird", "firefox"), None);
         assert_eq!(score("anything", ""), Some(0));
+    }
+
+    #[test]
+    fn wraps_on_words() {
+        assert_eq!(wrap("one two three four", 9), vec!["one two", "three", "four"]);
+        assert_eq!(wrap("", 5), vec![String::new()]);
+        assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+    }
+
+    fn render_help(w: u16, h: u16, scroll: u16) -> (Vec<String>, u16) {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        let mut max = 0;
+        t.draw(|f| max = help(f, f.area(), &help_rows(), scroll)).unwrap();
+        let buf = t.backend().buffer();
+        ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect(), max)
+    }
+
+    #[test]
+    fn help_wraps_instead_of_cutting_and_scrolls() {
+        // Narrow: the long free text wraps, its last words still on screen somewhere once scrolled.
+        let (_, max) = render_help(50, 20, 0);
+        assert!(max > 0);
+        let (lines, _) = render_help(50, 20, u16::MAX);
+        let all = lines.join("\n");
+        assert!(all.contains("100% · j/k scroll · Esc close"));
+        assert!(all.contains("Ctrl+Z"));
+        // Tall enough: no scrolling, no percentage.
+        let (lines, max) = render_help(120, 80, 0);
+        assert_eq!(max, 0);
+        let all = lines.join("\n");
+        assert!(all.contains(" j/k scroll · Esc close ") && !all.contains('%'));
+        assert!(all.contains("right click marks it."));
     }
 }
