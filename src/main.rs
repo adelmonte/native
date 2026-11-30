@@ -365,11 +365,16 @@ fn run(mut cli: Cli) -> Result<()> {
                     let _ = db.set_repo(&p.name, &sp.repo);
                 }
             }
+            // As yay did: one line naming what no repo has, so nothing updates.
+            let foreign: Vec<&str> = installed.iter().filter(|p| !first.contains_key(p.name.as_str())).map(|p| p.name.as_str()).collect();
+            let foreign = (!foreign.is_empty()).then(|| format!("not in any repo, so nothing updates them: {}", foreign.join(" ")));
             let repo = resolve::update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             hold.extend(ignore.iter().cloned());
-            resolve::update_with(installed, &repo, &hold, downgrade)
+            let mut plan = resolve::update_with(installed, &repo, &hold, downgrade)?;
+            plan.notes.extend(foreign);
+            Ok(plan)
         })
         .map(drop),
         Cmd::Undo { ref tx } => {
