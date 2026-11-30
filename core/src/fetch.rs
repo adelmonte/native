@@ -146,6 +146,18 @@ pub struct RepoStatus {
     pub stale: Option<String>,
 }
 
+static APPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the lists include the repos only sandboxed apps install from:
+/// `native sandbox` and an app's update turn it on, nothing else.
+pub fn for_apps(on: bool) {
+    APPS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn wanted(r: &crate::config::Repo) -> bool {
+    !r.apps || APPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn refresh(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     Ok(refresh_report(cfg, root, &mut |_| {})?.0)
 }
@@ -206,7 +218,7 @@ fn newest_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<(Dbs<'a>, bool)> {
     let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
     let mut dbs = vec![];
     let mut newer = false;
-    let names = cfg.repos.iter().map(|r| (&r.name, true)).chain(cfg.upstream.iter().map(|u| (&u.name, false)));
+    let names = cfg.repos.iter().filter(|r| wanted(r)).map(|r| (&r.name, !r.apps)).chain(cfg.upstream.iter().map(|u| (&u.name, false)));
     for (name, required) in names {
         let f = format!("{name}.db");
         let (a, b) = (main.join(&f), preview.join(&f));
@@ -229,6 +241,9 @@ fn cached_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<Dbs<'a>> {
     let mut dbs = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
+        if !wanted(r) || (r.apps && !db.exists()) {
+            continue;
+        }
         if !db.exists() {
             bail!("no {} database yet; run `native update` first", r.name);
         }
@@ -303,6 +318,31 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     let mut report = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
+        // An apps-only repo is fetched for the apps, softly: it never holds up the system.
+        if r.apps {
+            let mut fresh = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db);
+            if cfg.verify && db.exists() {
+                let sig = dir.join(format!("{}.db.sig", r.name));
+                let checked = (|| {
+                    if matches!(fresh, Ok(true)) || !sig.exists() {
+                        download(&format!("{}/{}.db.sig", r.server, r.name), &sig)?;
+                    }
+                    verify_sig(cfg, root, &db, &sig)
+                })();
+                if let Err(e) = checked {
+                    let _ = std::fs::remove_file(&db);
+                    fresh = Err(e);
+                }
+            }
+            let pkgs = if db.exists() { syncdb::read(&r.name, &db).unwrap_or_default() } else { vec![] };
+            let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, updated: matches!(fresh, Ok(true)), stale: fresh.err().map(|e| format!("{e:#}")) };
+            each(&st);
+            report.push(st);
+            if wanted(r) {
+                all.extend(pkgs);
+            }
+            continue;
+        }
         let updated = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db)?;
         if cfg.verify {
             let sig = dir.join(format!("{}.db.sig", r.name));

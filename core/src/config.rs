@@ -10,6 +10,10 @@ pub struct Repo {
     pub name: String,
     /// Base URL holding <name>.db and the packages (http(s):// or file://).
     pub server: String,
+    /// Only sandboxed apps install from it (forge's builds against the distro's
+    /// libraries); the system never does.
+    #[serde(default)]
+    pub apps: bool,
 }
 
 /// A distro repo reached through a pacman mirrorlist. Packages come from
@@ -90,6 +94,11 @@ impl Default for Config {
 impl Config {
     pub fn is_upstream(&self, repo: &str) -> bool {
         self.upstream.iter().any(|u| u.name == repo)
+    }
+
+    /// A repo only sandboxed apps install from.
+    pub fn is_apps(&self, repo: &str) -> bool {
+        self.repos.iter().any(|r| r.name == repo && r.apps)
     }
 
     pub fn load(path: &Path) -> Result<Config> {

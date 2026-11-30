@@ -1090,6 +1090,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
 
 /// `native sandbox`: each package into its own root, then off the system if it was there.
 fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
+    let _lists = AppLists::on();
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     for name in packages {
@@ -1195,6 +1196,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     if names.is_empty() || cli.root != Path::new("/") {
         return Ok(());
     }
+    let _lists = AppLists::on();
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     for name in &names {
@@ -1220,6 +1222,22 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         apps::prune_store();
     }
     Ok(())
+}
+
+/// The repos only apps install from, in the lists while this lives.
+struct AppLists;
+
+impl AppLists {
+    fn on() -> AppLists {
+        fetch::for_apps(true);
+        AppLists
+    }
+}
+
+impl Drop for AppLists {
+    fn drop(&mut self) {
+        fetch::for_apps(false);
+    }
 }
 
 /// Deletes a scratch file when dropped.
