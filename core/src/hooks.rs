@@ -181,8 +181,14 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
     Ok(())
 }
 
-/// A command run inside `root` (needs root privileges).
+/// A command run inside `root` (needs root privileges): under bwrap,
+/// which gives it /dev, /proc and /tmp, when there is one; else chroot.
 pub fn chrooted(root: &Path, argv: &[String]) -> Command {
+    if Path::new("/usr/bin/bwrap").exists() {
+        let mut c = Command::new("bwrap");
+        c.arg("--bind").arg(root).arg("/").args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--chdir", "/", "--"]).args(argv);
+        return c;
+    }
     let mut c = Command::new("chroot");
     c.arg(root).args(argv).current_dir(root);
     c

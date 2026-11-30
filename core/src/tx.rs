@@ -33,6 +33,9 @@ pub struct Options {
     /// Paths (globs) that may be written over though they exist or another
     /// package owns them; that package stops owning them (--overwrite).
     pub overwrite: Vec<String>,
+    /// An app root's: files the same as another app's are stored once,
+    /// hard linked through this directory (see apps::share).
+    pub store: Option<PathBuf>,
 }
 
 /// What the transaction wants you to know afterwards.
@@ -289,7 +292,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let mut info = if opts.db_only {
             pf.info.clone()
         } else {
-            extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, &mut outcome)?
+            extract(cfg, root, pf, files.get(&pf.info.name).unwrap(), old.as_ref(), &removed_backups, opts.store.as_deref(), &mut outcome)?
         };
         if let Some(o) = old.as_ref().filter(|_| !opts.db_only) {
             let keep: BTreeSet<String> = info.files.iter().cloned().collect();
@@ -652,7 +655,8 @@ fn changes(db: &Db, plan: &Plan, pkgs: &[(usize, PkgFile)]) -> Result<Changes> {
 /// list (including the defaults it placed, less what `skip` left out) and
 /// config file hashes. `removed_backups` has the config file hashes of
 /// packages removed in this transaction, for one replacing another.
-fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, removed_backups: &HashMap<String, String>, outcome: &mut Outcome) -> Result<Package> {
+#[allow(clippy::too_many_arguments)]
+fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Package>, removed_backups: &HashMap<String, String>, store: Option<&Path>, outcome: &mut Outcome) -> Result<Package> {
     let as_root = running_as_root();
     let backups: BTreeSet<&str> = pf.info.backup.iter().map(|(p, _)| p.as_str()).collect();
     let mut info = pf.info.clone();
@@ -720,6 +724,10 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                     // xattrs in security.*/trusted.* need root; a test run without it skips them.
                     let xattrs = if as_root { entry_xattrs(&mut e)? } else { vec![] };
                     write_file(&target, &mut e, mode, owner, h.mtime().ok(), &xattrs)?;
+                    // Configs stay the app's own.
+                    if let Some(st) = store.filter(|_| !is_config && !is_kept && !rel.starts_with("etc/")) {
+                        crate::apps::share(st, &target).with_context(|| format!("storing /{rel}"))?;
+                    }
                 }
                 written.insert(rel.to_string(), target.clone());
                 if is_config {

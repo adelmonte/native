@@ -1,6 +1,6 @@
 mod show;
 
-use native_core::{config, db, fetch, graph, out, err, pacconf, pacman, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
+use native_core::{apps, config, db, fetch, graph, out, err, pacconf, pacman, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -222,6 +222,39 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         count: usize,
     },
+    /// Install packages as apps: each in its own root under /var/lib/native/apps, run in a
+    /// sandbox. One already on the system moves there (what only it needed goes too)
+    Sandbox {
+        packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Put apps back on the system and delete their roots (their data in ~/.var/app stays)
+    Unsandbox {
+        apps: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Start an app in its sandbox; arguments go to it
+    Run {
+        app: String,
+        /// The arguments are the whole command (a program in the app's root and its arguments)
+        #[arg(long)]
+        exec: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// The apps: version, size, and the size no other app shares
+    Apps {
+        /// Every package in every app's root, one per line
+        #[arg(long)]
+        packages: bool,
+    },
+    /// Let an app use something: wayland, audio, gpu, network, camera; or files, devices,
+    /// persistent, dbus, dbus_own, system_dbus with a value (`native allow zoom files ~/Documents`)
+    Allow { app: String, permission: String, value: Option<String> },
+    /// Take a permission back (`native deny zoom network`)
+    Deny { app: String, permission: String, value: Option<String> },
 }
 
 /// The repo name for package files installed from disk.
@@ -291,9 +324,14 @@ fn run(mut cli: Cli) -> Result<()> {
             // the repo's version; their dependencies come from the repos.
             let mut repo = vec![];
             let mut names = vec![];
+            // repo/name: that repo's package, not the first repo's.
+            let mut from: Vec<(String, String)> = vec![];
             for t in packages {
                 let path = Path::new(t);
-                if t.contains(".pkg.tar") && path.is_file() {
+                if let Some((r, n)) = t.split_once('/').filter(|(r, n)| !r.is_empty() && !n.contains('/') && !path.exists()) {
+                    from.push((r.to_string(), n.to_string()));
+                    names.push(n.to_string());
+                } else if t.contains(".pkg.tar") && path.is_file() {
                     let path = std::fs::canonicalize(path)?;
                     let pf = pkgfile::PkgFile::read(&path)?;
                     names.push(pf.info.name.clone());
@@ -307,6 +345,12 @@ fn run(mut cli: Cli) -> Result<()> {
                 Ok(r) => repo.extend(r),
                 Err(e) if names.len() > repo.len() => return Err(e),
                 Err(_) => {}
+            }
+            for (r, n) in &from {
+                if !repo.iter().any(|sp| &sp.repo == r && &sp.pkg.name == n) {
+                    bail!("{r} has no {n}");
+                }
+                repo.retain(|sp| &sp.pkg.name != n || &sp.repo == r);
             }
             // A name no package has or provides, but a group does: the group's packages.
             let mut notes = vec![];
@@ -376,7 +420,42 @@ fn run(mut cli: Cli) -> Result<()> {
             plan.notes.extend(foreign);
             Ok(plan)
         })
-        .map(drop),
+        .and_then(|_| update_apps(&cli, tx)),
+        Cmd::Sandbox { ref packages, ref tx } => sandbox(&cli, packages, tx),
+        Cmd::Unsandbox { ref apps, ref tx } => unsandbox(&cli, apps, tx),
+        Cmd::Run { ref app, exec, ref args } => {
+            let a = apps::load(app)?;
+            let code = if exec { apps::run(&a, &apps::global()?, Some(args), &[])? } else { apps::run(&a, &apps::global()?, None, args)? };
+            std::process::exit(code);
+        }
+        Cmd::Apps { packages } => {
+            for name in apps::list() {
+                let db = Db::open(&apps::db_path(&name))?;
+                let pkgs = db.packages()?;
+                if packages {
+                    for p in &pkgs {
+                        println!("{}", p.name);
+                    }
+                    continue;
+                }
+                let a = apps::load(&name)?;
+                let version = pkgs.iter().find(|p| p.name == a.package).map(|p| p.version.clone()).unwrap_or_else(|| "?".into());
+                let (total, own) = apps::size(&name);
+                println!("{:<16} {:<22} {:<28} {:>10}  {:>10} its own  {} packages", name, version, a.id, human(total as i64), human(own as i64), pkgs.len());
+            }
+            Ok(())
+        }
+        Cmd::Allow { ref app, ref permission, ref value } | Cmd::Deny { ref app, ref permission, ref value } => {
+            let on = matches!(cmd, Cmd::Allow { .. });
+            if !running_as_root() {
+                bail!("changing an app's permissions needs root (they're in {})", apps::SETTINGS);
+            }
+            let mut a = apps::load(app)?;
+            apps::set(&mut a, permission, value.as_deref(), on)?;
+            apps::save(&a)?;
+            ui::ok(format!("{app}: {} {permission}{}", if on { "allowed" } else { "denied" }, value.as_deref().map(|v| format!(" {v}")).unwrap_or_default()));
+            Ok(())
+        }
         Cmd::Undo { ref tx } => {
             let mut to_hold = vec![];
             let done = transact(&cli, tx, false, |cfg, db, installed| {
@@ -850,17 +929,33 @@ fn header_stats(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Packag
 
 /// Plan with `make_plan`, show the plan, ask, download, and commit.
 fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
+    transact_in(cli, args, header, None, make_plan)
+}
+
+/// `transact`, on an app's root when `app` names one: its own files and
+/// database, the system's config, downloads and lock.
+fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
     let started = std::time::Instant::now();
     let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
-    if !args.dry_run && !running_as_root() && cli.root == Path::new("/") {
+    if !args.dry_run && !running_as_root() && (cli.root == Path::new("/") || app.is_some()) {
         bail!("changing the system needs root");
     }
+    let root = app.map(apps::root).unwrap_or_else(|| cli.root.clone());
+    let mut db_path = app.map(apps::db_path).unwrap_or_else(|| cli.db.clone());
     // Held from before planning through the commit, so the plan can't go stale.
     let _lock = if args.dry_run { None } else { Some(tx::Lock::take(&cfg, &cli.root)?) };
-    let mut db = if args.dry_run && cli.db.exists() { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
+    // A look at an app not installed yet: an empty database of its own.
+    let scratch = (args.dry_run && !db_path.exists()).then(|| std::env::temp_dir().join(format!("native-look-{}.db", std::process::id())));
+    if let Some(s) = &scratch {
+        db_path = s.clone();
+    } else if let Some(d) = db_path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut db = if args.dry_run && scratch.is_none() { Db::open(&db_path)? } else { Db::open_rw(&db_path)? };
+    let _cleanup = Cleanup(scratch);
     let installed = db.packages()?;
     resolve::relax(resolve::Relax { nodeps: args.nodeps, assume: args.assume_installed.iter().map(|s| resolve::assumed(s)).collect() });
-    if header {
+    if header && app.is_none() {
         ui::header(&header_stats(&cfg, &cli.root, &db, &installed));
     }
     let plan = make_plan(&cfg, &db, &installed)?;
@@ -868,7 +963,7 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
         ui::warn(n);
     }
     if plan.purge {
-        let going = tx::purged_configs(&cfg, &cli.root, &db, &plan)?;
+        let going = tx::purged_configs(&cfg, &root, &db, &plan)?;
         let w = going.iter().map(|g| g.path.len()).max().unwrap_or(0);
         for g in &going {
             let changed = if g.changed { ui::c(ui::YELLOW, "  changed") } else { String::new() };
@@ -879,7 +974,7 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
         }
     }
     if plan.is_empty() {
-        if header {
+        if header && app.is_none() {
             ui::section("Up to date", &format!("checked in {:.1}s", started.elapsed().as_secs_f64()));
             out!("   {}", ui::d("nothing newer in any repo; forge rebuilds land here as they're published"));
         } else {
@@ -913,12 +1008,13 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
         ui::section("Downloaded", &format!("{} files in the cache; nothing installed", files.len()));
         return Ok(false);
     }
-    let out = tx::commit(&cfg, &cli.root, &mut db, &plan, &files, &tx::Options {
+    let out = tx::commit(&cfg, &root, &mut db, &plan, &files, &tx::Options {
             run_scripts: true,
             command: std::env::args().skip(1).collect::<Vec<_>>().join(" "),
             no_scriptlets: args.noscriptlet,
             db_only: args.dbonly,
             overwrite: args.overwrite.iter().map(|g| g.trim_start_matches('/').to_string()).collect(),
+            store: app.map(|_| apps::store()),
         })?;
     for c in &out.kept_configs {
         ui::warn(format!("kept your {c}; the new default is /{}{c}  {}", tx::DEFAULTS, ui::d("(native diff)")));
@@ -960,7 +1056,8 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
     native_core::log::write("NATIVE", "transaction completed");
     ui::section("Done", &format!("{:.1}s", started.elapsed().as_secs_f64()));
     out!("   {}  {}", ui::b(parts.join(" · ")), ui::d("native undo reverses it"));
-    if cfg.auto_clean {
+    // The cache cleanup weighs what the system has; an app's root alone would mislead it.
+    if cfg.auto_clean && app.is_none() {
         match db.packages().and_then(|now| prune_cache(&cfg, &cli.root, &now, cfg.cache_keep, false)) {
             Ok((n, freed)) if n > 0 => out!("   {}", ui::d(format!("cache: removed {n} old package files, {}", human(freed as i64)))),
             Ok(_) => {}
@@ -968,6 +1065,114 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
         }
     }
     Ok(true)
+}
+
+/// `native sandbox`: each package into its own root, then off the system if it was there.
+fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
+    let global = apps::global()?;
+    for name in packages {
+        let app = apps::load(name)?;
+        let wanted = app.packages(&global);
+        out!("");
+        ui::section(&format!("App {name}"), &format!("{} · {}", app.id, apps::root(name).display()));
+        let done = transact_in(cli, tx, false, Some(name), |cfg, _db, installed| {
+            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
+            let mut plan = resolve::install(installed, &repo, &wanted)?;
+            plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
+            Ok(plan)
+        })?;
+        if tx.dry_run {
+            continue;
+        }
+        if !apps::known(name) {
+            apps::save(&app)?;
+            ui::ok(format!("plain settings written to {}/{name}.toml: the screen, sound and the GPU", apps::SETTINGS));
+        }
+        apps::prepare(name)?;
+        let exported = apps::export(&app)?;
+        let launchers = exported.iter().filter(|p| p.extension().is_some_and(|x| x == "desktop")).count();
+        ui::ok(format!("{name}: {launchers} launcher(s); start it from your launcher or with `native run {name}`"));
+        let _ = done;
+        // On the system too: it moves, with what only it needed.
+        let host = Db::open(&cli.db)?.packages()?;
+        if host.iter().any(|p| p.name == app.package) {
+            let how = resolve::RemoveHow { cascade: false, purge: false, keep_deps: false, nodeps: false, force: false };
+            let pkg = vec![app.package.clone()];
+            if let Err(e) = transact(cli, tx, false, |cfg, _db, installed| resolve::remove(installed, &pkg, how, &cfg.protect)) {
+                ui::warn(format!("{} stays on the system too: {e:#}", app.package));
+            }
+        }
+    }
+    if !tx.dry_run {
+        let (n, freed) = apps::prune_store();
+        if n > 0 {
+            out!("   {}", ui::d(format!("store: {n} files no app uses any more, {}", human(freed as i64))));
+        }
+    }
+    Ok(())
+}
+
+/// `native unsandbox`: each app's package back on the system, its root gone.
+fn unsandbox(cli: &Cli, names: &[String], tx: &TxArgs) -> Result<()> {
+    for name in names {
+        if !apps::list().contains(name) {
+            bail!("no app called {name} (native apps lists them)");
+        }
+        let app = apps::load(name)?;
+        let pkg = vec![app.package.clone()];
+        transact(cli, tx, false, |cfg, _db, installed| {
+            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
+            resolve::install(installed, &repo, &pkg)
+        })?;
+        if tx.dry_run {
+            continue;
+        }
+        apps::unexport(name)?;
+        anyhow::Context::with_context(std::fs::remove_dir_all(apps::root(name)), || format!("deleting {}", apps::root(name).display()))?;
+        ui::ok(format!("{name} is back on the system; its data stays in ~/.var/app/{}", app.id));
+    }
+    if !tx.dry_run {
+        apps::prune_store();
+    }
+    Ok(())
+}
+
+/// After the system's update, every app's root, from the same repo lists.
+fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
+    let names = apps::list();
+    if names.is_empty() || cli.root != Path::new("/") {
+        return Ok(());
+    }
+    for name in &names {
+        let app = apps::load(name)?;
+        out!("");
+        ui::section(&format!("App {name}"), "");
+        let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
+            let repo = fetch::cached(cfg, &cli.root)?;
+            let repo = resolve::update_repo(cfg, installed, &repo);
+            let hold: Vec<String> = db.holds()?.into_keys().collect();
+            resolve::update(installed, &repo, &hold)
+        })?;
+        if changed {
+            apps::prepare(name)?;
+            apps::export(&app)?;
+        }
+    }
+    if !tx.dry_run {
+        apps::prune_store();
+    }
+    Ok(())
+}
+
+/// Deletes a scratch file when dropped.
+struct Cleanup(Option<PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Fetch every package in the plan, `cfg.downloads` at a time.
