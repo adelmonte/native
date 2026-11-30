@@ -17,6 +17,8 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod source;
+
 const FROST: Color = Color::Rgb(0x88, 0xc0, 0xd0);
 const BLUE: Color = Color::Rgb(0x81, 0xa1, 0xc1);
 const GREEN: Color = Color::Rgb(0xa3, 0xbe, 0x8c);
@@ -248,6 +250,8 @@ struct App {
     note: Option<(String, String)>,
     /// The first row on screen.
     top: usize,
+    /// The source viewer, when open: it takes the whole screen.
+    source: Option<source::Source>,
 }
 
 /// SPM's removal choices: what each does, native's flags for it, and
@@ -270,6 +274,8 @@ struct Hit {
     preview: Rect,
     /// The removal menu's choice rows.
     menu: Rect,
+    /// The details pane's "source" button.
+    source: Rect,
 }
 
 /// How well `name` matches `q`: lower is better; None if it doesn't.
@@ -503,6 +509,19 @@ impl App {
             let text = data.notes.get(&name).cloned().unwrap_or_default();
             self.note = Some((name, text));
         }
+    }
+
+    /// Open the source viewer on the highlighted package: forge's tree, or
+    /// the AUR for an AUR package forge doesn't have.
+    fn open_source(&mut self, data: &Data) {
+        let Some(name) = self.current().map(|r| r.name.clone()) else { return };
+        let aur = data.aur.get(&name).map(|a| a.base.clone());
+        let missing = match data.winner.get(&name).map(|&i| data.repo[i].repo.as_str()) {
+            Some(r) if data.cfg.is_upstream(r) => format!("{name} isn't in forge's tree yet: it comes from {r}, upstream. forge takes in what's installed at its next cycle."),
+            Some(r) => format!("{name} is in {r} but not in forge's tree"),
+            None => format!("{name} isn't in forge's tree, and no repo has it"),
+        };
+        self.source = Some(source::Source::open(&name, aur, missing));
     }
 
     fn targets(&self) -> Vec<String> {
@@ -839,12 +858,15 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     f.render_stateful_widget(list, la, &mut window);
 
     let title = " Package Details ".to_string();
-    let rb = block(title);
+    let button = " ^P source ";
+    let rb = block(title).title(Line::styled(button, Style::new().fg(BLUE)).right_aligned());
+    let bw = button.chars().count() as u16;
+    app.hit.source = Rect::new((right.x + right.width).saturating_sub(bw + 1), right.y, bw, 1);
     let pw = rb.inner(right).width as usize;
     f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
     let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
-    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Ctrl+R check repos · Esc quit");
+    let keys = format!(" {hint} · type to filter · ←/→ views · Shift+↑↓/PgUp/PgDn details · Alt+[ ] width · Ctrl+P source · Ctrl+R check repos · Esc quit");
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 
     if let Some((sel, targets)) = &app.menu {
@@ -895,6 +917,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
             Line::styled(" Enter save (empty clears it) · Esc cancel", Style::new().fg(DIM)),
         ];
         f.render_widget(Paragraph::new(lines), inner);
+    }
+
+    if let Some(s) = &mut app.source {
+        s.draw(f);
     }
 }
 
@@ -1041,6 +1067,10 @@ fn menu_key(app: &mut App, code: KeyCode) -> Option<(Vec<Vec<String>>, bool)> {
 /// Returns a key to handle when the click amounts to one.
 fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     let at = Position::new(m.column, m.row);
+    if let Some(s) = &mut app.source {
+        s.mouse(m);
+        return None;
+    }
     if app.note.is_some() {
         return None;
     }
@@ -1055,6 +1085,7 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
         MouseEventKind::ScrollUp if app.hit.preview.contains(at) => app.preview_scroll = app.preview_scroll.saturating_sub(3),
         MouseEventKind::ScrollDown => app.step(3),
         MouseEventKind::ScrollUp => app.step(-3),
+        MouseEventKind::Down(MouseButton::Left) if app.hit.source.contains(at) => app.open_source(data),
         MouseEventKind::Down(MouseButton::Left) if m.row == app.hit.tabs_y => {
             if let Some(&(_, _, v)) = app.hit.tabs.iter().find(|(a, b, _)| (*a..*b).contains(&m.column)) {
                 app.switch(v, data);
@@ -1106,6 +1137,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         menu: None,
         note: None,
         top: 0,
+        source: None,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1136,6 +1168,14 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         if std::env::var_os("NATIVE_TUI_NOTE").is_some() {
             app.open_note(&data);
         }
+        // NATIVE_TUI_SOURCE=keys: the source viewer, loaded, with these keys pressed in it.
+        if let Some(keys) = std::env::var_os("NATIVE_TUI_SOURCE") {
+            app.open_source(&data);
+            if let Some(s) = &mut app.source {
+                s.settle();
+                t_keys(s, &keys.to_string_lossy());
+            }
+        }
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
         t.draw(|f| draw(f, &mut app, &data))?;
         let buf = t.backend().buffer();
@@ -1149,7 +1189,14 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
     let mut term = enter();
     let result = (|| -> Result<()> {
         loop {
+            if let Some(s) = &mut app.source {
+                s.receive();
+            }
             term.draw(|f| draw(f, &mut app, &data))?;
+            // The viewer is loading: look again shortly, keys or not.
+            if app.source.as_ref().is_some_and(|s| s.waiting()) && !event::poll(std::time::Duration::from_millis(100))? {
+                continue;
+            }
             let (code, modifiers) = match event::read()? {
                 Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press | KeyEventKind::Repeat, .. }) => (code, modifiers),
                 Event::Mouse(m) => match mouse(&mut app, &data, m) {
@@ -1165,10 +1212,16 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             let mut action: Option<(Vec<Vec<String>>, bool)> = None;
             match code {
                 KeyCode::Char('c') if ctrl => return Ok(()),
+                _ if app.source.is_some() => {
+                    if app.source.as_mut().is_some_and(|s| s.key(code, modifiers)) {
+                        app.source = None;
+                    }
+                }
                 // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
                 KeyCode::Char('n') if ctrl => app.open_note(&data),
+                KeyCode::Char('p') if ctrl => app.open_source(&data),
                 KeyCode::Esc if app.versions_of.is_some() && app.query.is_empty() => {
                     let at = app.versions_of.clone();
                     app.switch(View::Downgrade, &data);
@@ -1312,6 +1365,23 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
     // Freeing every row and package takes longer than exiting does.
     std::mem::forget((app, data));
     result
+}
+
+/// Keys for the dumped viewer, then the search with `/term/`: "]]/install/" shows the third file, found.
+fn t_keys(s: &mut source::Source, keys: &str) {
+    let mut chars = keys.chars();
+    while let Some(c) = chars.next() {
+        if c == '/' {
+            s.key(KeyCode::Char('/'), KeyModifiers::NONE);
+            for q in chars.by_ref().take_while(|&q| q != '/') {
+                s.key(KeyCode::Char(q), KeyModifiers::NONE);
+            }
+            s.key(KeyCode::Enter, KeyModifiers::NONE);
+        } else {
+            s.key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        s.settle();
+    }
 }
 
 #[cfg(test)]

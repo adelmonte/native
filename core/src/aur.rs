@@ -107,3 +107,54 @@ pub fn load(cfg: &Config, root: &Path) -> Vec<AurPkg> {
         })
         .collect()
 }
+
+/// A package base's files from the AUR's git: PKGBUILD, .SRCINFO and the
+/// local files its sources name (patches, install scripts), as (name, text).
+pub fn files(base: &str) -> Result<Vec<(String, String)>> {
+    let get = |file: &str| -> Result<String> {
+        let url = format!("https://aur.archlinux.org/cgit/aur.git/plain/{file}?h={base}");
+        crate::fetch::http(&url).call().with_context(|| format!("fetching {file} from the AUR"))?.into_string().with_context(|| format!("reading {file} from the AUR"))
+    };
+    let pkgbuild = get("PKGBUILD")?;
+    let srcinfo = get(".SRCINFO").unwrap_or_default();
+    let mut out = vec![("PKGBUILD".to_string(), pkgbuild)];
+    for name in local_sources(&srcinfo) {
+        if let Ok(t) = get(&name) {
+            out.push((name, t));
+        }
+    }
+    out.push((".SRCINFO".into(), srcinfo));
+    Ok(out)
+}
+
+/// The sources (and install scripts) in a .SRCINFO that are files beside the PKGBUILD, not downloads.
+fn local_sources(srcinfo: &str) -> Vec<String> {
+    let mut names = vec![];
+    for l in srcinfo.lines() {
+        let Some((k, v)) = l.trim().split_once(" = ") else { continue };
+        let name = match k {
+            "install" | "changelog" => v,
+            _ if k == "source" || k.starts_with("source_") => {
+                let (name, from) = v.split_once("::").unwrap_or((v, v));
+                if from.contains("://") || from.contains('+') {
+                    continue;
+                }
+                name
+            }
+            _ => continue,
+        };
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn local_sources_skip_downloads() {
+        let s = "pkgbase = x\n\tinstall = x.install\n\tsource = https://e.org/x-1.tar.gz\n\tsource = fix.patch\n\tsource = x::git+https://e.org/x\n\tsource_x86_64 = y.conf\n\tsource = fix.patch\n";
+        assert_eq!(super::local_sources(s), ["x.install", "fix.patch", "y.conf"]);
+    }
+}
