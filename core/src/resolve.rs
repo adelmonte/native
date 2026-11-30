@@ -217,7 +217,7 @@ pub fn update_with(installed: &[Package], repo: &[SyncPkg], hold: &[String], dow
             std::cmp::Ordering::Equal if sp.pkg.build_date != 0 && sp.pkg.build_date != p.build_date => Why::Rebuild,
             std::cmp::Ordering::Less if downgrade => Why::Upgrade,
             std::cmp::Ordering::Less => {
-                plan.notes.push(format!("{}: yours ({}) is newer than {} ({}); `update --downgrade` follows it", p.name, p.version, sp.repo, sp.pkg.version));
+                plan.notes.push(format!("{}: you have {}, newer than {} has ({}); `update --downgrade` would go back to that", p.name, p.version, sp.repo, sp.pkg.version));
                 continue;
             }
             _ => continue,
@@ -646,7 +646,7 @@ mod tests {
         let repo = vec![sp(pkg("a", "1-1", &[]))];
         let plan = update(&installed, &repo, &[]).unwrap();
         assert!(plan.install.is_empty());
-        assert!(plan.notes.iter().any(|n| n.contains("a: yours (2-1) is newer than forge (1-1)")), "{:?}", plan.notes);
+        assert!(plan.notes.iter().any(|n| n.contains("a: you have 2-1, newer than forge has (1-1)")), "{:?}", plan.notes);
         let plan = update_with(&installed, &repo, &[], true).unwrap();
         assert_eq!(names(&plan), ["a"]);
     }
