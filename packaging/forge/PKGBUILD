@@ -8,7 +8,7 @@ pkgrel=5
 pkgdesc="Package manager for packages built by forge: notes, history, undo, no .pacnew"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
-depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg')
+depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewrap' 'xdg-dbus-proxy')
 makedepends=('cargo')
 options=('!lto')
 source=("native-$pkgver.tar.gz")
@@ -35,6 +35,7 @@ package_native() {
     install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native" "$pkgdir/usr/bin/native"
     install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
+    install -Dm644 -t "$pkgdir/usr/share/native/apps" apps/*.toml
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native/LICENSE"
 }
 
