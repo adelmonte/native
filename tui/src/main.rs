@@ -153,6 +153,8 @@ struct Data {
     /// `repo` is the newest lists, which `native refresh` may have moved past these.
     installable: HashMap<String, String>,
     checked: Option<std::time::SystemTime>,
+    /// Installed packages no repo has: nothing updates them.
+    foreign: BTreeSet<String>,
     /// AUR packages no repo has, by name.
     aur: BTreeMap<String, native_core::aur::AurPkg>,
 }
@@ -197,7 +199,9 @@ impl Data {
             }
         }
         aur.retain(|name, _| !winner.contains_key(name));
+        let foreign = installed.iter().filter(|p| !winner.contains_key(&p.name)).map(|p| p.name.clone()).collect();
         Ok(Data {
+            foreign,
             aur,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
@@ -380,6 +384,15 @@ impl App {
                     installed: true,
                     desc: have.get(n.as_str()).map(|p| p.description.clone()).unwrap_or_default(),
                 })
+                // As yay listed them: what no repo has, so nothing here updates.
+                .chain(data.foreign.iter().filter_map(|n| have.get(n.as_str())).map(|p| Row {
+                    name: p.name.clone(),
+                    version: p.version.clone(),
+                    extra: "not in any repo".into(),
+                    extra_color: YELLOW,
+                    installed: true,
+                    desc: p.description.clone(),
+                }))
                 .collect(),
             View::Downgrade => data
                 .older
@@ -653,6 +666,9 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             lines.push(kv_line("status", vec![Span::styled("● installed", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)), Span::styled(if p.explicit { "  explicitly" } else { "  as a dependency" }, Style::new().fg(DIM))]));
             if let Some(n) = data.notes.get(&p.name) {
                 lines.push(kv_line("note", vec![Span::styled(n.clone(), Style::new().fg(GREEN))]));
+            }
+            if data.foreign.contains(&p.name) {
+                lines.push(kv_line("repo", vec![Span::styled("none", Style::new().fg(YELLOW)), Span::styled("  nothing updates it; on forge it would be", Style::new().fg(DIM))]));
             }
             if let Some(s) = sp
                 && s.pkg.version != p.version
