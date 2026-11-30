@@ -254,37 +254,41 @@ fn read_each(dbs: &[&(&str, PathBuf, bool)]) -> std::collections::HashMap<PathBu
     })
 }
 
-fn gather(dbs: &Dbs, read: &mut std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>>, last_use: impl Fn(&Path) -> bool) -> Result<Vec<SyncPkg>> {
+fn gather(dbs: &Dbs, read: &mut std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>>) -> Result<Vec<SyncPkg>> {
     let mut all = vec![];
     for (_, db, _) in dbs {
-        if last_use(db) {
-            all.extend(read.remove(db).context("a repo database went unread")??);
-        } else {
-            match read.get(db).context("a repo database went unread")? {
-                Ok(p) => all.extend(p.iter().cloned()),
-                Err(e) => bail!("{e:#}"),
-            }
-        }
+        all.extend(read.remove(db).context("a repo database went unread")??);
     }
     Ok(all)
 }
 
 fn read_dbs(dbs: &Dbs) -> Result<Vec<SyncPkg>> {
     let mut read = read_each(&dbs.iter().collect::<Vec<_>>());
-    gather(dbs, &mut read, |_| true)
+    gather(dbs, &mut read)
 }
 
-/// `newest` and `cached` together, reading a database both would read only once.
-pub fn newest_and_cached(cfg: &Config, root: &Path) -> (Result<(Vec<SyncPkg>, bool)>, Result<Vec<SyncPkg>>) {
+/// `newest`, and the version each name installs as now (the first in the
+/// lists `cached` reads), reading a database both use only once.
+pub fn newest_and_installable(cfg: &Config, root: &Path) -> (Result<(Vec<SyncPkg>, bool)>, Result<std::collections::HashMap<String, String>>) {
     let (newest, cached) = (newest_dbs(cfg, root), cached_dbs(cfg, root));
     let both: Vec<_> = newest.iter().flat_map(|(d, _)| d).chain(cached.iter().flatten()).collect();
     let mut read = read_each(&both);
-    let cached = cached.and_then(|dbs| {
-        let used_later = |db: &Path| newest.as_ref().is_ok_and(|(n, _)| n.iter().any(|(_, d, _)| d == db));
-        gather(&dbs, &mut read, |db| !used_later(db))
+    let installable = cached.and_then(|dbs| {
+        let mut versions = std::collections::HashMap::new();
+        for (_, db, _) in &dbs {
+            match read.get(db).context("a repo database went unread")? {
+                Ok(pkgs) => {
+                    for sp in pkgs {
+                        versions.entry(sp.pkg.name.clone()).or_insert_with(|| sp.pkg.version.clone());
+                    }
+                }
+                Err(e) => bail!("{e:#}"),
+            }
+        }
+        Ok(versions)
     });
-    let newest = newest.and_then(|(dbs, newer)| Ok((gather(&dbs, &mut read, |_| true)?, newer)));
-    (newest, cached)
+    let newest = newest.and_then(|(dbs, newer)| Ok((gather(&dbs, &mut read)?, newer)));
+    (newest, installable)
 }
 
 fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {

@@ -154,7 +154,7 @@ struct Data {
     installable: HashMap<String, String>,
     checked: Option<std::time::SystemTime>,
     /// AUR packages no repo has, by name.
-    aur: HashMap<String, native_core::aur::AurPkg>,
+    aur: BTreeMap<String, native_core::aur::AurPkg>,
 }
 
 impl Data {
@@ -162,20 +162,16 @@ impl Data {
         let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let ((repo, cached), index, cache, aur) = std::thread::scope(|s| {
+        let ((repo, installable), index, cache, mut aur) = std::thread::scope(|s| {
             let repos = s.spawn(|| {
-                let (newest, cached) = native_core::fetch::newest_and_cached(&cfg, &cli.root);
-                (newest.map(|(r, _)| r).unwrap_or_default(), cached.unwrap_or_default())
+                let (newest, installable) = native_core::fetch::newest_and_installable(&cfg, &cli.root);
+                (newest.map(|(r, _)| r).unwrap_or_default(), installable.unwrap_or_default())
             });
             let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
             let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
-            let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root) } else { vec![] });
+            let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().map(|a| (a.name.clone(), a)).collect() } else { BTreeMap::new() });
             (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default())
         });
-        let mut installable = HashMap::new();
-        for sp in cached {
-            installable.entry(sp.pkg.name.clone()).or_insert(sp.pkg.version);
-        }
         let mut winner = HashMap::new();
         for (i, sp) in repo.iter().enumerate() {
             winner.entry(sp.pkg.name.clone()).or_insert(i);
@@ -200,7 +196,7 @@ impl Data {
                 v.dedup();
             }
         }
-        let aur = aur.into_iter().filter(|a| !winner.contains_key(&a.name)).map(|a| (a.name.clone(), a)).collect();
+        aur.retain(|name, _| !winner.contains_key(name));
         Ok(Data {
             aur,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
@@ -333,16 +329,32 @@ impl App {
                     })
                     .collect();
                 // The AUR last, as SPM had it.
-                let mut aur: Vec<&native_core::aur::AurPkg> = data.aur.values().collect();
-                aur.sort_by(|a, b| a.name.cmp(&b.name));
-                rows.extend(aur.into_iter().map(|a| Row {
-                    name: a.name.clone(),
-                    version: a.version.clone(),
-                    extra: "aur".into(),
-                    extra_color: PURPLE,
-                    installed: have.contains_key(a.name.as_str()),
-                    desc: a.description.clone(),
-                }));
+                // There are a lot of them: made side by side.
+                let aur: Vec<&native_core::aur::AurPkg> = data.aur.values().collect();
+                let chunk = aur.len().div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
+                std::thread::scope(|s| {
+                    let have = &have;
+                    let parts: Vec<_> = aur
+                        .chunks(chunk)
+                        .map(|part| {
+                            s.spawn(move || {
+                                part.iter()
+                                    .map(|a| Row {
+                                        name: a.name.clone(),
+                                        version: a.version.clone(),
+                                        extra: "aur".into(),
+                                        extra_color: PURPLE,
+                                        installed: have.contains_key(a.name.as_str()),
+                                        desc: a.description.clone(),
+                                    })
+                                    .collect::<Vec<Row>>()
+                            })
+                        })
+                        .collect();
+                    for p in parts {
+                        rows.extend(p.join().unwrap_or_default());
+                    }
+                });
                 rows
             }
             View::Remove => data
@@ -1115,6 +1127,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             let line: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
             println!("{}", line.trim_end());
         }
+        std::mem::forget((app, data));
         return Ok(());
     }
     let mut term = enter();
@@ -1280,6 +1293,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         }
     })();
     leave();
+    // Freeing every row and package takes longer than exiting does.
+    std::mem::forget((app, data));
     result
 }
 

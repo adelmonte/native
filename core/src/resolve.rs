@@ -362,6 +362,26 @@ fn world<'a>(ctx: &Ctx<'a>, plan: &'a Plan) -> Vec<&'a Package> {
         .collect()
 }
 
+/// The world by every name a package answers to (its own and what it
+/// provides), keeping the world's order: the only packages that can satisfy
+/// a dependency on that name.
+fn by_name<'a>(w: &[&'a Package]) -> std::collections::HashMap<&'a str, Vec<&'a Package>> {
+    let mut by: std::collections::HashMap<&'a str, Vec<&'a Package>> = std::collections::HashMap::new();
+    for &p in w {
+        for n in std::iter::once(p.name.as_str()).chain(p.provides.iter().map(|x| parse_dep(x).name)) {
+            let v = by.entry(n).or_default();
+            if !v.last().is_some_and(|q| std::ptr::eq(*q, p)) {
+                v.push(p);
+            }
+        }
+    }
+    by
+}
+
+fn candidates<'a, 'b>(by: &'b std::collections::HashMap<&'a str, Vec<&'a Package>>, name: &str) -> &'b [&'a Package] {
+    by.get(name).map(|v| v.as_slice()).unwrap_or(&[])
+}
+
 /// Add missing dependencies and conflict removals until the plan is complete,
 /// then check it and put the installs in order.
 fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
@@ -370,10 +390,11 @@ fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
         let mut drop: Vec<Remove> = vec![];
         {
             let w = world(ctx, &plan);
+            let by = by_name(&w);
             for i in &plan.install {
                 for dep in &i.sp.pkg.depends {
                     let Some(d) = effective(dep) else { continue };
-                    if w.iter().any(|p| d.satisfied_by(p)) || add.iter().any(|a| d.satisfied_by(&a.sp.pkg)) {
+                    if candidates(&by, d.name).iter().any(|p| d.satisfied_by(p)) || add.iter().any(|a| d.satisfied_by(&a.sp.pkg)) {
                         continue;
                     }
                     let Some(sp) = ctx.provider(dep)? else { bail!("{} needs {dep}, which no repo has", i.sp.pkg.name) };
@@ -422,17 +443,18 @@ fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
 /// Every package left after the plan has its dependencies, and no two conflict.
 fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
     let w = world(ctx, plan);
+    let by = by_name(&w);
     let mut problems = vec![];
     for p in &w {
         for dep in &p.depends {
             let Some(d) = effective(dep) else { continue };
-            if !w.iter().any(|q| d.satisfied_by(q)) {
+            if !candidates(&by, d.name).iter().any(|q| d.satisfied_by(q)) {
                 problems.push(format!("{} needs {dep}", p.name));
             }
         }
         for c in &p.conflicts {
             let d = parse_dep(c);
-            if let Some(q) = w.iter().find(|q| q.name != p.name && d.satisfied_by(q)) {
+            if let Some(q) = candidates(&by, d.name).iter().find(|q| q.name != p.name && d.satisfied_by(q)) {
                 problems.push(format!("{} conflicts with {}", p.name, q.name));
             }
         }
