@@ -941,6 +941,7 @@ fn header_stats(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Packag
         packages: installed.len(),
         explicit: installed.iter().filter(|p| p.explicit).count(),
         orphans: Graph::new(installed).orphans().len(),
+        apps: if root == Path::new("/") { apps::list().len() } else { 0 },
         cache,
         repos,
         updates: None,
