@@ -173,6 +173,9 @@ enum Cmd {
         /// Only packages no repo has (nothing will update them)
         #[arg(long)]
         foreign: bool,
+        /// Only packages `prebuilt` in native.toml keeps as the distro's binaries
+        #[arg(long)]
+        prebuilt: bool,
         /// What `update` would change, as `name old new` (from the latest refresh, no root needed)
         #[arg(short, long)]
         upgradable: bool,
@@ -434,11 +437,13 @@ fn run(mut cli: Cli) -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Apps { packages } => {
+            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             for name in apps::list() {
                 let db = Db::open(&apps::db_path(&name))?;
                 let pkgs = db.packages()?;
                 if packages {
-                    for p in &pkgs {
+                    // What forge keeps building for the apps: not what stays prebuilt.
+                    for p in pkgs.iter().filter(|p| !cfg.is_prebuilt(&p.name)) {
                         println!("{}", p.name);
                     }
                     continue;
@@ -760,7 +765,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, .. } => {
+        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, prebuilt, .. } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let in_repos: std::collections::HashSet<String> = if foreign {
@@ -769,6 +774,7 @@ fn run(mut cli: Cli) -> Result<()> {
             } else {
                 Default::default()
             };
+            let cfg = if prebuilt { Some(Config::load(&in_root(&cli.root, &cli.config))?) } else { None };
             let notes = db.notes()?;
             let g = Graph::new(&pkgs);
             let orphan_set: Vec<&str> = if orphans { g.orphans() } else { vec![] };
@@ -780,6 +786,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     && (!noted || note.is_some())
                     && (!unnoted || note.is_none())
                     && (!foreign || !in_repos.contains(&p.name))
+                    && cfg.as_ref().is_none_or(|c| c.is_prebuilt(&p.name))
             });
             Ok(())
         }
@@ -1115,16 +1122,21 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
             plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
             Ok(plan)
         });
+        // Nothing went in (an error, or the answer was no): no empty root left behind.
+        let empty = || Db::open(&apps::db_path(name)).and_then(|d| d.packages()).is_ok_and(|p| p.is_empty());
         let done = match done {
             Ok(d) => d,
             Err(e) => {
-                // Nothing went in: no empty root left behind.
-                if Db::open(&apps::db_path(name)).and_then(|d| d.packages()).is_ok_and(|p| p.is_empty()) {
+                if empty() {
                     let _ = std::fs::remove_dir_all(apps::root(name));
                 }
                 return Err(e);
             }
         };
+        if !tx.dry_run && empty() {
+            let _ = std::fs::remove_dir_all(apps::root(name));
+            continue;
+        }
         if tx.dry_run {
             continue;
         }

@@ -209,7 +209,7 @@ pub fn last_checked(cfg: &Config, root: &Path) -> Option<std::time::SystemTime> 
 /// whether any preview copy was newer: what's out there now, for looking.
 pub fn newest(cfg: &Config, root: &Path) -> Result<(Vec<SyncPkg>, bool)> {
     let (dbs, newer) = newest_dbs(cfg, root)?;
-    Ok((read_dbs(&dbs)?, newer))
+    Ok((prebuilt_first(cfg, read_dbs(&dbs)?), newer))
 }
 
 type Dbs<'a> = Vec<(&'a str, PathBuf, bool)>;
@@ -290,19 +290,28 @@ pub fn newest_and_installable(cfg: &Config, root: &Path) -> (Result<(Vec<SyncPkg
     let mut read = read_each(&both);
     let installable = cached.and_then(|dbs| {
         let mut versions = std::collections::HashMap::new();
+        // A prebuilt name's forge build counts only where no distro has it.
+        let mut later = vec![];
         for (_, db, _) in &dbs {
             match read.get(db).context("a repo database went unread")? {
                 Ok(pkgs) => {
                     for sp in pkgs {
+                        if cfg.is_prebuilt(&sp.pkg.name) && !cfg.is_upstream(&sp.repo) {
+                            later.push(sp);
+                            continue;
+                        }
                         versions.entry(sp.pkg.name.clone()).or_insert_with(|| sp.pkg.version.clone());
                     }
                 }
                 Err(e) => bail!("{e:#}"),
             }
         }
+        for sp in later {
+            versions.entry(sp.pkg.name.clone()).or_insert_with(|| sp.pkg.version.clone());
+        }
         Ok(versions)
     });
-    let newest = newest.and_then(|(dbs, newer)| Ok((gather(&dbs, &mut read)?, newer)));
+    let newest = newest.and_then(|(dbs, newer)| Ok((prebuilt_first(cfg, gather(&dbs, &mut read)?), newer)));
     (newest, installable)
 }
 
@@ -382,7 +391,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         all.extend(pkgs);
     }
     std::fs::write(dir.join(".checked"), b"")?;
-    Ok((all, report))
+    Ok((prebuilt_first(cfg, all), report))
 }
 
 /// An upstream repo's servers from its mirrorlist, in order.
@@ -396,7 +405,19 @@ pub fn mirrors(root: &Path, u: &Upstream) -> Vec<String> {
 }
 
 pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
-    read_dbs(&cached_dbs(cfg, root)?)
+    Ok(prebuilt_first(cfg, read_dbs(&cached_dbs(cfg, root)?)?))
+}
+
+/// Names in `prebuilt` install from the distro: other repos' builds of them
+/// are left out wherever an upstream repo has the name.
+fn prebuilt_first(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
+    if cfg.prebuilt.is_empty() {
+        return all;
+    }
+    let distro: std::collections::HashSet<String> =
+        all.iter().filter(|sp| cfg.is_upstream(&sp.repo) && cfg.is_prebuilt(&sp.pkg.name)).map(|sp| sp.pkg.name.clone()).collect();
+    all.retain(|sp| cfg.is_upstream(&sp.repo) || !distro.contains(&sp.pkg.name));
+    all
 }
 
 pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {

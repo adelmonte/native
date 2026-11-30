@@ -59,6 +59,10 @@ pub struct Config {
     /// Paths that stay yours once they exist: never replaced by an upgrade.
     /// The package's version goes to /usr/share/defaults.
     pub keep: Vec<String>,
+    /// Packages that stay the distro's binaries (patterns, as in `skip`): an
+    /// upstream repo's copy wins over forge's, and forge is never told you
+    /// have them, so it doesn't adopt or build them.
+    pub prebuilt: Vec<String>,
     /// Packages downloaded at once.
     pub downloads: usize,
     /// Show the AUR's packages in the browser (forge builds one before it's installed).
@@ -85,6 +89,7 @@ impl Default for Config {
             protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
             skip: vec![],
             keep: vec![],
+            prebuilt: vec![],
             downloads: 8,
             aur: true,
         }
@@ -92,6 +97,10 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn is_prebuilt(&self, name: &str) -> bool {
+        !self.prebuilt.is_empty() && crate::hooks::patterns_match(&self.prebuilt, name)
+    }
+
     pub fn is_upstream(&self, repo: &str) -> bool {
         self.upstream.iter().any(|u| u.name == repo)
     }
