@@ -21,6 +21,18 @@ enum Kind {
     Plain,
 }
 
+/// The list's sections, in the order shown.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Recipe,
+    Patches,
+    Forge,
+    /// The origin's bookkeeping: hidden until asked for.
+    Origin,
+}
+
+const GROUPS: [Group; 4] = [Group::Recipe, Group::Patches, Group::Forge, Group::Origin];
+
 enum Body {
     Text(String),
     Binary(u64),
@@ -31,7 +43,9 @@ enum Body {
 }
 
 struct Entry {
-    name: String,
+    /// What the list calls it.
+    label: String,
+    group: Group,
     kind: Kind,
     body: Body,
     /// A line shown above the text, about it.
@@ -44,17 +58,28 @@ enum Msg {
     OriginDiff(Result<String, String>),
 }
 
+/// What a row of the list is, for the mouse.
+#[derive(Clone, Copy)]
+enum Row {
+    Entry(usize),
+    Toggle,
+    Nothing,
+}
+
 pub struct Source {
     pkg: String,
     /// The tree's name for it, once forge answered.
     base: String,
-    head: Vec<Span<'static>>,
+    /// Where the recipe comes from: artix, arch, the AUR…
+    origin: String,
+    head: Vec<Line<'static>>,
+    /// In the order shown.
     entries: Vec<Entry>,
     sel: usize,
+    show_origin: bool,
     scroll: u16,
     /// Scroll to the end at the next frame (a log's end is what matters).
     to_end: bool,
-    list_offset: usize,
     hscroll: u16,
     wrap: bool,
     /// The search being typed, when the prompt is open.
@@ -67,6 +92,8 @@ pub struct Source {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     waiting: usize,
+    rows: Vec<Row>,
+    list_offset: usize,
     list_area: Rect,
     body_area: Rect,
 }
@@ -87,22 +114,22 @@ fn kind_of(name: &str) -> Kind {
 /// The origin's bookkeeping, not part of the recipe: .SRCINFO (which only
 /// repeats the PKGBUILD), licences of the packaging, CI files, signing keys.
 fn bookkeeping(name: &str) -> bool {
-    matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md" | ".nvchecker.toml")
-        || ["LICENSES/", ".artixlinux/", "keys/", ".SRCINFO"].iter().any(|p| name.starts_with(p))
+    matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md") || ["LICENSES/", ".artixlinux/", "keys/"].iter().any(|p| name.starts_with(p))
 }
 
-/// PKGBUILD, ORIGIN, forge's own trim, patches, the other files, bookkeeping last.
-fn rank(name: &str) -> (u8, String) {
+/// A tree file as the list shows it: its section, place in it, name and what it is.
+fn entry_for(name: &str, origin: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let lower = name.to_lowercase();
-    let r = match name {
-        "PKGBUILD" => 0,
-        "ORIGIN" => 1,
-        "forge-trim.patch" => 2,
-        _ if bookkeeping(name) => 5,
-        _ if lower.ends_with(".patch") || lower.ends_with(".diff") => 3,
-        _ => 4,
-    };
-    (r, lower)
+    let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
+    match name {
+        "PKGBUILD" => (0, e(Group::Recipe, name, None)),
+        "ORIGIN" => (0, e(Group::Forge, "build settings", Some("ORIGIN: where the recipe comes from and how forge builds it".into()))),
+        "forge-trim.patch" => (1, e(Group::Forge, "forge's trim", Some(format!("forge-trim.patch: what forge cuts from {origin}'s recipe, and why")))),
+        ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where forge looks for new releases".into()))),
+        _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
+        _ if lower.ends_with(".patch") || lower.ends_with(".diff") => (0, e(Group::Patches, name, None)),
+        _ => (1, e(Group::Recipe, name, None)),
+    }
 }
 
 /// The last line of forge's complaint, without the "Error: " it starts with.
@@ -120,6 +147,25 @@ fn forge(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn policy_words(p: &str) -> String {
+    match p {
+        "auto" => "updates by itself".into(),
+        "hold-majors" => "major versions wait".into(),
+        "manual" => "updated by hand".into(),
+        "upstream" => "follows upstream releases".into(),
+        "origin" => "follows its origin".into(),
+        _ => format!("policy {p}"),
+    }
+}
+
+fn change_words(c: &str) -> String {
+    match c {
+        "trim" => "trimmed by forge".into(),
+        "rust-target" => "rust target fix".into(),
+        _ => format!("changed by forge: {c}"),
+    }
+}
+
 impl Source {
     /// Start loading `pkg`'s files: from the AUR when `aur` (its package base) is
     /// given, else from forge's tree; `missing` is said when the tree doesn't have it.
@@ -127,36 +173,36 @@ impl Source {
         let (tx, rx) = channel();
         let t = tx.clone();
         let name = pkg.to_string();
-        let head;
-        match aur {
+        let title = Line::from(Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
+        let (head, origin) = match aur {
             Some(base) => {
-                head = vec![
-                    Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
-                    Span::styled("  AUR", Style::new().fg(PURPLE)),
-                    Span::styled(if base != pkg { format!(" ({base})") } else { String::new() }, Style::new().fg(DIM)),
-                    Span::styled("  not in forge yet: what forge would build", Style::new().fg(DIM)),
-                ];
+                let mut facts = vec![Span::styled("recipe from the AUR", Style::new().fg(PURPLE)), Span::styled("  ·  not in forge yet: this is what forge would build", Style::new().fg(DIM))];
+                if base != pkg {
+                    facts.insert(0, Span::styled(format!("part of {base}  ·  "), Style::new().fg(DIM)));
+                }
                 std::thread::spawn(move || {
                     let _ = t.send(Msg::Aur(native_core::aur::files(&base).map_err(|e| format!("{e:#}"))));
                 });
+                (vec![title, Line::from(facts)], "the AUR".to_string())
             }
             None => {
-                head = vec![Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD))];
                 std::thread::spawn(move || {
                     let r = forge(&["show", &name, "--json"]).and_then(|s| serde_json::from_str(&s).map_err(|e| format!("forge answered something else: {e}")));
                     let _ = t.send(Msg::Forge(r));
                 });
+                (vec![title], String::new())
             }
-        }
+        };
         Source {
             pkg: pkg.to_string(),
             base: pkg.to_string(),
+            origin,
             head,
             entries: vec![],
             sel: 0,
+            show_origin: false,
             scroll: 0,
             to_end: false,
-            list_offset: 0,
             hscroll: 0,
             wrap: false,
             typing: None,
@@ -166,6 +212,8 @@ impl Source {
             tx,
             rx,
             waiting: 1,
+            rows: vec![],
+            list_offset: 0,
             list_area: Rect::default(),
             body_area: Rect::default(),
         }
@@ -186,12 +234,14 @@ impl Source {
                     self.msg = Some(if e.contains("is not in the tree") { (self.missing.clone(), YELLOW) } else { (e, RED) });
                 }
                 Msg::Aur(Ok(files)) => {
-                    self.entries = files.into_iter().map(|(name, text)| Entry { kind: kind_of(&name), name, body: Body::Text(text), about: None }).collect();
+                    let mut es: Vec<(u8, Entry)> = files.into_iter().map(|(name, text)| entry_for(&name, "the AUR", kind_of(&name), Body::Text(text))).collect();
+                    es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
+                    self.entries = es.into_iter().map(|(_, e)| e).collect();
                     self.msg = None;
                 }
                 Msg::Aur(Err(e)) => self.msg = Some((e, RED)),
                 Msg::OriginDiff(r) => {
-                    if let Some(e) = self.entries.iter_mut().find(|e| e.name == "origin changes") {
+                    if let Some(e) = self.entries.iter_mut().find(|e| e.kind == Kind::Diff && matches!(e.body, Body::Loading)) {
                         e.body = match r {
                             Ok(t) => Body::Text(t),
                             Err(m) => Body::Failed(m),
@@ -203,7 +253,7 @@ impl Source {
         self.fetch_later();
     }
 
-    /// Wait for the first answer (for rendering one frame as text).
+    /// Wait for what's on its way (for rendering one frame as text).
     pub fn settle(&mut self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while self.waiting() && std::time::Instant::now() < deadline {
@@ -217,85 +267,86 @@ impl Source {
         self.base = s(&v["base"]);
         let o = &v["origin"];
         let st = &v["state"];
-        let mut head = vec![
+        let source = s(&o["source"]);
+        self.origin = source.clone();
+        let mut title = vec![
             Span::styled(self.pkg.clone(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
-            Span::raw(" "),
+            Span::raw("  "),
             Span::styled(s(&v["version"]), Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
         ];
         if self.base != self.pkg {
-            head.push(Span::styled(format!(" ({})", self.base), Style::new().fg(DIM)));
+            title.push(Span::styled(format!("  part of {}", self.base), Style::new().fg(DIM)));
         }
-        let mut facts: Vec<(String, Color)> = vec![(format!("from {}", s(&o["source"])), FROST), (format!("policy {}", s(&o["policy"])), SNOW)];
+        let mut facts: Vec<(String, Color)> = vec![(if source == "local" { "your own recipe".into() } else { format!("recipe from {source}") }, FROST), (policy_words(&s(&o["policy"])), SNOW)];
         if let Some(m) = o["march"].as_str() {
-            facts.push((format!("march {m}"), SNOW));
+            facts.push((format!("built for {m}"), SNOW));
         }
         if o["lto"] == Value::Bool(false) {
-            facts.push(("no lto".into(), YELLOW));
+            facts.push(("no LTO".into(), YELLOW));
         }
         if o["rust_cpu"] == Value::Bool(false) {
-            facts.push(("no rust target-cpu".into(), YELLOW));
+            facts.push(("no Rust target-cpu".into(), YELLOW));
         }
         if o["stock_flags"] == Value::Bool(true) {
-            facts.push(("stock flags".into(), YELLOW));
+            facts.push(("distro's own flags".into(), YELLOW));
         }
         if let Some(j) = o["jobs"].as_u64() {
             facts.push((format!("{j} jobs"), SNOW));
         }
         if o["prereleases"] == Value::Bool(true) {
-            facts.push(("prereleases".into(), SNOW));
+            facts.push(("takes pre-releases".into(), SNOW));
         }
-        if let Some(c) = o["local_changes"].as_array().filter(|c| !c.is_empty()) {
-            facts.push((format!("changes: {}", c.iter().map(s).collect::<Vec<_>>().join(", ")), PURPLE));
+        for c in o["local_changes"].as_array().into_iter().flatten() {
+            facts.push((change_words(&s(c)), PURPLE));
         }
         match st["built"].as_str() {
-            Some(b) => facts.push((format!("published {b}"), GREEN)),
-            None => facts.push(("not published".into(), YELLOW)),
+            Some(b) if b == s(&v["version"]) => facts.push(("published".into(), GREEN)),
+            Some(b) => facts.push((format!("{b} published"), YELLOW)),
+            None => facts.push(("not published yet".into(), YELLOW)),
         }
-        if !st["build_failed"].is_null() {
-            facts.push(("last build failed".into(), RED));
-        }
-        if !st["bump_failed"].is_null() {
-            facts.push(("last bump failed".into(), RED));
+        for (key, what) in [("build_failed", "last build failed"), ("bump_failed", "last update failed"), ("follow_conflict", "origin's change didn't merge")] {
+            if !st[key].is_null() {
+                facts.push((what.into(), RED));
+            }
         }
         if !st["held_major"].is_null() {
-            facts.push(("major release held".into(), YELLOW));
+            facts.push(("a major release waits".into(), YELLOW));
         }
-        if !st["follow_conflict"].is_null() {
-            facts.push(("origin change didn't merge".into(), RED));
+        let mut line = vec![];
+        for (i, (t, c)) in facts.into_iter().enumerate() {
+            if i > 0 {
+                line.push(Span::styled("  ·  ", Style::new().fg(BORDER)));
+            }
+            line.push(Span::styled(t, Style::new().fg(c)));
         }
-        for (t, c) in facts {
-            head.push(Span::styled("  ·  ", Style::new().fg(BORDER)));
-            head.push(Span::styled(t, Style::new().fg(c)));
-        }
-        self.head = head;
-        let mut files: Vec<&Value> = v["files"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
-        files.sort_by_key(|f| rank(f["name"].as_str().unwrap_or_default()));
-        self.entries = files
+        self.head = vec![Line::from(title), Line::from(line)];
+
+        let mut es: Vec<(u8, Entry)> = v["files"]
+            .as_array()
             .into_iter()
+            .flatten()
             .map(|f| {
                 let name = s(&f["name"]);
                 let body = match f["text"].as_str() {
                     Some(t) => Body::Text(t.to_string()),
                     None => Body::Binary(f["size"].as_u64().unwrap_or(0)),
                 };
-                Entry { kind: kind_of(&name), name, body, about: None }
+                entry_for(&name, &source, kind_of(&name), body)
             })
             .collect();
-        // forge's own entries after the recipe, before the bookkeeping.
-        let mut rest = self.entries.split_off(self.entries.iter().position(|e| bookkeeping(&e.name)).unwrap_or(self.entries.len()));
-        let source = s(&o["source"]);
         if source != "local" && !source.is_empty() {
-            self.entries.push(Entry { name: "origin changes".into(), kind: Kind::Diff, body: Body::Later, about: Some(format!("what {source} changed in its recipe since forge last took it")) });
+            es.push((3, Entry { label: format!("{source}'s new changes"), group: Group::Forge, kind: Kind::Diff, body: Body::Later, about: Some(format!("what {source} changed in its recipe since forge last took it in")) }));
         }
         if let Some(log) = v["log"].as_object() {
             let tail = log.get("tail").and_then(|t| t.as_str()).unwrap_or_default().to_string();
             let total = log.get("lines").and_then(|n| n.as_u64()).unwrap_or(0);
             let shown = tail.lines().count() as u64;
             let when = log.get("name").and_then(|n| n.as_str()).unwrap_or_default().trim_end_matches(".log").to_string();
-            let about = if shown < total { format!("{when} (UTC): the last {shown} of {total} lines") } else { format!("{when} (UTC)") };
-            self.entries.push(Entry { name: "build log".into(), kind: Kind::Log, body: Body::Text(tail), about: Some(about) });
+            let about = if shown < total { format!("built {when} (UTC): the last {shown} of {total} lines") } else { format!("built {when} (UTC)") };
+            es.push((4, Entry { label: "last build log".into(), group: Group::Forge, kind: Kind::Log, body: Body::Text(tail), about: Some(about) }));
         }
-        self.entries.append(&mut rest);
+        es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
+        self.entries = es.into_iter().map(|(_, e)| e).collect();
         self.msg = None;
     }
 
@@ -309,15 +360,13 @@ impl Source {
         self.waiting += 1;
         let (t, base) = (self.tx.clone(), self.base.clone());
         std::thread::spawn(move || {
-            let r = forge(&["origin-diff", &base]).map(|out| {
-                // forge's first line names the commits; the diff follows.
-                match out.split_once('\n') {
-                    Some((first, rest)) if !rest.trim().is_empty() => format!("{first}\n{rest}"),
-                    _ => out,
-                }
-            });
-            let _ = t.send(Msg::OriginDiff(r));
+            let _ = t.send(Msg::OriginDiff(forge(&["origin-diff", &base])));
         });
+    }
+
+    /// The entries the list shows, in order.
+    fn visible(&self) -> Vec<usize> {
+        (0..self.entries.len()).filter(|&i| self.show_origin || self.entries[i].group != Group::Origin).collect()
     }
 
     fn select(&mut self, i: usize) {
@@ -328,6 +377,34 @@ impl Source {
             self.to_end = self.entries[i].kind == Kind::Log;
             self.fetch_later();
         }
+    }
+
+    /// The file `by` places down (up, when negative) the list.
+    fn step(&mut self, by: isize) {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return;
+        }
+        let at = vis.iter().position(|&i| i == self.sel).unwrap_or(0) as isize;
+        let to = (at + by).clamp(0, vis.len() as isize - 1) as usize;
+        self.select(vis[to]);
+    }
+
+    fn toggle_origin(&mut self) {
+        self.show_origin = !self.show_origin;
+        if !self.show_origin && self.entries.get(self.sel).is_some_and(|e| e.group == Group::Origin) {
+            if let Some(&last) = self.visible().last() {
+                self.select(last);
+            }
+        } else if self.show_origin
+            && let Some(first) = self.entries.iter().position(|e| e.group == Group::Origin)
+        {
+            self.select(first);
+        }
+    }
+
+    fn origin_heading(&self) -> String {
+        if self.origin == "local" { "other files".into() } else { format!("{}'s own files", self.origin) }
     }
 
     fn text(&self) -> Option<&str> {
@@ -370,6 +447,7 @@ impl Source {
     /// A key. True when the viewer closes.
     pub fn key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
         let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let shift = mods.contains(KeyModifiers::SHIFT);
         if let Some(q) = &mut self.typing {
             match code {
                 KeyCode::Esc => self.typing = None,
@@ -387,15 +465,16 @@ impl Source {
             return false;
         }
         let page = self.body_area.height.saturating_sub(3) as i32;
-        let n = self.entries.len();
         match code {
             KeyCode::Esc | KeyCode::Char('q') => return true,
             KeyCode::Char('p') if ctrl => return true,
-            KeyCode::Tab | KeyCode::Char(']') if n > 0 => self.select((self.sel + 1) % n),
-            KeyCode::BackTab | KeyCode::Char('[') if n > 0 => self.select((self.sel + n - 1) % n),
-            KeyCode::Char(c @ '1'..='9') => self.select(c as usize - '1' as usize),
-            KeyCode::Down | KeyCode::Char('j') => self.scroll_by(1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
+            // As the browser: plain arrows move the list, Shift scrolls the text.
+            KeyCode::Down if shift => self.scroll_by(1),
+            KeyCode::Up if shift => self.scroll_by(-1),
+            KeyCode::Down | KeyCode::Tab => self.step(1),
+            KeyCode::Up | KeyCode::BackTab => self.step(-1),
+            KeyCode::Char('j') => self.scroll_by(1),
+            KeyCode::Char('k') => self.scroll_by(-1),
             KeyCode::PageDown | KeyCode::Char(' ') => self.scroll_by(page),
             KeyCode::PageUp => self.scroll_by(-page),
             KeyCode::Char('d') if ctrl => self.scroll_by(page / 2),
@@ -404,6 +483,7 @@ impl Source {
             KeyCode::End | KeyCode::Char('G') => self.scroll_by(i32::MAX / 2),
             KeyCode::Right | KeyCode::Char('l') if !self.wrap => self.hscroll = self.hscroll.saturating_add(8),
             KeyCode::Left | KeyCode::Char('h') if !self.wrap => self.hscroll = self.hscroll.saturating_sub(8),
+            KeyCode::Char('a') => self.toggle_origin(),
             KeyCode::Char('w') => {
                 self.wrap = !self.wrap;
                 self.hscroll = 0;
@@ -421,13 +501,17 @@ impl Source {
         let at = Position::new(m.column, m.row);
         let in_list = self.list_area.contains(at);
         match m.kind {
-            MouseEventKind::ScrollDown if in_list => self.select((self.sel + 1).min(self.entries.len().saturating_sub(1))),
-            MouseEventKind::ScrollUp if in_list => self.select(self.sel.saturating_sub(1)),
+            MouseEventKind::ScrollDown if in_list => self.step(1),
+            MouseEventKind::ScrollUp if in_list => self.step(-1),
             MouseEventKind::ScrollDown => self.scroll_by(3),
             MouseEventKind::ScrollUp => self.scroll_by(-3),
             MouseEventKind::Down(MouseButton::Left) if in_list => {
-                let row = m.row.saturating_sub(self.list_area.y + 1) as usize;
-                self.select(self.list_offset + row);
+                let row = self.list_offset + m.row.saturating_sub(self.list_area.y + 1) as usize;
+                match self.rows.get(row) {
+                    Some(Row::Entry(i)) => self.select(*i),
+                    Some(Row::Toggle) => self.toggle_origin(),
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -436,34 +520,57 @@ impl Source {
     pub fn draw(&mut self, f: &mut ratatui::Frame) {
         let area = f.area();
         f.render_widget(Clear, area);
-        let [head, body, foot] = Layout::vertical([Constraint::Length(2), Constraint::Min(3), Constraint::Length(1)]).areas(area);
-        f.render_widget(Paragraph::new(Line::from([vec![Span::raw(" ")], self.head.clone()].concat())).wrap(Wrap { trim: false }), head);
+        let [head, body, foot] = Layout::vertical([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).areas(area);
+        let pad = |l: &Line<'static>| Line::from([vec![Span::raw(" ")], l.spans.clone()].concat());
+        f.render_widget(Paragraph::new(self.head.iter().map(pad).collect::<Vec<_>>()), head);
         let block = |title: String| Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(title, Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
 
-        let longest = self.entries.iter().filter(|e| !bookkeeping(&e.name)).map(|e| e.name.chars().count()).max().unwrap_or(10);
-        let lw = (longest.max(14) as u16 + 4).min(area.width * 2 / 5);
+        // The list: a heading per section, the origin's bookkeeping folded away.
+        let mut items: Vec<ListItem> = vec![];
+        self.rows.clear();
+        let mut selected = None;
+        for g in GROUPS {
+            let members: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].group == g).collect();
+            if members.is_empty() {
+                continue;
+            }
+            if !items.is_empty() {
+                items.push(ListItem::new(""));
+                self.rows.push(Row::Nothing);
+            }
+            let heading = match g {
+                Group::Recipe => "Recipe".to_string(),
+                Group::Patches => format!("Patches ({})", members.len()),
+                Group::Forge => "forge".to_string(),
+                Group::Origin => format!("{} {} ({}) · a", if self.show_origin { "▾" } else { "▸" }, self.origin_heading(), members.len()),
+            };
+            let hs = if g == Group::Origin { Style::new().fg(DIM) } else { Style::new().fg(FROST).add_modifier(Modifier::BOLD) };
+            items.push(ListItem::new(Line::styled(heading, hs)));
+            self.rows.push(if g == Group::Origin { Row::Toggle } else { Row::Nothing });
+            if g == Group::Origin && !self.show_origin {
+                continue;
+            }
+            for i in members {
+                let e = &self.entries[i];
+                let color = match e.body {
+                    Body::Binary(_) => DIM,
+                    _ if g == Group::Origin => DIM,
+                    _ => SNOW,
+                };
+                if i == self.sel {
+                    selected = Some(items.len());
+                }
+                items.push(ListItem::new(Line::from(vec![Span::raw("  "), Span::styled(e.label.clone(), Style::new().fg(color))])));
+                self.rows.push(Row::Entry(i));
+            }
+        }
+        let longest = self.entries.iter().filter(|e| e.group != Group::Origin).map(|e| e.label.chars().count()).max().unwrap_or(10);
+        let lw = (longest.max(self.origin_heading().chars().count() + 8).max(14) as u16 + 5).min(area.width * 2 / 5);
         let [left, right] = Layout::horizontal([Constraint::Length(lw), Constraint::Min(10)]).areas(body);
         self.list_area = left;
         self.body_area = right;
-        let items: Vec<ListItem> = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let pseudo = matches!(e.name.as_str(), "origin changes" | "build log");
-                let color = match e.body {
-                    Body::Binary(_) => DIM,
-                    _ if pseudo => PURPLE,
-                    _ if e.name == "forge-trim.patch" => YELLOW,
-                    _ if bookkeeping(&e.name) => DIM,
-                    _ => SNOW,
-                };
-                let num = if i < 9 { format!("{} ", i + 1) } else { "  ".into() };
-                ListItem::new(Line::from(vec![Span::styled(num, Style::new().fg(DIM)), Span::styled(e.name.clone(), Style::new().fg(color))]))
-            })
-            .collect();
         let mut st = ListState::default();
-        st.select((!self.entries.is_empty()).then_some(self.sel));
+        st.select(selected);
         f.render_stateful_widget(List::new(items).block(block(" Files ".into())).highlight_style(Style::new().bg(SELECT).add_modifier(Modifier::BOLD)), left, &mut st);
         self.list_offset = st.offset();
         if std::mem::take(&mut self.to_end) {
@@ -480,14 +587,14 @@ impl Source {
                     lines.push(Line::raw(""));
                 }
                 match &e.body {
-                    Body::Text(t) if t.trim().is_empty() => lines.push(Line::styled(if e.name == "origin changes" { "the origin hasn't changed it" } else { "empty" }, Style::new().fg(DIM))),
+                    Body::Text(t) if t.trim().is_empty() => lines.push(Line::styled("empty", Style::new().fg(DIM))),
                     Body::Text(t) => lines.extend(t.lines().map(|l| paint(e.kind, l, &self.found))),
                     Body::Binary(n) => lines.push(Line::styled(format!("not text ({}): not shown", native_core::ui::human(*n)), Style::new().fg(DIM))),
                     Body::Later | Body::Loading => lines.push(Line::styled("asking forge…", Style::new().fg(DIM))),
                     Body::Failed(m) => lines.push(Line::styled(m.clone(), Style::new().fg(RED))),
                 }
                 let count = self.text().map(|t| format!(" · {} lines ", t.lines().count())).unwrap_or_else(|| " ".into());
-                (format!(" {}{count}", e.name), lines)
+                (format!(" {}{count}", e.label), lines)
             }
         };
         let mut p = Paragraph::new(lines).block(block(title)).scroll((self.scroll, self.hscroll));
@@ -499,7 +606,10 @@ impl Source {
         let footer = match (&self.typing, &self.msg) {
             (Some(q), _) => Line::from(vec![Span::styled(" find › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)), Span::styled(q.clone(), Style::new().fg(SNOW)), Span::styled("▏", Style::new().fg(FROST)), Span::styled("   Enter find · Esc cancel", Style::new().fg(DIM))]),
             (None, Some((m, c))) if !self.entries.is_empty() => Line::styled(format!(" {m}"), Style::new().fg(*c)),
-            _ => Line::styled(format!(" Tab/Shift+Tab or 1-9 file · ↑↓ PgUp/PgDn scroll · ←→ sideways · w wrap{} · / find, n/N again · Esc back", if self.wrap { " (on)" } else { "" }), Style::new().fg(DIM)),
+            _ => Line::styled(
+                format!(" ↑↓ file · Shift+↑↓ PgUp/PgDn scroll · ←→ sideways · w wrap{} · / find, n/N next · a {} · Esc back", if self.wrap { " (on)" } else { "" }, self.origin_heading()),
+                Style::new().fg(DIM),
+            ),
         };
         f.render_widget(Paragraph::new(footer), foot);
     }
@@ -585,10 +695,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_in_order() {
-        let mut names = vec![".SRCINFO", "keys/pgp/A.asc", "fix.patch", "ORIGIN", "forge-trim.patch", "PKGBUILD", "a.install", "LICENSES/MIT.txt"];
-        names.sort_by_key(|n| rank(n));
-        assert_eq!(names, ["PKGBUILD", "ORIGIN", "forge-trim.patch", "fix.patch", "a.install", ".SRCINFO", "keys/pgp/A.asc", "LICENSES/MIT.txt"]);
+    fn files_in_sections() {
+        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "ORIGIN", "forge-trim.patch", "PKGBUILD", "a.install", ".nvchecker.toml"]
+            .iter()
+            .map(|n| entry_for(n, "artix", kind_of(n), Body::Text(String::new())))
+            .collect();
+        es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
+        let labels: Vec<&str> = es.iter().map(|(_, e)| e.label.as_str()).collect();
+        assert_eq!(labels, ["PKGBUILD", "a.install", "fix.patch", "build settings", "forge's trim", "release check", ".SRCINFO", "keys/pgp/A.asc"]);
     }
 
     #[test]

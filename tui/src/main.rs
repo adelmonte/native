@@ -1367,11 +1367,13 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
     result
 }
 
-/// Keys for the dumped viewer, then the search with `/term/`: "]]/install/" shows the third file, found.
+/// Keys for the dumped viewer, `>`/`<` for ↓/↑ and `/term/` a search: ">>/install/" shows the third file, found.
 fn t_keys(s: &mut source::Source, keys: &str) {
     let mut chars = keys.chars();
     while let Some(c) = chars.next() {
-        if c == '/' {
+        if c == '>' || c == '<' {
+            s.key(if c == '>' { KeyCode::Down } else { KeyCode::Up }, KeyModifiers::NONE);
+        } else if c == '/' {
             s.key(KeyCode::Char('/'), KeyModifiers::NONE);
             for q in chars.by_ref().take_while(|&q| q != '/') {
                 s.key(KeyCode::Char(q), KeyModifiers::NONE);
