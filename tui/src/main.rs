@@ -746,7 +746,7 @@ fn header(data: &Data) -> Text<'static> {
                 None => Span::styled("never", Style::new().fg(YELLOW)),
             },
         ],
-        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
+        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string()), vec![Span::raw("  ")], kv("apps", data.apps.iter().filter(|a| a.installed()).count().to_string())].concat(),
         [
             kv("cache", native_core::ui::human(data.cache)),
             vec![Span::raw("  ")],
