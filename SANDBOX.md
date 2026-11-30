@@ -164,18 +164,20 @@ files = ["~/Downloads:rw"]
 ## Phases
 
 1. Done: `sandbox`, `run`, the store, permission files, `allow`/`deny`,
-   launcher export, `update` covering app roots, `unsandbox`, the Apps tab.
-2. Now: the rest of the apps.
-3. Remove Flatpak.
-4. Probably not worth it (the apps' hot paths already pick the CPU's
-   features at runtime; Chromium rebuilds take hours each time): tuned builds of the apps: a second forge repo,
-   `forge-apps`, built for this CPU in a chroot with only the distro's
-   libraries (forge's own would clash, as icu did). Each app's own package:
-   inkscape, blender, obs-studio, anki, audacity4 (4.x from source, in place
-   of audacity4-bin), Chromium last (hours). App roots look in forge-apps
-   first, then the distro, then forge; the system never uses it. The next
-   `native update` swaps the tuned build in.
-5. Later, optionally: seccomp, an own D-Bus proxy.
+   launcher export, `update` covering app roots, `unsandbox` (and
+   `--delete`), `reset`, the Sandboxed tab, Ctrl+S with warnings.
+2. Done: every Flatpak app moved (Zoom, Anki, Inkscape, Audacity 4,
+   Blender, OBS, Chromium, xemu, Ladybird); Flatpak removed, ~/.var/app kept,
+   overrides backed up in ~/.local/share/native/flatpak-overrides-backup.
+3. Tuned builds: forge's second repo, `sandboxed` (http://<server>:8081/sandboxed).
+   `forge add --sandboxed <pkg>` takes a package without its dependencies;
+   it builds for this CPU in its own chroot (chroot-sandboxed) whose
+   pacman.conf lists the distro's repos first and forge's last, so it links
+   what the app root has. In /etc/native.toml it's a `[[repos]]` with
+   `apps = true`: refreshed softly, never in the system's lists; inside an app
+   it comes first, then the distro, then forge. The next `native update`
+   swaps the tuned build in. Zoom stays the upstream binary (closed source).
+4. Later, optionally: seccomp, an own D-Bus proxy.
 
 ## Open questions
 
