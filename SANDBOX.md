@@ -167,7 +167,8 @@ files = ["~/Downloads:rw"]
    launcher export, `update` covering app roots, `unsandbox`, the Apps tab.
 2. Now: the rest of the apps.
 3. Remove Flatpak.
-4. Tuned builds of the apps, queued after the move: a second forge repo,
+4. Probably not worth it (the apps' hot paths already pick the CPU's
+   features at runtime; Chromium rebuilds take hours each time): tuned builds of the apps: a second forge repo,
    `forge-apps`, built for this CPU in a chroot with only the distro's
    libraries (forge's own would clash, as icu did). Each app's own package:
    inkscape, blender, obs-studio, anki, audacity4 (4.x from source, in place
