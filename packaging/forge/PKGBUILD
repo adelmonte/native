@@ -4,7 +4,7 @@
 pkgbase=native
 pkgname=('native' 'native-tui')
 pkgver=0.1.0
-pkgrel=5
+pkgrel=10
 pkgdesc="Package manager for packages built by forge: notes, history, undo, no .pacnew"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
@@ -12,7 +12,7 @@ depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewr
 makedepends=('cargo')
 options=('!lto')
 source=("native-$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('9a070f5881708cd3eb1f45a174ee2d4c3b8579ebe3eefad381643687af265ea5')
 
 prepare() {
     cd "native-$pkgver"
