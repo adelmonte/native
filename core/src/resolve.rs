@@ -525,6 +525,17 @@ pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[S
         .collect()
 }
 
+/// The lists an app's root installs and updates from: the distro's, which
+/// are built against each other, and forge only for what the distro doesn't
+/// have. Mixing forge's libraries with the distro's programs breaks when
+/// their versions part (forge's icu ahead of what the distro's Qt links).
+pub fn app_repo(cfg: &crate::config::Config, repo: &[SyncPkg]) -> Vec<SyncPkg> {
+    let upstream: std::collections::HashSet<&str> = repo.iter().filter(|sp| cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
+    let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| cfg.is_upstream(&sp.repo) || !upstream.contains(sp.pkg.name.as_str())).cloned().collect();
+    v.sort_by_key(|sp| !cfg.is_upstream(&sp.repo));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

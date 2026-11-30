@@ -179,7 +179,7 @@ pub fn preview(i: &Info, width: usize) -> Text<'static> {
         kv_words(&mut lines, "env", plain(&env, DIM), width);
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(if i.installed() { "Enter permissions · Ctrl+O open · Ctrl+D unsandbox" } else { "Enter sandbox it" }, Style::new().fg(DIM)));
+    lines.push(Line::styled(if i.installed() { "Enter permissions · Ctrl+O open · Ctrl+D back on the system · Del delete" } else { "Enter sandbox it" }, Style::new().fg(DIM)));
     Text::from(lines)
 }
 

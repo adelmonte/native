@@ -232,6 +232,9 @@ enum Cmd {
     /// Put apps back on the system and delete their roots (their data in ~/.var/app stays)
     Unsandbox {
         apps: Vec<String>,
+        /// Delete the apps instead: nothing goes onto the system
+        #[arg(long)]
+        delete: bool,
         #[command(flatten)]
         tx: TxArgs,
     },
@@ -424,7 +427,7 @@ fn run(mut cli: Cli) -> Result<()> {
         })
         .and_then(|_| update_apps(&cli, tx)),
         Cmd::Sandbox { ref packages, ref tx } => sandbox(&cli, packages, tx),
-        Cmd::Unsandbox { ref apps, ref tx } => unsandbox(&cli, apps, tx),
+        Cmd::Unsandbox { ref apps, delete, ref tx } => unsandbox(&cli, apps, delete, tx),
         Cmd::Run { ref app, exec, ref args } => {
             let a = apps::load(app)?;
             let code = if exec { apps::run(&a, &apps::global()?, Some(args), &[])? } else { apps::run(&a, &apps::global()?, None, args)? };
@@ -1088,9 +1091,10 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
 /// `native sandbox`: each package into its own root, then off the system if it was there.
 fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
     let global = apps::global()?;
-    resolve::prefer(Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name));
+    let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     for name in packages {
         let app = apps::load(name)?;
+        resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
         let wanted = app.packages(&global);
         out!("");
         ui::section(&format!("App {name}"), &format!("{} · {}", app.id, apps::root(name).display()));
@@ -1099,11 +1103,11 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
             // needn't wait for the system's next update. A repo midway through
             // a rebuild can make them inconsistent: then the system's lists.
             let newest = fetch::newest(cfg, &cli.root).map(|(r, _)| r).or_else(|_| fetch::refresh(cfg, &cli.root));
-            let mut plan = match newest.and_then(|r| resolve::install(installed, &r, &wanted)) {
+            let mut plan = match newest.and_then(|r| resolve::install(installed, &resolve::app_repo(cfg, &r), &wanted)) {
                 Ok(p) => p,
                 Err(e) => {
                     let repo = fetch::cached(cfg, &cli.root)?;
-                    resolve::install(installed, &repo, &wanted).map_err(|_| e)?
+                    resolve::install(installed, &resolve::app_repo(cfg, &repo), &wanted).map_err(|_| e)?
                 }
             };
             plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
@@ -1151,23 +1155,33 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
 }
 
 /// `native unsandbox`: each app's package back on the system, its root gone.
-fn unsandbox(cli: &Cli, names: &[String], tx: &TxArgs) -> Result<()> {
+fn unsandbox(cli: &Cli, names: &[String], delete: bool, tx: &TxArgs) -> Result<()> {
     for name in names {
         if !apps::list().contains(name) {
             bail!("no app called {name} (native apps lists them)");
         }
         let app = apps::load(name)?;
         let pkg = vec![app.package.clone()];
-        transact(cli, tx, false, |cfg, _db, installed| {
-            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
-            resolve::install(installed, &repo, &pkg)
-        })?;
+        if delete {
+            if !tx.dry_run && !running_as_root() {
+                bail!("deleting an app needs root");
+            }
+        } else {
+            transact(cli, tx, false, |cfg, _db, installed| {
+                let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
+                resolve::install(installed, &repo, &pkg)
+            })?;
+        }
         if tx.dry_run {
             continue;
         }
         apps::unexport(name)?;
         anyhow::Context::with_context(std::fs::remove_dir_all(apps::root(name)), || format!("deleting {}", apps::root(name).display()))?;
-        ui::ok(format!("{name} is back on the system; its data stays in ~/.var/app/{}", app.id));
+        if delete {
+            ui::ok(format!("{name} deleted; its data stays in ~/.var/app/{}", app.id));
+        } else {
+            ui::ok(format!("{name} is back on the system; its data stays in ~/.var/app/{}", app.id));
+        }
     }
     if !tx.dry_run {
         apps::prune_store();
@@ -1181,14 +1195,16 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     if names.is_empty() || cli.root != Path::new("/") {
         return Ok(());
     }
-    resolve::prefer(Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name));
+    let global = apps::global()?;
+    let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     for name in &names {
         let app = apps::load(name)?;
+        resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
         out!("");
         ui::section(&format!("App {name}"), "");
         let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
             let repo = fetch::cached(cfg, &cli.root)?;
-            let repo = resolve::update_repo(cfg, installed, &repo);
+            let repo = resolve::app_repo(cfg, &repo);
             let hold: Vec<String> = db.holds()?.into_keys().collect();
             resolve::update(installed, &repo, &hold)
         })?;

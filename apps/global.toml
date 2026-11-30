@@ -1,5 +1,6 @@
 # What every app gets. Your changes go in /etc/native/apps/global.toml.
 with = ["mesa", "vulkan-intel", "intel-media-driver"]
+prefer = ["pipewire-jack", "qt6-multimedia-ffmpeg"]
 
 [allow]
 files = ["~/.config/Kvantum:ro", "~/.icons:ro", "~/.themes:ro"]

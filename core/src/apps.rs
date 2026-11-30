@@ -92,6 +92,8 @@ pub struct App {
     pub command: Vec<String>,
     /// More packages in its root (a Qt style, a Vulkan driver).
     pub with: Vec<String>,
+    /// Which to take when several packages provide what it needs (jack: pipewire-jack).
+    pub prefer: Vec<String>,
     pub allow: Allow,
     pub env: BTreeMap<String, String>,
 }
@@ -601,7 +603,7 @@ fn identity(e: &Env) -> (String, String) {
 }
 
 /// What portals read to know the app: Flatpak's /.flatpak-info.
-fn flatpak_info(app: &App, e: &Env) -> String {
+fn flatpak_info(app: &App, e: &Env, instance: &str) -> String {
     let a = &app.allow;
     let mut shared = vec!["ipc"];
     if a.network {
@@ -620,10 +622,9 @@ fn flatpak_info(app: &App, e: &Env) -> String {
     }
     let files: Vec<String> = a.files.iter().map(|f| f.replace(&e.home.display().to_string(), "~")).collect();
     format!(
-        "[Application]\nname={}\nruntime=runtime/native/x86_64/1\n\n[Instance]\ninstance-id=native-{}-{}\napp-path={}\nbranch=native\narch=x86_64\nflatpak-version=1.18.0\nsession-bus-proxy=true\nsystem-bus-proxy={}\n\n[Context]\nshared={};\nsockets={};\ndevices={};\nfilesystems={};\n",
+        "[Application]\nname={}\nruntime=runtime/native/x86_64/1\n\n[Instance]\ninstance-id={}\napp-path={}\nbranch=native\narch=x86_64\nflatpak-version=1.18.0\nsession-bus-proxy=true\nsystem-bus-proxy={}\n\n[Context]\nshared={};\nsockets={};\ndevices={};\nfilesystems={};\n",
         app.id,
-        app.name,
-        std::process::id(),
+        instance,
         root(&app.name).join("usr").display(),
         !a.system_dbus.is_empty(),
         shared.join(";"),
@@ -661,6 +662,11 @@ fn bus_proxy(app: &App, e: &Env, dir: &Path, info: &Path, system: bool) -> Resul
     c.arg("--bind").arg(&e.runtime).arg(&e.runtime);
     if system {
         c.args(["--ro-bind", "/run/dbus", "/run/dbus"]);
+    } else if let Some(path) = upstream.strip_prefix("unix:path=").map(|p| p.split(',').next().unwrap_or(p))
+        && !Path::new(path).starts_with(&e.runtime)
+    {
+        // A session bus outside the runtime dir (/tmp/dbus-…, from dbus-launch).
+        c.arg("--ro-bind").arg(path).arg(path);
     }
     c.args(["--die-with-parent", "--unshare-pid", "--", "xdg-dbus-proxy"]).arg(&upstream).arg(&socket).arg("--filter").args(&rules);
     let child = c.spawn().context("starting xdg-dbus-proxy")?;
@@ -685,7 +691,8 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
     std::fs::create_dir_all(&dir)?;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     let info = dir.join("flatpak-info");
-    std::fs::write(&info, flatpak_info(app, &e))?;
+    let instance = format!("native-{}-{}", app.name, std::process::id());
+    std::fs::write(&info, flatpak_info(app, &e, &instance))?;
     let (passwd, group) = identity(&e);
     std::fs::write(dir.join("passwd"), passwd)?;
     std::fs::write(dir.join("group"), group)?;
@@ -703,8 +710,19 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
     let system = bus_proxy(app, &e, &dir, &info, true)?;
 
     let a = &app.allow;
+    // Where Flatpak keeps a running app's pid: the portals look it up there.
+    let idir = e.runtime.join(".flatpak").join(&instance);
+    std::fs::create_dir_all(&idir)?;
+    let _ = std::fs::copy(&info, idir.join("info"));
+    let pidfile = std::fs::File::create(idir.join("bwrapinfo.json"))?;
+    // A copy without close-on-exec, so bwrap gets it.
+    let fd = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&pidfile)) };
+    if fd < 0 {
+        bail!("dup: {}", std::io::Error::last_os_error());
+    }
     let mut c = Command::new("bwrap");
     let s = |p: &Path| p.as_os_str().to_owned();
+    c.arg("--info-fd").arg(fd.to_string());
     c.args(["--unshare-all", "--die-with-parent", "--new-session"]);
     if a.network {
         c.arg("--share-net");
@@ -868,7 +886,11 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
         bail!("{} has nothing to run", app.name);
     }
     c.arg("--").args(&cmd).args(args.iter().map(|a| s(Path::new(a))));
-    let status = c.status().context("starting bwrap")?;
+    let status = c.status().context("starting bwrap");
+    unsafe { libc::close(fd) };
+    drop(pidfile);
+    let _ = std::fs::remove_dir_all(&idir);
+    let status = status?;
     for mut p in proxies {
         let _ = p.kill();
         let _ = p.wait();

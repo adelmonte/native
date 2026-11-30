@@ -127,7 +127,7 @@ impl View {
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
             View::History => "Ctrl+Z undo the last change",
-            View::Apps => "Enter permissions or sandbox it · Ctrl+O open · Ctrl+D unsandbox",
+            View::Apps => "Enter permissions or sandbox it · Ctrl+O open · Ctrl+D unsandbox · Del delete",
         }
     }
 }
@@ -1479,6 +1479,11 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 KeyCode::Char('d') if ctrl && app.view == View::Apps => {
                     if let Some(r) = app.current().filter(|r| r.installed) {
                         action = Some((vec![vec!["unsandbox".into(), r.name.clone()]], true));
+                    }
+                }
+                KeyCode::Delete if app.view == View::Apps => {
+                    if let Some(r) = app.current().filter(|r| r.installed) {
+                        action = Some((vec![vec!["unsandbox".into(), "--delete".into(), r.name.clone()]], true));
                     }
                 }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),
