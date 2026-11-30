@@ -1,0 +1,10 @@
+package = "xemu"
+id = "app.xemu.xemu"
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+devices = ["all"]
+files = ["home"]

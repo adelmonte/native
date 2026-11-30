@@ -86,6 +86,14 @@ pub fn relax(r: Relax) {
     let _ = RELAX.set(r);
 }
 
+static PREFER: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Names to choose when several packages provide a dependency and none is
+/// installed: an app's root takes the system's choices.
+pub fn prefer(names: impl IntoIterator<Item = String>) {
+    *PREFER.lock().unwrap() = names.into_iter().collect();
+}
+
 fn relaxed() -> &'static Relax {
     static NONE: Relax = Relax { nodeps: 0, assume: vec![] };
     RELAX.get().unwrap_or(&NONE)
@@ -145,6 +153,9 @@ impl<'a> Ctx<'a> {
         }
         // One you have already, else the ones from the first repo that has any.
         if let Some(sp) = found.iter().find(|sp| self.installed.contains_key(sp.pkg.name.as_str())) {
+            return Ok(Some(sp));
+        }
+        if let Some(sp) = found.iter().find(|sp| PREFER.lock().unwrap().contains(sp.pkg.name.as_str())) {
             return Ok(Some(sp));
         }
         if let Some(first) = found.first().map(|f| f.repo.clone()) {

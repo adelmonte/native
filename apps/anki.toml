@@ -1,0 +1,13 @@
+package = "anki"
+id = "net.ankiweb.Anki"
+with = ["kvantum"]
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+
+[env]
+QT_STYLE_OVERRIDE = "kvantum"
+TMPDIR = "/var/tmp"

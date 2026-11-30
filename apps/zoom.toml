@@ -1,0 +1,14 @@
+package = "zoom"
+id = "us.zoom.Zoom"
+command = ["/opt/zoom/ZoomLauncher"]
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+camera = true
+files = ["~/Downloads"]
+persistent = [".zoom"]
+dbus = ["org.freedesktop.ScreenSaver", "org.freedesktop.Notifications"]
+dbus_own = ["org.kde.*"]

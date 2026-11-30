@@ -1,0 +1,14 @@
+package = "chromium"
+id = "org.chromium.Chromium"
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+camera = true
+devices = ["all"]
+files = ["home"]
+dbus = ["org.freedesktop.secrets", "org.freedesktop.Notifications", "org.freedesktop.FileManager1", "org.freedesktop.ScreenSaver", "org.mpris.MediaPlayer2.Player"]
+dbus_own = ["org.mpris.MediaPlayer2.chromium.*"]
+system_dbus = ["org.freedesktop.UPower", "org.bluez", "org.freedesktop.Avahi"]

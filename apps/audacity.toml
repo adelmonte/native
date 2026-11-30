@@ -1,0 +1,9 @@
+package = "audacity"
+id = "org.audacityteam.Audacity"
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+files = ["host"]

@@ -1,0 +1,9 @@
+package = "blender"
+id = "org.blender.Blender"
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+files = ["host"]

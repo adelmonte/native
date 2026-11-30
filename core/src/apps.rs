@@ -745,6 +745,8 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
         c.args(["--ro-bind-try", sys, sys]);
     }
     c.args(["--ro-bind-try", "/run/udev", "/run/udev"]);
+    // The host's generated locales (an app's glibc has none of its own).
+    c.args(["--ro-bind-try", "/usr/lib/locale", "/usr/lib/locale"]);
     // The host's look: fonts, icons, cursors, themes.
     c.args(["--ro-bind-try", "/usr/share/fonts", "/run/host/fonts", "--ro-bind-try", "/usr/share/icons", "/run/host/share/icons", "--ro-bind-try", "/usr/share/themes", "/run/host/share/themes"]);
     c.arg("--ro-bind-try").arg(e.home.join(".local/share/fonts")).arg("/run/host/user-fonts");
@@ -771,6 +773,11 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
                 binds.push((p.clone(), p, ro));
             }
         }
+    }
+    // The usual folders are the app's own, for apps that don't read the XDG
+    // variables (ZoomLauncher reads ~/.config/zoomus.conf).
+    for (from, to) in [("config", ".config"), ("data", ".local/share"), ("cache", ".cache")] {
+        binds.push((data.join(from), e.home.join(to), false));
     }
     // Wider paths first, so a narrower one can go over them.
     binds.sort_by_key(|(_, to, _)| to.components().count());

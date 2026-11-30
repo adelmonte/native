@@ -1,0 +1,8 @@
+package = "inkscape"
+id = "org.inkscape.Inkscape"
+
+[allow]
+wayland = true
+gpu = true
+network = true
+files = ["home"]

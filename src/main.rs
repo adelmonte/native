@@ -1055,7 +1055,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     }
     native_core::log::write("NATIVE", "transaction completed");
     ui::section("Done", &format!("{:.1}s", started.elapsed().as_secs_f64()));
-    out!("   {}  {}", ui::b(parts.join(" · ")), ui::d("native undo reverses it"));
+    out!("   {}  {}", ui::b(parts.join(" · ")), ui::d(if app.is_some() { "inside the app" } else { "native undo reverses it" }));
     // The cache cleanup weighs what the system has; an app's root alone would mislead it.
     if cfg.auto_clean && app.is_none() {
         match db.packages().and_then(|now| prune_cache(&cfg, &cli.root, &now, cfg.cache_keep, false)) {
@@ -1070,17 +1070,37 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
 /// `native sandbox`: each package into its own root, then off the system if it was there.
 fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
     let global = apps::global()?;
+    resolve::prefer(Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name));
     for name in packages {
         let app = apps::load(name)?;
         let wanted = app.packages(&global);
         out!("");
         ui::section(&format!("App {name}"), &format!("{} · {}", app.id, apps::root(name).display()));
         let done = transact_in(cli, tx, false, Some(name), |cfg, _db, installed| {
-            let repo = fetch::cached(cfg, &cli.root).or_else(|_| fetch::refresh(cfg, &cli.root))?;
-            let mut plan = resolve::install(installed, &repo, &wanted)?;
+            // The newest lists: an app's root has its own libraries, so it
+            // needn't wait for the system's next update. A repo midway through
+            // a rebuild can make them inconsistent: then the system's lists.
+            let newest = fetch::newest(cfg, &cli.root).map(|(r, _)| r).or_else(|_| fetch::refresh(cfg, &cli.root));
+            let mut plan = match newest.and_then(|r| resolve::install(installed, &r, &wanted)) {
+                Ok(p) => p,
+                Err(e) => {
+                    let repo = fetch::cached(cfg, &cli.root)?;
+                    resolve::install(installed, &repo, &wanted).map_err(|_| e)?
+                }
+            };
             plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
             Ok(plan)
-        })?;
+        });
+        let done = match done {
+            Ok(d) => d,
+            Err(e) => {
+                // Nothing went in: no empty root left behind.
+                if Db::open(&apps::db_path(name)).and_then(|d| d.packages()).is_ok_and(|p| p.is_empty()) {
+                    let _ = std::fs::remove_dir_all(apps::root(name));
+                }
+                return Err(e);
+            }
+        };
         if tx.dry_run {
             continue;
         }
@@ -1143,6 +1163,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     if names.is_empty() || cli.root != Path::new("/") {
         return Ok(());
     }
+    resolve::prefer(Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name));
     for name in &names {
         let app = apps::load(name)?;
         out!("");

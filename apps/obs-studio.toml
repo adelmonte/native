@@ -1,0 +1,16 @@
+package = "obs-studio"
+id = "com.obsproject.Studio"
+with = ["kvantum"]
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+camera = true
+devices = ["all"]
+files = ["host"]
+dbus = ["org.kde.StatusNotifierWatcher", "org.freedesktop.Notifications"]
+
+[env]
+QT_STYLE_OVERRIDE = "kvantum"

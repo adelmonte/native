@@ -1,0 +1,5 @@
+# What every app gets. Your changes go in /etc/native/apps/global.toml.
+with = ["mesa", "vulkan-intel", "intel-media-driver"]
+
+[allow]
+files = ["~/.config/Kvantum:ro", "~/.icons:ro", "~/.themes:ro"]
