@@ -1,4 +1,4 @@
-package = "xemu"
+package = "xemu-bin"
 id = "app.xemu.xemu"
 
 [allow]
