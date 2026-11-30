@@ -166,7 +166,15 @@ files = ["~/Downloads:rw"]
 1. Done: `sandbox`, `run`, the store, permission files, `allow`/`deny`,
    launcher export, `update` covering app roots, `unsandbox`, the Apps tab.
 2. Now: the rest of the apps.
-3. Remove Flatpak. Later, optionally: seccomp, an own D-Bus proxy.
+3. Remove Flatpak.
+4. Tuned builds of the apps, queued after the move: a second forge repo,
+   `forge-apps`, built for this CPU in a chroot with only the distro's
+   libraries (forge's own would clash, as icu did). Each app's own package:
+   inkscape, blender, obs-studio, anki, audacity4 (4.x from source, in place
+   of audacity4-bin), Chromium last (hours). App roots look in forge-apps
+   first, then the distro, then forge; the system never uses it. The next
+   `native update` swaps the tuned build in.
+5. Later, optionally: seccomp, an own D-Bus proxy.
 
 ## Open questions
 

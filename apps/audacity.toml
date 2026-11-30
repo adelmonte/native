@@ -1,4 +1,4 @@
-package = "audacity"
+package = "audacity4-bin"
 id = "org.audacityteam.Audacity"
 
 [allow]
