@@ -385,7 +385,7 @@ impl Confirm {
         let what = if self.known {
             format!("{} moves into its own root with its libraries, using the settings native has for it. Its data stays where Flatpak kept it.", self.name)
         } else {
-            format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It starts with the screen, sound and the GPU: no network, no folders. The permissions box opens after, to add what it needs.", self.name)
+            format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It starts with display, audio and GPU only: no network, no folders. Its permissions open next so you can grant what it needs.", self.name)
         };
         say(&mut lines, &what, Style::new().fg(SNOW), "");
         if !self.warnings.is_empty() {

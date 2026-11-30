@@ -1209,7 +1209,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         let db = Db::open(&apps::db_path(name))?;
         let hold: Vec<String> = db.holds()?.into_keys().collect();
         let plan = resolve::update(&db.packages()?, &repo, &hold)?;
-        let ahead = plan.notes.iter().filter(|n| n.contains(", newer than ")).count();
+        let ahead = plan.notes.iter().filter(|n| n.contains("(`update --downgrade` reverts)")).count();
         if plan.is_empty() {
             if ahead > 0 {
                 current.push(format!("{name} ({ahead} ahead of the repos)"));
@@ -1228,7 +1228,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             let repo = resolve::app_repo(cfg, &repo);
             let hold: Vec<String> = db.holds()?.into_keys().collect();
             let mut plan = resolve::update(installed, &repo, &hold)?;
-            plan.notes.retain(|n| !n.contains(", newer than "));
+            plan.notes.retain(|n| !n.contains("(`update --downgrade` reverts)"));
             Ok(plan)
         })?;
         // Every time, not only on a change: a newer native's fixes reach every app.
