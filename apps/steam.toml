@@ -2,11 +2,12 @@ package = "steam"
 id = "com.valvesoftware.Steam"
 # Steam asks for Flatpak's own services when it thinks it is inside Flatpak.
 no_flatpak_info = true
-# Steam is an X11 program: xwayland-satellite gives it an X server of its own
+# Steam is an X11 program, and its runtime talks to itself over a session bus
+# (a private one, started here): xwayland-satellite gives it an X server of its own
 # inside the sandbox, each window a normal Wayland window. Nothing X11 is on the system.
-wrap = ["sh", "-c", "xwayland-satellite :1 & i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; DISPLAY=:1 exec \"$@\"", "sh"]
+wrap = ["sh", "-c", "xwayland-satellite :1 & i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; DISPLAY=:1 exec dbus-run-session -- \"$@\"", "sh"]
 # The X server, and the 32-bit GPU and sound drivers Steam and older games load.
-with = ["xwayland-satellite", "xorg-xwayland", "lib32-mesa", "lib32-vulkan-intel", "lib32-libpulse", "ttf-liberation"]
+with = ["xwayland-satellite", "xorg-xwayland", "lib32-mesa", "lib32-vulkan-intel", "lib32-libpulse", "ttf-liberation", "pciutils"]
 
 [allow]
 wayland = true
