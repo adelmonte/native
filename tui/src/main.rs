@@ -706,14 +706,15 @@ impl App {
     /// Ask before sandboxing the highlighted package, with what makes it a poor app.
     fn ask_sandbox(&mut self, data: &Data) {
         let Some(name) = self.current().map(|r| r.name.clone()) else { return };
-        if !data.winner.contains_key(&name) && !data.installed.iter().any(|p| p.name == name) {
+        let aur = data.aur.contains_key(&name);
+        if !data.winner.contains_key(&name) && !data.installed.iter().any(|p| p.name == name) && !aur {
             return;
         }
         let files = if data.installed.iter().any(|p| p.name == name) { data.db.package(&name).ok().flatten().map(|p| p.files).unwrap_or_default() } else { vec![] };
         let g = Graph::new(&data.installed);
         let needed = g.needed_by(&name);
         let terminal = !files.is_empty() && !files.iter().any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop"));
-        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), terminal, name });
+        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), terminal, aur, name });
     }
 
     fn targets(&self) -> Vec<String> {
@@ -1315,6 +1316,18 @@ fn leave() {
     ratatui::restore();
 }
 
+/// What sandboxes `app`, whose package is `package`: one only the AUR has
+/// goes through forge first, as installing it does.
+fn sandbox_cmds(data: &Data, app: &str, package: &str) -> Vec<Vec<String>> {
+    let sandbox = vec!["sandbox".to_string(), app.to_string()];
+    if data.aur.contains_key(package) {
+        let add = ["forge", "add", "--wait", "--from", "aur", package].map(String::from).to_vec();
+        vec![add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["refresh".into(), "--quiet".into()], sandbox]
+    } else {
+        vec![sandbox]
+    }
+}
+
 /// Run native with each set of arguments without leaving the TUI, for
 /// changes that print nothing worth reading (a note, a permission). None when
 /// sudo would ask for a password: that has to happen outside. Else how it went,
@@ -1660,7 +1673,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             if !c.known {
                                 app.then_perms = Some(c.name.clone());
                             }
-                            action = Some((vec![vec!["sandbox".into(), c.name]], true));
+                            action = Some((sandbox_cmds(&data, &c.name, &c.name), true));
                         }
                     }
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => app.confirm = None,
@@ -1848,7 +1861,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                                 app.perms = Some(apps::Perms::open(i));
                                 None
                             }
-                            Some(i) => Some((vec![vec!["sandbox".into(), i.name.clone()]], true)),
+                            Some(i) => Some((sandbox_cmds(&data, &i.name, &i.app.package), true)),
                             None => None,
                         },
                         View::Downgrade => match (&app.versions_of, app.current()) {

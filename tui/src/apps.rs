@@ -391,6 +391,8 @@ pub struct Confirm {
     pub known: bool,
     /// Installed with no launcher: it gets a terminal program's plain settings.
     pub terminal: bool,
+    /// Only the AUR has it: forge fetches it first.
+    pub aur: bool,
 }
 
 impl Confirm {
@@ -413,6 +415,10 @@ impl Confirm {
             format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It starts with display, audio and GPU only: no network, no folders. Its permissions open next so you can grant what it needs.", self.name)
         };
         say(&mut lines, &what, Style::new().fg(SNOW), "");
+        if self.aur {
+            lines.push(Line::raw(""));
+            say(&mut lines, "It's from the AUR: forge fetches and packages it first, which takes a few minutes.", Style::new().fg(DIM), "");
+        }
         if !self.warnings.is_empty() {
             lines.push(Line::raw(""));
             for wn in &self.warnings {
