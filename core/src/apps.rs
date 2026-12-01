@@ -517,9 +517,25 @@ pub fn export(app: &App) -> Result<Vec<PathBuf>> {
                 if dest.exists() {
                     continue;
                 }
+                // A link that pointed inside the root, left from before: it leads nowhere here.
+                if dest.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&dest);
+                }
                 std::fs::create_dir_all(dest.parent().unwrap())?;
-                if std::fs::hard_link(&p, &dest).is_err() {
-                    std::fs::copy(&p, &dest)?;
+                // A link to somewhere else in the root (/opt/app/icon.png): the file itself.
+                let inside = std::fs::read_link(&p).ok().filter(|t| t.is_absolute()).map(|t| r.join(t.strip_prefix("/").unwrap_or(&t)));
+                match inside {
+                    Some(real) => {
+                        if !real.is_file() {
+                            continue;
+                        }
+                        std::fs::copy(&real, &dest)?;
+                    }
+                    None => {
+                        if std::fs::hard_link(&p, &dest).is_err() {
+                            std::fs::copy(&p, &dest)?;
+                        }
+                    }
                 }
                 written.push(dest);
             }
