@@ -412,6 +412,7 @@ pub fn size(name: &str) -> (u64, u64) {
 /// Make a fresh or updated root runnable: mount points for the host's
 /// files that bwrap puts over its own, and the host's fonts in fontconfig.
 pub fn prepare(name: &str) -> Result<()> {
+    elogind_as_libsystemd(name);
     let etc = root(name).join("etc");
     std::fs::create_dir_all(&etc)?;
     for f in ["resolv.conf", "hosts", "localtime", "machine-id", "passwd", "group"] {
@@ -464,6 +465,17 @@ exec "$@"
 /// The record of what an app exported, for taking it back.
 fn exports_file(name: &str) -> PathBuf {
     root(name).join("var/lib/native/exports")
+}
+
+/// Artix's stand-in for systemd's library, as the system has it: programs
+/// built for Arch load libsystemd.so.0 and get elogind's, in 32 bits too.
+fn elogind_as_libsystemd(name: &str) {
+    for lib in ["usr/lib", "usr/lib32"] {
+        let dir = root(name).join(lib);
+        if dir.join("libelogind.so.0").exists() && dir.join("libsystemd.so.0").symlink_metadata().is_err() {
+            let _ = std::os::unix::fs::symlink("libelogind.so.0", dir.join("libsystemd.so.0"));
+        }
+    }
 }
 
 /// Put the app's launchers and icons where the desktop looks
