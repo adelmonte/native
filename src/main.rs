@@ -1024,7 +1024,13 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     if header && app.is_none() {
         ui::header(&header_stats(&cfg, &cli.root, &installed));
     }
-    let plan = make_plan(&cfg, &db, &installed)?;
+    let plan = make_plan(&cfg, &db, &installed).map_err(|e| {
+        let text = format!("{e:#}");
+        match text.split_whitespace().map(|w| w.trim_end_matches(',')).find(|w| cfg.is_never(w)) {
+            Some(w) => e.context(format!("{w} is in `never` in native.toml, so native won't install it")),
+            None => e,
+        }
+    })?;
     for n in &plan.notes {
         ui::warn(n);
     }

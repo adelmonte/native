@@ -63,6 +63,9 @@ pub struct Config {
     /// upstream repo's copy wins over forge's, and forge is never told you
     /// have them, so it doesn't adopt or build them.
     pub prebuilt: Vec<String>,
+    /// Packages native acts as if no repo has (patterns, as in `skip`): never
+    /// installed, on the system or in an app's root, even as a dependency.
+    pub never: Vec<String>,
     /// Packages downloaded at once.
     pub downloads: usize,
     /// Show the AUR's packages in the browser (forge builds one before it's installed).
@@ -90,6 +93,7 @@ impl Default for Config {
             skip: vec![],
             keep: vec![],
             prebuilt: vec![],
+            never: vec![],
             downloads: 8,
             aur: true,
         }
@@ -117,6 +121,10 @@ impl Config {
             return false;
         }
         o.0.iter().any(|n| n == name) || (!self.prebuilt.is_empty() && crate::hooks::patterns_match(&self.prebuilt, name))
+    }
+
+    pub fn is_never(&self, name: &str) -> bool {
+        !self.never.is_empty() && crate::hooks::patterns_match(&self.never, name)
     }
 
     pub fn is_upstream(&self, repo: &str) -> bool {

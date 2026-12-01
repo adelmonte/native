@@ -411,6 +411,8 @@ pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
 /// Names in `prebuilt` install from the distro: other repos' builds of them
 /// are left out wherever an upstream repo has the name.
 fn prebuilt_first(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
+    // `never`: gone from every list, so nothing can pick them, a dependency included.
+    all.retain(|sp| !cfg.is_never(&sp.pkg.name));
     if cfg.prebuilt.is_empty() {
         return all;
     }
