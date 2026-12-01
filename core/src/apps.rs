@@ -16,6 +16,8 @@ use std::process::Command;
 
 /// Every app's root, and the store.
 pub const DIR: &str = "/var/lib/native/apps";
+/// What an app's root leaves out of every package: nothing runs from these.
+pub const SKIP: [&str; 6] = ["usr/include/*", "usr/share/doc/*", "usr/share/man/*", "usr/share/info/*", "usr/share/gtk-doc/*", "usr/lib/pkgconfig/*"];
 /// Each app's default settings, shipped with native.
 pub const DEFAULTS: &str = "/usr/share/native/apps";
 /// Your changes to them, and settings for apps native has no defaults for.

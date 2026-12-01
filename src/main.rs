@@ -999,7 +999,10 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 /// database, the system's config, downloads and lock.
 fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
     let started = std::time::Instant::now();
-    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let mut cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    if app.is_some() {
+        cfg.skip.extend(apps::SKIP.iter().map(|s| s.to_string()));
+    }
     if !args.dry_run && !running_as_root() && (cli.root == Path::new("/") || app.is_some()) {
         bail!("changing the system needs root");
     }

@@ -1,5 +1,7 @@
-package = "blender"
+package = "blender-bin"
 id = "org.blender.Blender"
+# Its window borders on Wayland; its start script uses grep and sed.
+with = ["libdecor", "grep", "sed"]
 
 [allow]
 wayland = true

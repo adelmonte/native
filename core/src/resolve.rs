@@ -525,14 +525,16 @@ pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[S
         .collect()
 }
 
-/// The lists an app's root installs and updates from: the same order as the
-/// system (forge's own builds, then the distro for what forge lacks), with a
-/// repo marked apps = true ahead of both. forge builds the apps against its
-/// own libraries, so a root holds one consistent set.
+/// The lists an app's root installs and updates from: forge's builds for
+/// apps first (made against the distro's libraries), then the distro's, which
+/// are built against each other, and forge only for what neither has. Mixing
+/// forge's own libraries with the distro's programs breaks when their
+/// versions part (forge's icu ahead of what the distro's Qt links).
 pub fn app_repo(cfg: &crate::config::Config, repo: &[SyncPkg]) -> Vec<SyncPkg> {
-    let rank = |sp: &SyncPkg| if cfg.is_apps(&sp.repo) { 0 } else if cfg.is_upstream(&sp.repo) { 2 } else { 1 };
-    let mut v = repo.to_vec();
-    // forge's replaces are for the system (makepkg, the keyrings), not an app.
+    let rank = |sp: &SyncPkg| if cfg.is_apps(&sp.repo) { 0 } else if cfg.is_upstream(&sp.repo) { 1 } else { 2 };
+    let covered: std::collections::HashSet<&str> = repo.iter().filter(|sp| rank(sp) < 2).map(|sp| sp.pkg.name.as_str()).collect();
+    let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| rank(sp) < 2 || !covered.contains(sp.pkg.name.as_str())).cloned().collect();
+    // forge's replacements (makepkg for pacman) are for the system, not an app.
     for sp in v.iter_mut().filter(|sp| !cfg.is_upstream(&sp.repo)) {
         sp.pkg.replaces.clear();
     }
@@ -545,12 +547,12 @@ mod app_repo_tests {
     use super::*;
 
     #[test]
-    fn apps_repo_then_forge_then_distro() {
+    fn apps_repo_then_distro_then_forge() {
         let cfg: crate::config::Config = toml::from_str("[[repos]]\nname = \"forge\"\nserver = \"x\"\n[[repos]]\nname = \"sandboxed\"\nserver = \"y\"\napps = true\n[[upstream]]\nname = \"world\"\nmirrorlist = \"/m\"\n").unwrap();
         let sp = |repo: &str, name: &str| SyncPkg { repo: repo.into(), filename: String::new(), csize: 0, sha256: String::new(), pkg: Package { name: name.into(), version: "1".into(), ..Default::default() } };
         let list = vec![sp("forge", "icu"), sp("forge", "zoom"), sp("sandboxed", "inkscape"), sp("world", "icu"), sp("world", "inkscape")];
         let got: Vec<(String, String)> = app_repo(&cfg, &list).into_iter().map(|s| (s.repo, s.pkg.name)).collect();
-        let want: Vec<(String, String)> = [("sandboxed", "inkscape"), ("forge", "icu"), ("forge", "zoom"), ("world", "icu"), ("world", "inkscape")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let want: Vec<(String, String)> = [("sandboxed", "inkscape"), ("world", "icu"), ("world", "inkscape"), ("forge", "zoom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, want);
     }
 }

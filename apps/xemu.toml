@@ -1,7 +1,7 @@
-package = "xemu"
+package = "xemu-bin"
 id = "app.xemu.xemu"
-# SDL loads these at run time; the package does not ask for them.
-with = ["wayland", "libxkbcommon", "libdecor", "libpulse"]
+# An AppImage inside: it expects what a desktop has without saying so.
+with = ["glib2", "libgpg-error", "libusb", "wayland", "libxkbcommon", "libdecor", "libpulse"]
 
 [allow]
 wayland = true

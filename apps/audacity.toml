@@ -1,7 +1,7 @@
-package = "audacity4"
+package = "audacity4-bin"
 id = "org.audacityteam.Audacity"
-# Sound goes through PortAudio's ALSA backend: PipeWire's ALSA plugin carries it.
-with = ["pipewire-alsa"]
+# An AppImage inside: it expects what a desktop has without saying so.
+with = ["alsa-lib", "gtk3", "nss", "libgpg-error", "pipewire-jack", "pipewire-alsa"]
 
 [allow]
 wayland = true

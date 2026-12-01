@@ -1,4 +1,4 @@
-package = "ladybird"
+package = "ladybird-bin"
 id = "org.ladybird.Ladybird"
 with = ["kvantum"]
 
