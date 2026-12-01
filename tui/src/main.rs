@@ -181,7 +181,7 @@ impl Data {
             let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
             let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
             let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().map(|a| (a.name.clone(), a)).collect() } else { BTreeMap::new() });
-            let apps = s.spawn(apps::load);
+            let apps = s.spawn(|| apps::load(&cfg));
             (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default(), apps.join().unwrap_or_default())
         });
         let mut winner = HashMap::new();
@@ -272,6 +272,8 @@ struct App {
     confirm: Option<apps::Confirm>,
     /// An app just sandboxed with plain settings: its permissions box opens next.
     then_perms: Option<String>,
+    /// The lit button of the box that's open.
+    focus: usize,
 }
 
 /// The keys every view has, as the footer lists them.
@@ -282,7 +284,7 @@ const KEYS: [(&str, &str); 8] = [
     ("Shift+↑↓/PgUp/PgDn", "details"),
     ("Alt+[ ]", "width"),
     ("Ctrl+P", "source"),
-    ("Ctrl+R", "check repos"),
+    ("Ctrl+R", "look for updates"),
     ("Esc", "quit"),
 ];
 
@@ -743,9 +745,15 @@ fn header(data: &Data) -> Text<'static> {
     } else {
         vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(if data.updates.len() == 1 { " update" } else { " updates" }, Style::new().fg(DIM))]
     };
-    let refreshed = match data.checked.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
-        Some(d) => Span::styled(native_core::ui::when(d.as_secs() as i64), Style::new().fg(SNOW)),
-        None => Span::styled("never", Style::new().fg(YELLOW)),
+    // Said only when it matters: the lists are over a day old, so "up to date" may not be.
+    let stale = match data.checked {
+        None => Some("never looked for updates".to_string()),
+        Some(t) if t.elapsed().is_ok_and(|a| a.as_secs() > 86400) => t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| format!("last looked for updates {}", native_core::ui::when(d.as_secs() as i64))),
+        Some(_) => None,
+    };
+    let stale = match stale {
+        Some(t) => vec![Span::raw("  "), Span::styled(t, Style::new().fg(YELLOW)), Span::styled(" · Ctrl+R looks now", Style::new().fg(DIM))],
+        None => vec![],
     };
     let gap = || vec![Span::raw("  ")];
     // Three lines, each a little longer than the one above, beside the art's lower three.
@@ -765,7 +773,7 @@ fn header(data: &Data) -> Text<'static> {
             kv("orphans", g.orphans().len().to_string()),
         ]
         .concat(),
-        [kv("cache", native_core::ui::human(data.cache)), gap(), updates, vec![Span::styled(" · checked ", Style::new().fg(DIM)), refreshed]].concat(),
+        [kv("cache", native_core::ui::human(data.cache)), gap(), updates, stale].concat(),
     ];
     for (art, r) in ART.iter().zip(rows) {
         let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(WHITE))];
@@ -775,9 +783,10 @@ fn header(data: &Data) -> Text<'static> {
     Text::from(lines)
 }
 
-/// A box's buttons on one row, as nattop draws them: the first is what Enter
-/// does. Returns where each is, for the mouse. `hint` follows them, dim.
-pub(crate) fn buttons(f: &mut ratatui::Frame, row: Rect, items: &[(&str, KeyCode)], hint: &str) -> Vec<(Rect, KeyCode)> {
+/// A box's buttons on one row, as nattop draws them: the lit one (`focus`,
+/// moved with ←/→) is what Enter does. Returns where each is, for the mouse.
+/// `hint` follows them, dim.
+pub(crate) fn buttons(f: &mut ratatui::Frame, row: Rect, items: &[(&str, KeyCode)], hint: &str, focus: usize) -> Vec<(Rect, KeyCode)> {
     let mut hits = vec![];
     let mut x = row.x;
     for (i, (label, key)) in items.iter().enumerate() {
@@ -787,7 +796,7 @@ pub(crate) fn buttons(f: &mut ratatui::Frame, row: Rect, items: &[(&str, KeyCode
             break;
         }
         let r = Rect::new(x, row.y, w, 1);
-        let style = if i == 0 { Style::new().fg(FROST).add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::new().fg(DIM).add_modifier(Modifier::REVERSED) };
+        let style = if i == focus.min(items.len() - 1) { Style::new().fg(FROST).add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::new().fg(DIM).add_modifier(Modifier::REVERSED) };
         f.render_widget(Span::styled(text, style), r);
         hits.push((r, *key));
         x += w + 1;
@@ -837,6 +846,71 @@ fn kv_words(lines: &mut Vec<Line<'static>>, k: &str, items: Vec<(String, Color)>
     flush(&mut cur, &mut first);
 }
 
+/// A key's long value wraps under the value, not back under the key.
+fn hang(text: Text<'static>, width: usize) -> Text<'static> {
+    let mut out: Vec<Line<'static>> = vec![];
+    for line in text.lines {
+        let keyed = line.spans.len() > 1 && line.spans[0].content.chars().count() == KEY && line.spans[0].style.fg == Some(DIM);
+        let total: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+        if !keyed || total <= width || width < KEY + 8 {
+            out.push(line);
+            continue;
+        }
+        let room = width - KEY;
+        // Each row and how far in it starts.
+        let mut rows: Vec<(usize, Vec<Span<'static>>)> = vec![(KEY, vec![])];
+        let mut used = 0;
+        for s in line.spans.iter().skip(1) {
+            for word in s.content.split_inclusive(' ') {
+                let mut word = word.to_string();
+                let n = word.trim_end().chars().count();
+                if n > room {
+                    // A URL or a path too long for the column: lines of its own, further left.
+                    let all: Vec<char> = word.trim().chars().collect();
+                    for part in all.chunks(width - 2) {
+                        rows.push((2, vec![Span::styled(part.iter().collect::<String>(), s.style)]));
+                    }
+                    rows.push((KEY, vec![]));
+                    used = 0;
+                    continue;
+                }
+                if used > 0 && used + n > room {
+                    rows.push((KEY, vec![]));
+                    used = 0;
+                }
+                if used == 0 {
+                    word = word.trim_start().to_string();
+                }
+                while word.trim_end().chars().count() > room - used {
+                    let head: String = word.chars().take(room - used).collect();
+                    word = word.chars().skip(room - used).collect();
+                    rows.last_mut().unwrap().1.push(Span::styled(head, s.style));
+                    rows.push((KEY, vec![]));
+                    used = 0;
+                }
+                used += word.chars().count();
+                rows.last_mut().unwrap().1.push(Span::styled(word, s.style));
+            }
+        }
+        let mut key = Some(line.spans[0].clone());
+        for (indent, row) in rows.into_iter().filter(|(_, r)| r.iter().any(|s| !s.content.trim().is_empty())) {
+            if indent != KEY && let Some(k) = key.take() {
+                out.push(Line::from(k));
+            }
+            let mut row = row;
+            if let Some(last) = row.last_mut() {
+                *last = Span::styled(last.content.trim_end().to_string(), last.style);
+            }
+            let lead = match key.take() {
+                Some(k) if indent == KEY => k,
+                _ => Span::raw(" ".repeat(indent)),
+            };
+            out.push(Line::from(std::iter::once(lead).chain(row).collect::<Vec<_>>()));
+        }
+    }
+    Text::from(out)
+}
+
 fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
     items.iter().map(|i| (i.clone(), color)).collect()
 }
@@ -867,16 +941,7 @@ fn aur_details(lines: &mut Vec<Line<'static>>, a: &native_core::aur::AurPkg) {
 }
 
 fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
-    let Some(row) = app.current() else {
-        let why = match app.view {
-            View::Downgrade => "no cached older version matches: native goes back to versions kept in the package cache",
-            View::Updates => "everything is up to date",
-            View::Orphans => "no orphans",
-            View::Apps => "nothing sandboxed, and native has settings for no app",
-            _ => "nothing matches",
-        };
-        return Text::from(Span::styled(why, Style::new().fg(DIM)));
-    };
+    let Some(row) = app.current() else { return Text::default() };
     if app.view == View::Apps {
         return data.apps.iter().find(|i| i.name == row.name).map(|i| apps::preview(i, width)).unwrap_or_default();
     }
@@ -909,7 +974,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 lines.push(kv_line("note", vec![Span::styled(n.clone(), Style::new().fg(GREEN))]));
             }
             if data.foreign.contains(&p.name) {
-                lines.push(kv_line("repo", vec![Span::styled("none", Style::new().fg(YELLOW)), Span::styled("  nothing updates it; on forge it would be", Style::new().fg(DIM))]));
+                lines.push(kv_line("repo", vec![Span::styled("none", Style::new().fg(YELLOW)), Span::styled("  no repo has it, so nothing updates it", Style::new().fg(DIM))]));
             }
             if let Some(s) = sp
                 && s.pkg.version != p.version
@@ -974,6 +1039,9 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
 
 fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     app.hit.buttons.clear();
+    if app.menu.is_none() && app.note.is_none() && app.perms.is_none() && app.confirm.is_none() {
+        app.focus = 0;
+    }
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(5), Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
     f.render_widget(Paragraph::new(header(data)), top);
 
@@ -1044,8 +1112,8 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         ew = ew.max(r.extra.chars().count());
     }
     let room = width.saturating_sub(4 + 3);
-    let ew = ew.min(16);
-    let vw = vw.min(16).min(room / 4);
+    let ew = ew.min(20);
+    let vw = vw.min(26).min(room / 3);
     let nw = nw.min(room.saturating_sub(vw + ew).max(8)).min(32);
     let fit = |s: &str, w: usize| -> String {
         let n = s.chars().count();
@@ -1083,6 +1151,22 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let mut window = ListState::default();
     window.select(app.state.selected().map(|s| s - app.top));
     f.render_stateful_widget(list, la, &mut window);
+    if app.shown.is_empty() {
+        let why = if !app.rows.is_empty() {
+            format!("nothing matches \u{201c}{}\u{201d}", app.query)
+        } else {
+            match app.view {
+                View::Downgrade => "Nothing to go back to: no older version of an installed package is in the cache.",
+                View::Updates => "Everything is up to date.",
+                View::Orphans => "No orphans: every dependency is still needed by something.",
+                View::Apps => "Nothing is sandboxed. Ctrl+S on a package in Install or Remove sandboxes it.",
+                View::History => "Nothing has been installed or removed yet.",
+                _ => "No packages: Ctrl+R downloads the package lists.",
+            }
+            .to_string()
+        };
+        f.render_widget(Paragraph::new(Span::styled(why, Style::new().fg(DIM))).wrap(Wrap { trim: true }), Rect::new(la.x + 2, la.y, la.width.saturating_sub(4), la.height));
+    }
 
     let title = " Package Details ".to_string();
     let button = " ^P source ";
@@ -1090,10 +1174,24 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let bw = button.chars().count() as u16;
     app.hit.source = Rect::new((right.x + right.width).saturating_sub(bw + 1), right.y, bw, 1);
     let pw = rb.inner(right).width as usize;
-    f.render_widget(Paragraph::new(preview(app, data, pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
+    f.render_widget(Paragraph::new(hang(preview(app, data, pw), pw)).block(rb).wrap(Wrap { trim: false }).scroll((app.preview_scroll, 0)), right);
 
     let hint = if app.versions_of.is_some() { "Enter downgrade to it · Esc back" } else { app.view.hint() };
-    let keys = std::iter::once(format!(" {hint}")).chain(KEYS.iter().map(|(k, d)| format!("{k} {d}"))).collect::<Vec<_>>().join(" · ");
+    // Whole keys only, as many as fit; "? all keys" always does.
+    let rest: Vec<String> = KEYS.iter().map(|(k, d)| format!("{k} {d}")).collect();
+    let room = foot.width as usize;
+    let mut keys = String::new();
+    for (i, item) in hint.split(" · ").map(String::from).chain(rest.iter().cloned()).enumerate() {
+        let add = if i == 0 { format!(" {item}") } else { format!(" · {item}") };
+        let reserve = if keys.contains(&rest[0]) || item == rest[0] { 0 } else { rest[0].chars().count() + 3 };
+        if keys.chars().count() + add.chars().count() + reserve > room {
+            if reserve > 0 {
+                keys.push_str(&format!(" · {}", rest[0]));
+            }
+            break;
+        }
+        keys.push_str(&add);
+    }
     f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
 
     if let Some((sel, targets)) = &app.menu {
@@ -1123,7 +1221,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         app.hit.menu = Rect::new(inner.x, inner.y, inner.width, REMOVE_HOW.len() as u16);
         let at = Rect::new(inner.x + 1, inner.y + lines.len() as u16 + 1, inner.width.saturating_sub(2), 1);
         f.render_widget(Paragraph::new(lines), inner);
-        app.hit.buttons = buttons(f, at, &[("Remove", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "↑↓ or 1-7");
+        app.hit.buttons = buttons(f, at, &[("Remove", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "↑↓ or 1-7", app.focus);
     }
 
     if let Some((name, text)) = &app.note {
@@ -1142,14 +1240,14 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
             Line::from(vec![Span::raw(" "), Span::styled(shown, Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))]),
         ];
         f.render_widget(Paragraph::new(lines), inner);
-        app.hit.buttons = buttons(f, Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1), &[("Save", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "empty clears it");
+        app.hit.buttons = buttons(f, Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1), &[("Save", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "empty clears it", app.focus);
     }
 
     if let Some(p) = &mut app.perms {
-        app.hit.buttons = p.draw(f);
+        app.hit.buttons = p.draw(f, app.focus);
     }
     if let Some(c) = &app.confirm {
-        app.hit.buttons = c.draw(f);
+        app.hit.buttons = c.draw(f, app.focus);
     }
 
     if let Some(scroll) = app.help {
@@ -1403,6 +1501,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         perms: None,
         confirm: None,
         then_perms: None,
+        focus: 0,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1441,6 +1540,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         {
             app.perms = Some(apps::Perms::open(i));
         }
+        // NATIVE_TUI_FOCUS=n: the box's nth button lit.
+        app.focus = std::env::var("NATIVE_TUI_FOCUS").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
         // NATIVE_TUI_HELP=n: the keys popup, scrolled n lines.
         if let Some(n) = std::env::var_os("NATIVE_TUI_HELP") {
             app.help = Some(n.to_string_lossy().parse().unwrap_or(0));
@@ -1474,14 +1575,34 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
             if app.source.as_ref().is_some_and(|s| s.waiting()) && !event::poll(std::time::Duration::from_millis(100))? {
                 continue;
             }
-            let (code, modifiers) = match event::read()? {
-                Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press | KeyEventKind::Repeat, .. }) => (code, modifiers),
+            let (mut code, modifiers, clicked) = match event::read()? {
+                Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press | KeyEventKind::Repeat, .. }) => (code, modifiers, false),
                 Event::Mouse(m) => match mouse(&mut app, &data, m) {
-                    Some(c) => (c, KeyModifiers::NONE),
+                    Some(c) => (c, KeyModifiers::NONE, true),
                     None => continue,
                 },
                 _ => continue,
             };
+            // A box's buttons: ←/→ move between them, Enter presses the lit one.
+            if !clicked && app.source.is_none() && !app.hit.buttons.is_empty() {
+                let n = app.hit.buttons.len();
+                match code {
+                    KeyCode::Left | KeyCode::BackTab => {
+                        app.focus = (app.focus + n - 1) % n;
+                        continue;
+                    }
+                    KeyCode::Right => {
+                        app.focus = (app.focus + 1) % n;
+                        continue;
+                    }
+                    KeyCode::Tab if app.confirm.is_some() => {
+                        app.focus = (app.focus + 1) % n;
+                        continue;
+                    }
+                    KeyCode::Enter => code = app.hit.buttons[app.focus.min(n - 1)].1,
+                    _ => {}
+                }
+            }
             let ctrl = modifiers.contains(KeyModifiers::CONTROL);
             let alt = modifiers.contains(KeyModifiers::ALT);
             let shift = modifiers.contains(KeyModifiers::SHIFT);
@@ -1498,7 +1619,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
                 _ if app.confirm.is_some() => match code {
-                    KeyCode::Enter => {
+                    KeyCode::Enter | KeyCode::Char('y') => {
                         if let Some(c) = app.confirm.take() {
                             if !c.known {
                                 app.then_perms = Some(c.name.clone());
@@ -1506,7 +1627,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             action = Some((vec![vec!["sandbox".into(), c.name]], true));
                         }
                     }
-                    KeyCode::Esc | KeyCode::Char('q') => app.confirm = None,
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => app.confirm = None,
                     _ => {}
                 },
                 _ if app.perms.is_some() => {
