@@ -96,9 +96,27 @@ impl Default for Config {
     }
 }
 
+/// Names treated as prebuilt (.0) or not (.1) for this run, ahead of
+/// native.toml: a change being tried, written down only once it went through.
+/// NATIVE_PREBUILT (names, space-separated) starts .0 off.
+static PREBUILT_TRY: std::sync::LazyLock<std::sync::Mutex<(Vec<String>, Vec<String>)>> = std::sync::LazyLock::new(|| {
+    let add = std::env::var("NATIVE_PREBUILT").map(|v| v.split_whitespace().map(String::from).collect()).unwrap_or_default();
+    std::sync::Mutex::new((add, vec![]))
+});
+
+pub fn prebuilt_try(add: &[String], drop: &[String]) {
+    let mut o = PREBUILT_TRY.lock().unwrap();
+    o.0.extend(add.iter().cloned());
+    o.1.extend(drop.iter().cloned());
+}
+
 impl Config {
     pub fn is_prebuilt(&self, name: &str) -> bool {
-        !self.prebuilt.is_empty() && crate::hooks::patterns_match(&self.prebuilt, name)
+        let o = PREBUILT_TRY.lock().unwrap();
+        if o.1.iter().any(|n| n == name) {
+            return false;
+        }
+        o.0.iter().any(|n| n == name) || (!self.prebuilt.is_empty() && crate::hooks::patterns_match(&self.prebuilt, name))
     }
 
     pub fn is_upstream(&self, repo: &str) -> bool {

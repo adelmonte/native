@@ -110,8 +110,6 @@ pub struct Stats {
     pub repos: String,
     /// Packages the plan changes; None before planning.
     pub updates: Option<usize>,
-    /// When the last change was made, and how many packages it touched.
-    pub last: Option<(String, i64)>,
 }
 
 const ART: [&str; 4] = [
@@ -128,15 +126,12 @@ pub fn header(s: &Stats) {
         Some(n) => format!("{} {}", cb(YELLOW, n), d(if n == 1 { "update" } else { "updates" })),
         None => String::new(),
     };
-    let last = match &s.last {
-        Some((when, n)) => format!("{} {when} {}", d("last change"), d(format!("({n} {})", if *n == 1 { "package" } else { "packages" }))),
-        None => d("no changes by native yet"),
-    };
+    // Three lines beside the art's lower three.
     let right = [
+        String::new(),
         format!("{} {}", cb(FROST, "native"), d(format!("{} · {}", env!("CARGO_PKG_VERSION"), s.repos))),
-        format!("{}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("orphans", s.orphans.to_string())),
-        format!("{}  {}  {}", kv("sandboxed", s.apps.to_string()), kv("cache", human(s.cache)), updates),
-        last,
+        format!("{}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string())),
+        format!("{}  {}", kv("cache", human(s.cache)), updates),
     ];
     for (art, r) in ART.iter().zip(right) {
         out!("{} {r}", c(WHITE, art));

@@ -344,11 +344,15 @@ fn run(mut cli: Cli) -> Result<()> {
     let Some(cmd) = cli.cmd.take() else { return browser() };
     match cmd {
         Cmd::Install { ref packages, prebuilt: true, ref tx, .. } if !tx.dry_run && !packages.iter().any(|p| p.contains(".pkg.tar") || p.contains('/')) => {
-            // Recorded first, so the lists this install reads already leave forge's copy out.
-            set_prebuilt(&cli, packages, true, None)?;
+            // The install runs with them treated as prebuilt (forge's copy left
+            // out of its lists); they're written to native.toml only once in.
             let mut again = std::env::args().filter(|a| a != "--prebuilt").collect::<Vec<_>>();
             again.remove(0);
-            let status = std::process::Command::new(std::env::current_exe()?).args(&again).status()?;
+            let status = std::process::Command::new(std::env::current_exe()?).args(&again).env("NATIVE_PREBUILT", packages.join(" ")).status()?;
+            let have: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| packages.contains(n)).collect();
+            if status.success() && !have.is_empty() {
+                set_prebuilt(&cli, &have, true, None)?;
+            }
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
             }
@@ -974,7 +978,7 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
     Ok(pkgs)
 }
 
-fn header_stats(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package]) -> ui::Stats {
+fn header_stats(cfg: &Config, root: &Path, installed: &[pkginfo::Package]) -> ui::Stats {
     let cache = std::fs::read_dir(in_root(root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
     let repos = match cfg.upstream.len() {
         0 => cfg.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -988,7 +992,6 @@ fn header_stats(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Packag
         cache,
         repos,
         updates: None,
-        last: db.last_change().ok().flatten().map(|(t, n)| (ui::when(t), n)),
     }
 }
 
@@ -1021,7 +1024,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     let installed = db.packages()?;
     resolve::relax(resolve::Relax { nodeps: args.nodeps, assume: args.assume_installed.iter().map(|s| resolve::assumed(s)).collect() });
     if header && app.is_none() {
-        ui::header(&header_stats(&cfg, &cli.root, &db, &installed));
+        ui::header(&header_stats(&cfg, &cli.root, &installed));
     }
     let plan = make_plan(&cfg, &db, &installed)?;
     for n in &plan.notes {
@@ -1349,6 +1352,30 @@ fn set_prebuilt(cli: &Cli, names: &[String], on: bool, swap: Option<&TxArgs>) ->
             list.retain(|p| p != n);
         }
     }
+    // The swap first, with the change only tried: answering no (or a failure)
+    // leaves native.toml as it was.
+    if let Some(tx) = swap {
+        let installed: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| names.contains(n)).collect();
+        if !installed.is_empty() {
+            if on {
+                native_core::config::prebuilt_try(names, &[]);
+            } else {
+                native_core::config::prebuilt_try(&[], names);
+            }
+            transact(cli, tx, false, |cfg, db, have| {
+                let repo = fetch::cached(cfg, &cli.root)?;
+                let hold: Vec<String> = db.holds()?.into_keys().collect();
+                let mut plan = resolve::update_with(have, &repo, &hold, on)?;
+                plan.install.retain(|i| installed.contains(&i.sp.pkg.name));
+                plan.remove.retain(|r| installed.contains(&r.name));
+                plan.notes.retain(|n| installed.iter().any(|i| n.starts_with(&format!("{i}:"))));
+                Ok(plan)
+            })?;
+            if tx.dry_run {
+                return Ok(());
+            }
+        }
+    }
     let line = Config::prebuilt_line(&list);
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     if let Some(i) = lines.iter().position(|l| l.trim_start().starts_with("prebuilt") && l.contains('=')) {
@@ -1367,20 +1394,6 @@ fn set_prebuilt(cli: &Cli, names: &[String], on: bool, swap: Option<&TxArgs>) ->
         ui::ok(format!("prebuilt: {}: the distro's binaries, and forge won't build them", names.join(" ")));
     } else {
         ui::ok(format!("not prebuilt: {}: forge builds them again", names.join(" ")));
-    }
-    if let Some(tx) = swap {
-        let installed: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| names.contains(n)).collect();
-        if !installed.is_empty() {
-            transact(cli, tx, false, |cfg, db, have| {
-                let repo = fetch::cached(cfg, &cli.root)?;
-                let hold: Vec<String> = db.holds()?.into_keys().collect();
-                let mut plan = resolve::update_with(have, &repo, &hold, on)?;
-                plan.install.retain(|i| installed.contains(&i.sp.pkg.name));
-                plan.remove.retain(|r| installed.contains(&r.name));
-                plan.notes.retain(|n| installed.iter().any(|i| n.starts_with(&format!("{i}:"))));
-                Ok(plan)
-            })?;
-        }
     }
     // Tell forge now, as the forge-track hook does after a transaction: as
     // the user whose SSH key reaches the server, in the background.

@@ -275,7 +275,7 @@ impl Perms {
         }
     }
 
-    pub fn draw(&mut self, f: &mut ratatui::Frame) {
+    pub fn draw(&mut self, f: &mut ratatui::Frame) -> Vec<(Rect, KeyCode)> {
         let area = f.area();
         let pw = self.rows.iter().filter_map(|r| r.value.as_ref()).map(|v| v.chars().count()).max().unwrap_or(0);
         let w = (pw.max(34) as u16 + 22).min(area.width.saturating_sub(4));
@@ -307,8 +307,9 @@ impl Perms {
             Some(t) => lines.push(Line::from(vec![Span::styled(" add folder: ", Style::new().fg(FROST)), Span::styled(t.clone(), Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))])),
             None => lines.push(Line::styled(" Space toggle · a add a folder · Ctrl+R defaults", Style::new().fg(DIM))),
         }
-        lines.push(Line::styled(if self.adding.is_some() { " Enter add · Esc cancel" } else { " Enter save · Esc cancel" }, Style::new().fg(DIM)));
+        let at = Rect::new(inner.x + 1, inner.y + lines.len() as u16, inner.width.saturating_sub(2), 1);
         f.render_widget(Paragraph::new(lines), inner);
+        crate::buttons(f, at, &[(if self.adding.is_some() { "Add" } else { "Save" }, KeyCode::Enter), ("Cancel", KeyCode::Esc)], "")
     }
 }
 
@@ -368,10 +369,12 @@ pub struct Confirm {
     pub warnings: Vec<String>,
     /// native has settings made for it.
     pub known: bool,
+    /// Installed with no launcher: it gets a terminal program's plain settings.
+    pub terminal: bool,
 }
 
 impl Confirm {
-    pub fn draw(&self, f: &mut ratatui::Frame) {
+    pub fn draw(&self, f: &mut ratatui::Frame) -> Vec<(Rect, KeyCode)> {
         let area = f.area();
         let w = 72.min(area.width.saturating_sub(4));
         let text_w = (w as usize).saturating_sub(6);
@@ -384,6 +387,8 @@ impl Confirm {
         };
         let what = if self.known {
             format!("{} moves into its own root with its libraries, using the settings native has for it. Its data stays where Flatpak kept it.", self.name)
+        } else if self.terminal {
+            format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It has no launcher, so it's set up as a terminal program and starts with nothing: no display, audio, GPU, network or folders. Its permissions open next so you can grant what it needs.", self.name)
         } else {
             format!("{} moves into its own root with its libraries and goes off the system, with what only it needed. It starts with display, audio and GPU only: no network, no folders. Its permissions open next so you can grant what it needs.", self.name)
         };
@@ -395,7 +400,8 @@ impl Confirm {
             }
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled(if self.warnings.is_empty() { "Enter sandbox it · Esc cancel" } else { "Enter sandbox it anyway · Esc cancel" }, Style::new().fg(DIM)));
+        let row = lines.len() as u16;
+        lines.push(Line::raw(""));
         let h = (lines.len() as u16 + 4).min(area.height);
         let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
         let b = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(BORDER)).title(Span::styled(format!(" Sandbox {} ", self.name), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
@@ -403,6 +409,7 @@ impl Confirm {
         f.render_widget(Clear, r);
         f.render_widget(b, r);
         f.render_widget(Paragraph::new(lines), Rect::new(inner.x + 1, inner.y + 1, inner.width.saturating_sub(2), inner.height.saturating_sub(1)));
+        crate::buttons(f, Rect::new(inner.x + 1, inner.y + 1 + row, inner.width.saturating_sub(2), 1), &[(if self.warnings.is_empty() { "Sandbox" } else { "Sandbox anyway" }, KeyCode::Enter), ("Cancel", KeyCode::Esc)], "")
     }
 }
 

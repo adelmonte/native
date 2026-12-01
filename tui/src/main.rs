@@ -154,7 +154,6 @@ struct Data {
     history: Vec<HistoryRow>,
     updates: Vec<(String, String, String)>,
     cache: u64,
-    last: Option<(String, i64)>,
     /// Cached versions older than the installed one, newest first.
     older: BTreeMap<String, Vec<String>>,
     /// What each name installs as now: the lists from the last update.
@@ -218,7 +217,6 @@ impl Data {
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
-            last: db.last_change().ok().flatten().map(|(t, n)| (native_core::ui::when(t), n)),
             cfg,
             installed,
             repo,
@@ -443,6 +441,8 @@ struct Hit {
     menu: Rect,
     /// The details pane's "source" button.
     source: Rect,
+    /// The open box's buttons, and the key each stands for.
+    buttons: Vec<(Rect, KeyCode)>,
 }
 
 /// How well `name` matches `q`: lower is better; None if it doesn't.
@@ -708,7 +708,8 @@ impl App {
         let files = if data.installed.iter().any(|p| p.name == name) { data.db.package(&name).ok().flatten().map(|p| p.files).unwrap_or_default() } else { vec![] };
         let g = Graph::new(&data.installed);
         let needed = g.needed_by(&name);
-        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), name });
+        let terminal = !files.is_empty() && !files.iter().any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop"));
+        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), terminal, name });
     }
 
     fn targets(&self) -> Vec<String> {
@@ -738,33 +739,34 @@ fn header(data: &Data) -> Text<'static> {
     let g = Graph::new(&data.installed);
     let upstream = data.cfg.upstream.len();
     let mut lines = vec![];
+    let updates = if data.updates.is_empty() {
+        vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
+    } else {
+        vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(if data.updates.len() == 1 { " update" } else { " updates" }, Style::new().fg(DIM))]
+    };
+    let refreshed = match data.checked.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+        Some(d) => Span::styled(native_core::ui::when(d.as_secs() as i64), Style::new().fg(SNOW)),
+        None => Span::styled("never", Style::new().fg(YELLOW)),
+    };
+    let gap = || vec![Span::raw("  ")];
+    // Three lines, each a little longer than the one above, beside the art's lower three.
     let rows: [Vec<Span>; 4] = [
+        vec![],
         vec![
             Span::styled("native ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
             Span::styled(format!("{} · forge{}", env!("CARGO_PKG_VERSION"), if upstream > 0 { format!(" + {upstream} upstream") } else { String::new() }), Style::new().fg(DIM)),
-            Span::styled(" · checked ", Style::new().fg(DIM)),
-            match data.checked.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
-                Some(d) => Span::styled(native_core::ui::when(d.as_secs() as i64), Style::new().fg(SNOW)),
-                None => Span::styled("never", Style::new().fg(YELLOW)),
-            },
         ],
-        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
         [
+            kv("packages", data.installed.len().to_string()),
+            gap(),
+            kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()),
+            gap(),
             kv("sandboxed", data.apps.iter().filter(|a| a.installed()).count().to_string()),
-            vec![Span::raw("  ")],
-            kv("cache", native_core::ui::human(data.cache)),
-            vec![Span::raw("  ")],
-            if data.updates.is_empty() {
-                vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
-            } else {
-                vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(if data.updates.len() == 1 { " update" } else { " updates" }, Style::new().fg(DIM))]
-            },
+            gap(),
+            kv("orphans", g.orphans().len().to_string()),
         ]
         .concat(),
-        match &data.last {
-            Some((when, n)) => vec![Span::styled("last change ", Style::new().fg(DIM)), Span::styled(when.clone(), Style::new().fg(SNOW)), Span::styled(format!(" ({n})"), Style::new().fg(DIM))],
-            None => vec![Span::styled("no changes by native yet", Style::new().fg(DIM))],
-        },
+        [kv("cache", native_core::ui::human(data.cache)), gap(), updates, gap(), vec![Span::styled("repos refreshed ", Style::new().fg(DIM)), refreshed]].concat(),
     ];
     for (art, r) in ART.iter().zip(rows) {
         let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(WHITE))];
@@ -772,6 +774,29 @@ fn header(data: &Data) -> Text<'static> {
         lines.push(Line::from(spans));
     }
     Text::from(lines)
+}
+
+/// A box's buttons on one row, as nattop draws them: the first is what Enter
+/// does. Returns where each is, for the mouse. `hint` follows them, dim.
+pub(crate) fn buttons(f: &mut ratatui::Frame, row: Rect, items: &[(&str, KeyCode)], hint: &str) -> Vec<(Rect, KeyCode)> {
+    let mut hits = vec![];
+    let mut x = row.x;
+    for (i, (label, key)) in items.iter().enumerate() {
+        let text = format!(" {label} ");
+        let w = (text.chars().count() as u16).min(row.right().saturating_sub(x));
+        if w == 0 {
+            break;
+        }
+        let r = Rect::new(x, row.y, w, 1);
+        let style = if i == 0 { Style::new().fg(FROST).add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { Style::new().fg(DIM).add_modifier(Modifier::REVERSED) };
+        f.render_widget(Span::styled(text, style), r);
+        hits.push((r, *key));
+        x += w + 1;
+    }
+    if !hint.is_empty() && x + 1 < row.right() {
+        f.render_widget(Span::styled(hint.to_string(), Style::new().fg(DIM)), Rect::new(x + 1, row.y, row.right() - x - 1, 1));
+    }
+    hits
 }
 
 const KEY: usize = 14;
@@ -949,6 +974,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
 }
 
 fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
+    app.hit.buttons.clear();
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(5), Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
     f.render_widget(Paragraph::new(header(data)), top);
 
@@ -1095,10 +1121,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
                 Span::styled(format!("{:<fw$} ", flags.join(" ")), style.fg(DIM)),
             ]));
         }
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(" ↑↓ or 1-7 · Enter remove · Esc cancel", Style::new().fg(DIM)));
         app.hit.menu = Rect::new(inner.x, inner.y, inner.width, REMOVE_HOW.len() as u16);
+        let at = Rect::new(inner.x + 1, inner.y + lines.len() as u16 + 1, inner.width.saturating_sub(2), 1);
         f.render_widget(Paragraph::new(lines), inner);
+        app.hit.buttons = buttons(f, at, &[("Remove", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "↑↓ or 1-7");
     }
 
     if let Some((name, text)) = &app.note {
@@ -1115,17 +1141,16 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         let shown: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
         let lines = vec![
             Line::from(vec![Span::raw(" "), Span::styled(shown, Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))]),
-            Line::raw(""),
-            Line::styled(" Enter save (empty clears it) · Esc cancel", Style::new().fg(DIM)),
         ];
         f.render_widget(Paragraph::new(lines), inner);
+        app.hit.buttons = buttons(f, Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1), &[("Save", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "empty clears it");
     }
 
     if let Some(p) = &mut app.perms {
-        p.draw(f);
+        app.hit.buttons = p.draw(f);
     }
     if let Some(c) = &app.confirm {
-        c.draw(f);
+        app.hit.buttons = c.draw(f);
     }
 
     if let Some(scroll) = app.help {
@@ -1285,6 +1310,11 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
         s.mouse(m);
         return None;
     }
+    if m.kind == MouseEventKind::Down(MouseButton::Left)
+        && let Some(&(_, key)) = app.hit.buttons.iter().find(|(r, _)| r.contains(at))
+    {
+        return Some(key);
+    }
     if app.note.is_some() {
         return None;
     }
@@ -1403,6 +1433,9 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         }
         if std::env::var_os("NATIVE_TUI_NOTE").is_some() {
             app.open_note(&data);
+        }
+        if std::env::var_os("NATIVE_TUI_SANDBOX").is_some() {
+            app.ask_sandbox(&data);
         }
         if std::env::var_os("NATIVE_TUI_PERMS").is_some()
             && let Some(i) = app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name))
