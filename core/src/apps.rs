@@ -35,8 +35,7 @@ pub fn store() -> PathBuf {
     Path::new(DIR).join(".store")
 }
 
-/// The apps installed, by name.
-pub fn list() -> Vec<String> {
+fn roots() -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(DIR)
         .into_iter()
         .flatten()
@@ -47,6 +46,23 @@ pub fn list() -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+fn empty(name: &str) -> bool {
+    crate::db::Db::open(&db_path(name)).and_then(|d| d.packages()).is_ok_and(|p| p.is_empty())
+}
+
+/// The apps installed, by name. A root nothing went into (a first install
+/// stopped partway) isn't one.
+pub fn list() -> Vec<String> {
+    roots().into_iter().filter(|n| !empty(n)).collect()
+}
+
+/// Delete roots nothing went into. Call with the lock held.
+pub fn remove_empty() {
+    for n in roots().into_iter().filter(|n| empty(n)) {
+        let _ = std::fs::remove_dir_all(root(&n));
+    }
 }
 
 /// What an app may use. Everything is off unless allowed.
@@ -107,7 +123,10 @@ impl App {
     /// The packages its root has on purpose.
     pub fn packages(&self, global: &App) -> Vec<String> {
         let mut v = vec![self.package.clone()];
-        v.extend(global.with.iter().cloned());
+        // global's are the GPU's drivers: only for an app allowed the GPU.
+        if self.allow.gpu {
+            v.extend(global.with.iter().cloned());
+        }
         v.extend(self.with.iter().cloned());
         v.dedup();
         v

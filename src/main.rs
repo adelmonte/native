@@ -1135,10 +1135,21 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
 /// `native sandbox`: each package into its own root, then off the system if it was there.
 fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
     let _lists = AppLists::on();
+    if !tx.dry_run && running_as_root() {
+        // One stopped partway before (Ctrl+C mid-download): start clean.
+        let _lock = tx::Lock::take(&Config::load(&in_root(&cli.root, &cli.config))?, &cli.root)?;
+        apps::remove_empty();
+    }
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     for name in packages {
-        let app = apps::load(name)?;
+        let mut app = apps::load(name)?;
+        // A program with no launcher is a terminal one: plain settings give it
+        // no screen, sound or GPU (and so none of the GPU's drivers).
+        let terminal = !apps::known(name) && Db::open(&cli.db)?.package(&app.package)?.is_some_and(|p| !p.files.iter().any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop")));
+        if terminal {
+            app.allow = apps::Allow::default();
+        }
         resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
         let wanted = app.packages(&global);
         out!("");
@@ -1178,7 +1189,8 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
         }
         if !apps::known(name) {
             apps::save(&app)?;
-            ui::ok(format!("plain settings written to {}/{name}.toml: the screen, sound and the GPU", apps::SETTINGS));
+            let what = if terminal { "a terminal program: no screen, sound or GPU" } else { "the screen, sound and the GPU" };
+            ui::ok(format!("plain settings written to {}/{name}.toml: {what}", apps::SETTINGS));
         }
         apps::prepare(name)?;
         let exported = apps::export(&app)?;
@@ -1294,6 +1306,8 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         out!("   {}", ui::d(&current.join(", ")));
     }
     if !tx.dry_run {
+        let _lock = tx::Lock::take(&Config::load(&in_root(&cli.root, &cli.config))?, &cli.root)?;
+        apps::remove_empty();
         apps::prune_store();
     }
     Ok(())

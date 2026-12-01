@@ -1,4 +1,5 @@
 # What every app gets. Your changes go in /etc/native/apps/global.toml.
+# with: the GPU's drivers, for apps allowed the GPU.
 with = ["mesa", "vulkan-intel", "intel-media-driver"]
 prefer = ["pipewire-jack", "qt6-multimedia-ffmpeg"]
 
