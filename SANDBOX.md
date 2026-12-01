@@ -11,8 +11,8 @@ changes as decisions are made.
 - Installing the apps on the host instead drags in huge dependency piles
   (Blender, Inkscape, Anki, Chromium, OBS, Steam) and they break when a host
   library moves.
-- Flathub isn't needed: the packages come from the same places as the host's
-  (forge, then the Artix repos as upstream fallback).
+- Flathub isn't needed: the packages come from the repos the host already
+  uses (the distro's, and forge for what the distro lacks).
 
 ## Decisions so far
 
@@ -37,11 +37,25 @@ changes as decisions are made.
 - **Data stays where Flatpak kept it:** `~/.var/app/<id>`, used in place.
   Nothing is copied or moved, and removing Flatpak leaves it alone (never
   `flatpak uninstall --delete-data`).
-- **Wayland only.** There is no XWayland here, so Steam is out (it needs
-  X11). Upscayl is dropped (Electron). xemu and Ladybird become apps too.
-- **App roots take the Artix binaries as they are**, unless forge already
-  builds a package for the host. forge keeps app packages in its tree but
-  never adopts their dependencies.
+- **Wayland only on the host.** Steam needs X11, so its root carries
+  xwayland-satellite and Xwayland and starts them inside the sandbox (`wrap`
+  in its settings): its windows are ordinary Wayland windows and nothing X11
+  is installed on the system. Upscayl is dropped (Electron).
+- **Apps are prebuilt.** An app root takes the distro's binaries first, and
+  forge's only for a name no distro repo has. Nothing is compiled for an app:
+  a tuned build doesn't make it smaller, and mixing forge's libraries with
+  the distro's programs broke Anki and OBS (icu). What no distro repo has
+  comes as the vendor's own binary: an AUR `-bin` recipe that forge runs and
+  publishes without compiling (Blender, xemu, Ladybird, Audacity 4, Zoom).
+  forge keeps those recipes in its tree and never adopts an app's
+  dependencies.
+- **A root is the package's whole dependency closure**, so the package
+  decides its size: the distro's blender made a 4.8 GiB root (compilers,
+  Intel oneAPI), blender.org's binary a 2.1 GiB one. Roots leave out headers,
+  docs, man pages and pkg-config files (`apps::SKIP`).
+- **`never` in native.toml** (here `["*systemd*"]`) hides packages from every
+  list, roots included. Programs built for Arch that load libsystemd.so.0 get
+  elogind's: each root has the same link the host does.
 
 ## CLI
 
@@ -122,22 +136,41 @@ Example `/usr/share/native/apps/zoom.toml`:
 ```toml
 package = "zoom"
 id = "us.zoom.Zoom"
-command = "/opt/zoom/ZoomLauncher"
+vendor = true
+command = ["/opt/zoom/ZoomLauncher"]
 
 [allow]
 wayland = true
 audio = true
 gpu = true
-camera = true
 network = true
-dbus = { talk = ["org.freedesktop.portal.*", "org.freedesktop.Notifications"] }
-files = ["~/Downloads:rw"]
+camera = true
+files = ["~/Downloads"]
+persistent = [".zoom"]
+dbus = ["org.freedesktop.ScreenSaver", "org.freedesktop.Notifications"]
+dbus_own = ["org.kde.*"]
 ```
 
-## native-tui: the Apps view (done)
+Other settings, beside `[allow]`:
 
-- The seventh tab, "Apps": sandboxed apps, then the ones native has settings
-  for, marked "flatpak" while Flatpak still has them.
+| Setting | Does |
+|---|---|
+| `with` | more packages in the root (a Qt style, libraries a binary loads without declaring them) |
+| `prefer` | which package to take when several provide what it needs |
+| `command` | what `native run` starts, when it isn't the launcher's command |
+| `wrap` | put in front of whatever starts, launchers included: a helper that has to be up first, ending in `exec "$@"` (Steam's X server and private session bus) |
+| `no_flatpak_info` | no `/.flatpak-info`, for a program that acts differently when it finds one (Steam asks for Flatpak's own services) |
+| `vendor` | its package wraps the vendor's binary though its name doesn't end in `-bin`: shown as prebuilt |
+| `[env]` | environment variables |
+
+## native-tui: the Sandboxed tab (done)
+
+- The seventh tab, "Sandboxed": sandboxed apps, then the ones native has
+  settings for. Each row says `prebuilt` (a distro's or the vendor's binary)
+  or `forge` (compiled on the build server).
+- Ctrl+S on a package in Install or Remove sandboxes it, after a box with
+  warnings drawn from what the package is. One only the AUR has goes through
+  forge first.
 - Enter on an app not sandboxed sandboxes it; on a sandboxed one it opens the
   permissions box: Space toggles, a adds a folder, Ctrl+R goes back to the
   defaults, Enter saves (through `native allow`/`deny`).
@@ -146,8 +179,8 @@ files = ["~/Downloads:rw"]
 ## Moving off Flatpak
 
 - Zoom, Anki, Inkscape, Audacity (4.0, upstream's own build), Blender, OBS,
-  Chromium, xemu, Ladybird. Flatseal just goes. Steam and Upscayl don't
-  come along.
+  Chromium, xemu, Ladybird, Steam. Flatseal just goes. Upscayl doesn't come
+  along.
 - Then remove flatpak and its stack. ~/.var/app stays.
 
 ## Hard cases
@@ -167,16 +200,14 @@ files = ["~/Downloads:rw"]
    launcher export, `update` covering app roots, `unsandbox` (and
    `--delete`), `reset`, the Sandboxed tab, Ctrl+S with warnings.
 2. Done: every Flatpak app moved (Zoom, Anki, Inkscape, Audacity 4,
-   Blender, OBS, Chromium, xemu, Ladybird); Flatpak removed, ~/.var/app kept,
+   Blender, OBS, Chromium, xemu, Ladybird, then Steam); Flatpak removed, ~/.var/app kept,
    overrides backed up in ~/.local/share/native/flatpak-overrides-backup.
-3. Tuned builds: forge's second repo, `sandboxed` (http://<server>:8081/sandboxed).
-   `forge add --sandboxed <pkg>` takes a package without its dependencies;
-   it builds for this CPU in its own chroot (chroot-sandboxed) whose
-   pacman.conf lists the distro's repos first and forge's last, so it links
-   what the app root has. In /etc/native.toml it's a `[[repos]]` with
-   `apps = true`: refreshed softly, never in the system's lists; inside an app
-   it comes first, then the distro, then forge. The next `native update`
-   swaps the tuned build in. Zoom stays the upstream binary (closed source).
+3. Tried and dropped: tuned builds of the apps (a second forge repo,
+   `sandboxed`, built against the distro's libraries; then builds against
+   forge's own). They cost days of build time and saved no space. The repo,
+   its chroot and the compiled app packages are gone; apps are prebuilt.
+   `apps = true` on a `[[repos]]` entry and `forge add --sandboxed` remain in
+   the code, unused.
 4. Later, optionally: seccomp, an own D-Bus proxy.
 
 ## Open questions
