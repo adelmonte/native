@@ -274,6 +274,8 @@ struct App {
     then_perms: Option<String>,
     /// The lit button of the box that's open.
     focus: usize,
+    /// What the footer says in place of the keys until the next key: the text, and whether it's an error.
+    status: Option<(String, bool)>,
 }
 
 /// The keys every view has, as the footer lists them.
@@ -1192,7 +1194,10 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         }
         keys.push_str(&add);
     }
-    f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot);
+    match &app.status {
+        Some((text, error)) => f.render_widget(Paragraph::new(Line::styled(format!(" {text}"), Style::new().fg(if *error { RED } else { DIM }))), foot),
+        None => f.render_widget(Paragraph::new(Line::styled(keys, Style::new().fg(DIM))), foot),
+    }
 
     if let Some((sel, targets)) = &app.menu {
         let area = f.area();
@@ -1308,6 +1313,35 @@ fn leave() {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
     }
     ratatui::restore();
+}
+
+/// Run native with each set of arguments without leaving the TUI, for
+/// changes that print nothing worth reading (a note, a permission). None when
+/// sudo would ask for a password: that has to happen outside. Else how it went,
+/// a failure as native's last line.
+fn run_inside(cmds: &[Vec<String>]) -> Option<std::result::Result<(), String>> {
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
+    for args in cmds {
+        let mut cmd = if native_core::running_as_root() {
+            std::process::Command::new(&exe)
+        } else {
+            let mut c = std::process::Command::new("sudo");
+            c.arg("-n").arg(&exe);
+            c
+        };
+        let out = match cmd.args(args).stdin(std::process::Stdio::null()).output() {
+            Ok(o) => o,
+            Err(e) => return Some(Err(format!("native: {e}"))),
+        };
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("password is required") {
+                return None;
+            }
+            return Some(Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("it failed").trim().to_string()));
+        }
+    }
+    Some(Ok(()))
 }
 
 /// Leave the TUI, run native through sudo with each set of arguments in
@@ -1502,6 +1536,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         confirm: None,
         then_perms: None,
         focus: 0,
+        status: None,
     };
     let view = start.unwrap_or(if data.updates.is_empty() { View::Install } else { View::Updates });
     app.switch(view, &data);
@@ -1583,6 +1618,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 },
                 _ => continue,
             };
+            app.status = None;
             // A box's buttons: ←/→ move between them, Enter presses the lit one.
             if !clicked && app.source.is_none() && !app.hit.buttons.is_empty() {
                 let n = app.hit.buttons.len();
@@ -1830,8 +1866,23 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 _ => {}
             }
             if let Some((cmds, pause)) = action {
-                run_outside(&cmds, pause)?;
-                term = enter();
+                // Nothing to read and nothing asked: done in place, the screen stays.
+                let quiet = !pause && cmds.iter().all(|c| matches!(c[0].as_str(), "note" | "mark" | "allow" | "deny" | "reset" | "refresh"));
+                let inside = if quiet {
+                    app.status = Some((if cmds[0][0] == "refresh" { "looking for updates…" } else { "saving…" }.to_string(), false));
+                    term.draw(|f| draw(f, &mut app, &data))?;
+                    run_inside(&cmds)
+                } else {
+                    None
+                };
+                match inside {
+                    Some(r) => app.status = r.err().map(|e| (e, true)),
+                    None => {
+                        app.status = None;
+                        run_outside(&cmds, pause)?;
+                        term = enter();
+                    }
+                }
                 data = Data::load(cli)?;
                 if app.versions_of.is_some() {
                     app.switch(View::Downgrade, &data);
