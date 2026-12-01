@@ -1,0 +1,15 @@
+package = "steam"
+id = "com.valvesoftware.Steam"
+# Steam is an X11 program: xwayland-satellite gives it an X server of its own
+# inside the sandbox, each window a normal Wayland window. Nothing X11 is on the system.
+wrap = ["sh", "-c", "xwayland-satellite :1 & i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; DISPLAY=:1 exec \"$@\"", "sh"]
+# The X server, and the 32-bit GPU and sound drivers Steam and older games load.
+with = ["xwayland-satellite", "xorg-xwayland", "lib32-mesa", "lib32-vulkan-intel", "lib32-libpulse", "ttf-liberation"]
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+devices = ["all"]
+persistent = [".steam"]

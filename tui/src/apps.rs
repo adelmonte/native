@@ -22,9 +22,11 @@ pub struct Info {
     pub flatpak: bool,
     /// Your changes to its permissions are in /etc/native/apps.
     pub changed: bool,
-    /// The repo its main package came from, and whether that's a distro's binary.
+    /// The repo its main package came from, and whether it's a binary made
+    /// elsewhere: a distro's, or the vendor's own that forge only packaged.
     pub repo: String,
     pub prebuilt: bool,
+    pub vendor: bool,
     /// How many of its packages are the distro's binaries.
     pub distro: usize,
 }
@@ -72,6 +74,7 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                     } else {
                         (None, 0, (0, 0), String::new(), 0)
                     };
+                    let vendor = !cfg.is_upstream(&repo) && (app.vendor || app.package.ends_with("-bin"));
                     Some(Info {
                         flatpak: flatpak_has(&app.id),
                         changed: Path::new(apps::SETTINGS).join(format!("{name}.toml")).exists(),
@@ -80,7 +83,8 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                         version,
                         packages,
                         size,
-                        prebuilt: cfg.is_upstream(&repo),
+                        vendor,
+                        prebuilt: vendor || cfg.is_upstream(&repo),
                         repo,
                         distro,
                     })
@@ -163,9 +167,9 @@ pub fn preview(i: &Info, width: usize) -> Text<'static> {
         lines.push(kv_line(
             "from",
             if i.prebuilt {
-                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled(format!("  the distro's binary ({})", i.repo), Style::new().fg(DIM))]
+                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled(if i.vendor { "  the vendor's own binary, packaged by forge".to_string() } else { format!("  the distro's binary ({})", i.repo) }, Style::new().fg(DIM))]
             } else {
-                vec![Span::styled("forge", Style::new().fg(FROST)), Span::styled("  your build server", Style::new().fg(DIM))]
+                vec![Span::styled("forge", Style::new().fg(FROST)), Span::styled("  compiled on your build server", Style::new().fg(DIM))]
             },
         ));
         lines.push(kv_line("packages", vec![Span::raw(i.packages.to_string()), Span::styled(format!("  {} from forge, {} prebuilt", i.packages - i.distro, i.distro), Style::new().fg(DIM))]));

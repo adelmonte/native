@@ -108,6 +108,11 @@ pub struct App {
     pub id: String,
     /// What `native run` starts (default: its launcher's command).
     pub command: Vec<String>,
+    /// Its package wraps the vendor's own binary, though its name doesn't end in -bin.
+    pub vendor: bool,
+    /// Put in front of whatever it starts, launchers included: a helper that
+    /// has to be up first, ending in `exec "$@"`.
+    pub wrap: Vec<String>,
     /// More packages in its root (a Qt style, a Vulkan driver).
     pub with: Vec<String>,
     /// Which to take when several packages provide what it needs (jack: pipewire-jack).
@@ -966,7 +971,7 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
     if cmd.is_empty() {
         bail!("{} has nothing to run", app.name);
     }
-    c.arg("--").args(&cmd).args(args.iter().map(|a| s(Path::new(a))));
+    c.arg("--").args(&app.wrap).args(&cmd).args(args.iter().map(|a| s(Path::new(a))));
     let status = c.status().context("starting bwrap");
     unsafe { libc::close(fd) };
     drop(pidfile);

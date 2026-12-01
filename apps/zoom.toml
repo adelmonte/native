@@ -1,5 +1,6 @@
 package = "zoom"
 id = "us.zoom.Zoom"
+vendor = true
 command = ["/opt/zoom/ZoomLauncher"]
 
 [allow]
