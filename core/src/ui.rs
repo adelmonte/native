@@ -134,8 +134,8 @@ pub fn header(s: &Stats) {
     };
     let right = [
         format!("{} {}", cb(FROST, "native"), d(format!("{} · {}", env!("CARGO_PKG_VERSION"), s.repos))),
-        format!("{}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("orphans", s.orphans.to_string()), kv("apps", s.apps.to_string())),
-        format!("{}  {}", kv("cache", human(s.cache)), updates),
+        format!("{}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("orphans", s.orphans.to_string())),
+        format!("{}  {}  {}", kv("sandboxed", s.apps.to_string()), kv("cache", human(s.cache)), updates),
         last,
     ];
     for (art, r) in ART.iter().zip(right) {

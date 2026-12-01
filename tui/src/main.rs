@@ -748,14 +748,16 @@ fn header(data: &Data) -> Text<'static> {
                 None => Span::styled("never", Style::new().fg(YELLOW)),
             },
         ],
-        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string()), vec![Span::raw("  ")], kv("apps", data.apps.iter().filter(|a| a.installed()).count().to_string())].concat(),
+        [kv("packages", data.installed.len().to_string()), vec![Span::raw("  ")], kv("explicit", data.installed.iter().filter(|p| p.explicit).count().to_string()), vec![Span::raw("  ")], kv("orphans", g.orphans().len().to_string())].concat(),
         [
+            kv("sandboxed", data.apps.iter().filter(|a| a.installed()).count().to_string()),
+            vec![Span::raw("  ")],
             kv("cache", native_core::ui::human(data.cache)),
             vec![Span::raw("  ")],
             if data.updates.is_empty() {
                 vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
             } else {
-                vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(" updates", Style::new().fg(DIM))]
+                vec![Span::styled(data.updates.len().to_string(), Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled(if data.updates.len() == 1 { " update" } else { " updates" }, Style::new().fg(DIM))]
             },
         ]
         .concat(),
