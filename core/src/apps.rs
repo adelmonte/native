@@ -110,6 +110,10 @@ pub struct App {
     pub command: Vec<String>,
     /// Its package wraps the vendor's own binary, though its name doesn't end in -bin.
     pub vendor: bool,
+    /// No /.flatpak-info inside: for a program that acts differently when it
+    /// finds one (Steam asks for Flatpak's own services). The portals then
+    /// treat it as a program outside any sandbox.
+    pub no_flatpak_info: bool,
     /// Put in front of whatever it starts, launchers included: a helper that
     /// has to be up first, ending in `exec "$@"`.
     pub wrap: Vec<String>,
@@ -822,7 +826,9 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
     }
     c.arg("--ro-bind").arg(dir.join("passwd")).arg("/etc/passwd");
     c.arg("--ro-bind").arg(dir.join("group")).arg("/etc/group");
-    c.arg("--ro-bind").arg(&info).arg("/.flatpak-info");
+    if !app.no_flatpak_info {
+        c.arg("--ro-bind").arg(&info).arg("/.flatpak-info");
+    }
     c.args(["--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/var", "--tmpfs", "/var/tmp", "--symlink", "../run", "/var/run"]);
     if r.join("var/cache").is_dir() {
         c.arg("--ro-bind").arg(r.join("var/cache")).arg("/var/cache");
@@ -959,6 +965,9 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
         } else {
             vars.insert(k.clone(), v.clone());
         }
+    }
+    if app.no_flatpak_info {
+        vars.remove("FLATPAK_ID");
     }
     for (k, v) in &vars {
         c.arg("--setenv").arg(k).arg(v);
