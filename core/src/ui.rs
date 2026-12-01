@@ -107,7 +107,6 @@ pub struct Stats {
     /// Sandboxed apps (each has its own packages, not counted above).
     pub apps: usize,
     pub cache: u64,
-    pub repos: String,
     /// Packages the plan changes; None before planning.
     pub updates: Option<usize>,
 }
@@ -129,7 +128,7 @@ pub fn header(s: &Stats) {
     // Three lines beside the art's lower three.
     let right = [
         String::new(),
-        format!("{} {}", cb(FROST, "native"), d(format!("{} · {}", env!("CARGO_PKG_VERSION"), s.repos))),
+        format!("{} {}", cb(FROST, "native"), d(env!("CARGO_PKG_VERSION"))),
         format!("{}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string())),
         format!("{}  {}", kv("cache", human(s.cache)), updates),
     ];

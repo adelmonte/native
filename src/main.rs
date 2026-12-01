@@ -980,17 +980,12 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
 
 fn header_stats(cfg: &Config, root: &Path, installed: &[pkginfo::Package]) -> ui::Stats {
     let cache = std::fs::read_dir(in_root(root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
-    let repos = match cfg.upstream.len() {
-        0 => cfg.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", "),
-        n => format!("{} + {n} upstream", cfg.repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join(", ")),
-    };
     ui::Stats {
         packages: installed.len(),
         explicit: installed.iter().filter(|p| p.explicit).count(),
         orphans: Graph::new(installed).orphans().len(),
         apps: if root == Path::new("/") { apps::list().len() } else { 0 },
         cache,
-        repos,
         updates: None,
     }
 }

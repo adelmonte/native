@@ -737,7 +737,6 @@ const ART: [&str; 4] = [
 fn header(data: &Data) -> Text<'static> {
     let kv = |k: &str, v: String| vec![Span::styled(format!("{k} "), Style::new().fg(DIM)), Span::styled(v, Style::new().fg(SNOW).add_modifier(Modifier::BOLD))];
     let g = Graph::new(&data.installed);
-    let upstream = data.cfg.upstream.len();
     let mut lines = vec![];
     let updates = if data.updates.is_empty() {
         vec![Span::styled("up to date", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))]
@@ -754,7 +753,7 @@ fn header(data: &Data) -> Text<'static> {
         vec![],
         vec![
             Span::styled("native ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("{} · forge{}", env!("CARGO_PKG_VERSION"), if upstream > 0 { format!(" + {upstream} upstream") } else { String::new() }), Style::new().fg(DIM)),
+            Span::styled(env!("CARGO_PKG_VERSION"), Style::new().fg(DIM)),
         ],
         [
             kv("packages", data.installed.len().to_string()),
@@ -766,7 +765,7 @@ fn header(data: &Data) -> Text<'static> {
             kv("orphans", g.orphans().len().to_string()),
         ]
         .concat(),
-        [kv("cache", native_core::ui::human(data.cache)), gap(), updates, gap(), vec![Span::styled("repos refreshed ", Style::new().fg(DIM)), refreshed]].concat(),
+        [kv("cache", native_core::ui::human(data.cache)), gap(), updates, vec![Span::styled(" · checked ", Style::new().fg(DIM)), refreshed]].concat(),
     ];
     for (art, r) in ART.iter().zip(rows) {
         let mut spans = vec![Span::styled(format!(" {art} "), Style::new().fg(WHITE))];
