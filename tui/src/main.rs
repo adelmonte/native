@@ -245,6 +245,8 @@ struct App {
     shown: Vec<usize>,
     state: ListState,
     marked: BTreeSet<String>,
+    /// Not installed yet, flagged with Ctrl+B: Enter installs them as the distro's binaries.
+    prebuilt: BTreeSet<String>,
     preview_pct: u16,
     preview_scroll: u16,
     /// Rows the list showed last frame: a page for PgUp/PgDn.
@@ -870,6 +872,8 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     lines.push(Line::raw(""));
     if data.cfg.is_prebuilt(&row.name) {
         lines.push(kv_line("prebuilt", vec![Span::styled("the distro's binary", Style::new().fg(YELLOW)), Span::styled("  forge doesn't build it (Ctrl+B)", Style::new().fg(DIM))]));
+    } else if app.prebuilt.contains(&row.name) {
+        lines.push(kv_line("prebuilt", vec![Span::styled("installs as the distro's binary", Style::new().fg(YELLOW)), Span::styled("  forge won't build it (Ctrl+B)", Style::new().fg(DIM))]));
     }
     let g = Graph::new(&data.installed);
     match installed {
@@ -1038,7 +1042,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
                 Span::raw(" "),
                 Span::styled(fit(&r.version, vw), Style::new().fg(DIM)),
                 Span::raw(" "),
-                Span::styled(fit(&r.extra, ew), Style::new().fg(r.extra_color)),
+                if app.prebuilt.contains(&r.name) || data.cfg.is_prebuilt(&r.name) {
+                    Span::styled(fit("prebuilt", ew), Style::new().fg(YELLOW))
+                } else {
+                    Span::styled(fit(&r.extra, ew), Style::new().fg(r.extra_color))
+                },
                 Span::raw(" "),
                 Span::styled(desc, Style::new().fg(DIM)),
             ]))
@@ -1348,6 +1356,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         shown: vec![],
         state: ListState::default(),
         marked: BTreeSet::new(),
+        prebuilt: BTreeSet::new(),
         preview_pct: load_width(),
         preview_scroll: 0,
         page: 20,
@@ -1526,11 +1535,22 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                         action = Some((vec![vec!["unsandbox".into(), "--delete".into(), r.name.clone()]], true));
                     }
                 }
-                // Keep the distro's binary (forge never builds it), or let forge build it again.
+                // Keep the distro's binary (forge never builds it), or let forge build it
+                // again. Not installed yet: only flagged here, Enter installs it so.
                 KeyCode::Char('b') if ctrl && matches!(app.view, View::Install | View::Remove) => {
                     let (mut on, mut off) = (vec![], vec![]);
                     for n in app.targets() {
-                        if data.cfg.is_prebuilt(&n) { off.push(n) } else { on.push(n) }
+                        let installed = data.installed.iter().any(|p| p.name == n);
+                        if !installed && !data.cfg.is_prebuilt(&n) {
+                            // Only a distro has binaries to keep (the AUR has none).
+                            if data.repo.iter().any(|sp| sp.pkg.name == n && data.cfg.is_upstream(&sp.repo)) && !app.prebuilt.remove(&n) {
+                                app.prebuilt.insert(n);
+                            }
+                        } else if data.cfg.is_prebuilt(&n) {
+                            off.push(n)
+                        } else {
+                            on.push(n)
+                        }
                     }
                     let mut cmds = vec![];
                     if !on.is_empty() {
@@ -1608,21 +1628,24 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                         // Something newer than the last update: update first, so it
                         // goes in against the libraries it was built with.
                         View::Install if !t.is_empty() => {
+                            // Flagged with Ctrl+B: the distro's binaries, kept that way.
+                            let (pre, t): (Vec<String>, Vec<String>) = t.into_iter().partition(|n| app.prebuilt.contains(n));
+                            let pre_install = (!pre.is_empty()).then(|| [vec!["install".to_string(), "--prebuilt".into()], pre].concat());
                             let install = [vec!["install".to_string()], t.clone()].concat();
                             let aur: Vec<String> = t.iter().filter(|n| data.aur.contains_key(*n)).cloned().collect();
-                            Some((
-                                if !aur.is_empty() {
-                                    // forge takes it in (with what it needs), builds it, then it's
-                                    // installed from forge after an update brings the new lists.
-                                    let add = [vec!["forge".to_string(), "add".into(), "--from".into(), "aur".into()], aur].concat();
-                                    vec![add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["update".into()], install]
-                                } else if t.iter().any(|n| data.is_new(n)) {
-                                    vec![vec!["update".into()], install]
-                                } else {
-                                    vec![install]
-                                },
-                                true,
-                            ))
+                            let mut cmds: Vec<Vec<String>> = pre_install.into_iter().collect();
+                            if !aur.is_empty() {
+                                // forge takes it in (with what it needs), builds it, then it's
+                                // installed from forge after an update brings the new lists.
+                                let add = [vec!["forge".to_string(), "add".into(), "--wait".into(), "--from".into(), "aur".into()], aur].concat();
+                                cmds.extend([add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["update".into()], install]);
+                            } else if t.iter().any(|n| data.is_new(n)) {
+                                cmds.extend([vec!["update".into()], install]);
+                            } else if !t.is_empty() {
+                                cmds.push(install);
+                            }
+                            app.prebuilt.clear();
+                            Some((cmds, true))
                         }
                         View::Remove | View::Orphans if !t.is_empty() => {
                             app.menu = Some((0, t));

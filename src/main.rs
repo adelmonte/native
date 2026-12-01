@@ -55,6 +55,9 @@ enum Cmd {
         /// Mark them as installed on purpose, even ones already there as dependencies
         #[arg(long)]
         asexplicit: bool,
+        /// Install the distro's binaries and keep them (added to prebuilt): forge never builds them
+        #[arg(long)]
+        prebuilt: bool,
         #[command(flatten)]
         tx: TxArgs,
     },
@@ -140,11 +143,17 @@ enum Cmd {
     /// Let a held package update again
     Unhold { package: String },
     /// Keep packages as the distro's binaries: forge never builds them (no names: list them)
-    Prebuilt { packages: Vec<String> },
+    Prebuilt {
+        packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
     /// Let forge build packages again
     Unprebuilt {
         #[arg(required = true)]
         packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
     },
     /// Remove cached package files, keeping installed versions and a few older ones
     Clean {
@@ -334,7 +343,18 @@ fn run(mut cli: Cli) -> Result<()> {
     cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     let Some(cmd) = cli.cmd.take() else { return browser() };
     match cmd {
-        Cmd::Install { ref packages, needed, asdeps, asexplicit, ref tx } => transact(&cli, tx, false, |cfg, _db, installed| {
+        Cmd::Install { ref packages, prebuilt: true, ref tx, .. } if !tx.dry_run && !packages.iter().any(|p| p.contains(".pkg.tar") || p.contains('/')) => {
+            // Recorded first, so the lists this install reads already leave forge's copy out.
+            set_prebuilt(&cli, packages, true, None)?;
+            let mut again = std::env::args().filter(|a| a != "--prebuilt").collect::<Vec<_>>();
+            again.remove(0);
+            let status = std::process::Command::new(std::env::current_exe()?).args(&again).status()?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+            Ok(())
+        }
+        Cmd::Install { ref packages, needed, asdeps, asexplicit, ref tx, .. } => transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
             // the repo's version; their dependencies come from the repos.
             let mut repo = vec![];
@@ -655,15 +675,15 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Prebuilt { ref packages } if packages.is_empty() => {
+        Cmd::Prebuilt { ref packages, .. } if packages.is_empty() => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             for p in &cfg.prebuilt {
                 println!("{p}");
             }
             Ok(())
         }
-        Cmd::Prebuilt { ref packages } => set_prebuilt(&cli, packages, true),
-        Cmd::Unprebuilt { ref packages } => set_prebuilt(&cli, packages, false),
+        Cmd::Prebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, true, Some(tx)),
+        Cmd::Unprebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, false, Some(tx)),
         Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
         Cmd::ImportPacmanConf { ref path } => {
             let text = std::fs::read_to_string(in_root(&cli.root, path))?;
@@ -1297,7 +1317,8 @@ impl Drop for AppLists {
 
 /// Add names to, or take them from, `prebuilt` in native.toml: only that
 /// line changes (or is added above the first table), the rest stays as written.
-fn set_prebuilt(cli: &Cli, names: &[String], on: bool) -> Result<()> {
+/// With `swap`, installed ones change build now (the distro's, or forge's back).
+fn set_prebuilt(cli: &Cli, names: &[String], on: bool, swap: Option<&TxArgs>) -> Result<()> {
     if !running_as_root() {
         bail!("changing native.toml needs root");
     }
@@ -1329,9 +1350,23 @@ fn set_prebuilt(cli: &Cli, names: &[String], on: bool) -> Result<()> {
     std::fs::write(&tmp, &new)?;
     std::fs::rename(&tmp, &path)?;
     if on {
-        ui::ok(format!("prebuilt: {}. The next update puts in the distro's build; forge stops building it once told (forge track)", names.join(" ")));
+        ui::ok(format!("prebuilt: {}: the distro's binaries, and forge won't build them", names.join(" ")));
     } else {
-        ui::ok(format!("forge builds {} again: the next update takes its build once it has one", names.join(" ")));
+        ui::ok(format!("not prebuilt: {}: forge builds them again", names.join(" ")));
+    }
+    if let Some(tx) = swap {
+        let installed: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| names.contains(n)).collect();
+        if !installed.is_empty() {
+            transact(cli, tx, false, |cfg, db, have| {
+                let repo = fetch::cached(cfg, &cli.root)?;
+                let hold: Vec<String> = db.holds()?.into_keys().collect();
+                let mut plan = resolve::update_with(have, &repo, &hold, on)?;
+                plan.install.retain(|i| installed.contains(&i.sp.pkg.name));
+                plan.remove.retain(|r| installed.contains(&r.name));
+                plan.notes.retain(|n| installed.iter().any(|i| n.starts_with(&format!("{i}:"))));
+                Ok(plan)
+            })?;
+        }
     }
     // Tell forge now, as the forge-track hook does after a transaction: as
     // the user whose SSH key reaches the server, in the background.
