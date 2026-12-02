@@ -1053,7 +1053,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     if plan.is_empty() {
         if header && app.is_none() {
             ui::section("Up to date", &format!("checked in {:.1}s", started.elapsed().as_secs_f64()));
-            out!("   {}", ui::d("nothing newer in any repo; forge rebuilds land here as they're published"));
+            out!("   {}", ui::d("nothing newer in any repo"));
         } else {
             ui::ok("nothing to do");
         }
@@ -1350,9 +1350,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             }
         }
     }
-    if changing == 0 {
-        out!("   {}", ui::d(format!("apps up to date: {}", current.join(", "))));
-    } else if !current.is_empty() {
+    if changing > 0 && !current.is_empty() {
         out!("   {}  {}", ui::pad(&ui::d("up to date"), w), ui::d(current.join(", ")));
     }
     if changing > 0 && !tx.dry_run {
