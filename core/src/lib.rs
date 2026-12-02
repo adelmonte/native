@@ -5,8 +5,7 @@
 #[macro_export]
 macro_rules! out {
     ($($t:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($t)*);
+        $crate::ui::emit(format_args!($($t)*));
     }};
 }
 

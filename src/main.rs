@@ -1274,11 +1274,13 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
     let repo = resolve::app_repo(&cfg, &fetch::cached(&cfg, &cli.root)?);
+    let prefer = |app: &apps::App| resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
+    // A look at every app first: apps taking the same packages share a line.
     let mut current = vec![];
+    let mut groups: Vec<(String, Vec<String>)> = vec![];
     for name in &names {
         let app = apps::load(name)?;
-        resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
-        // A look first, so apps with nothing to take stay one line between them.
+        prefer(&app);
         let db = Db::open(&apps::db_path(name))?;
         let hold: Vec<String> = db.holds()?.into_keys().collect();
         let plan = resolve::update(&db.packages()?, &repo, &hold)?;
@@ -1294,28 +1296,63 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             }
             continue;
         }
-        out!("");
-        ui::section(&format!("App {name}"), "");
-        let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
-            let repo = fetch::cached(cfg, &cli.root)?;
-            let repo = resolve::app_repo(cfg, &repo);
-            let hold: Vec<String> = db.holds()?.into_keys().collect();
-            let mut plan = resolve::update(installed, &repo, &hold)?;
-            plan.notes.retain(|n| !n.contains("(`update --downgrade` reverts)"));
-            Ok(plan)
-        })?;
-        // Every time, not only on a change: a newer native's fixes reach every app.
-        if !tx.dry_run {
-            apps::prepare(name)?;
+        let mut what: Vec<String> = plan.install.iter().map(|i| format!("{} {}", i.sp.pkg.name, i.sp.pkg.version)).collect();
+        what.extend(plan.remove.iter().map(|r| format!("{} removed", r.name)));
+        let what = what.join(", ");
+        match groups.iter_mut().find(|(w, _)| *w == what) {
+            Some((_, apps)) => apps.push(name.clone()),
+            None => groups.push((what, vec![name.clone()])),
         }
-        if changed {
-            apps::export(&app)?;
+    }
+    if groups.is_empty() && current.is_empty() {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    let changing: usize = groups.iter().map(|(_, a)| a.len()).sum();
+    // Asking before each one needs its whole plan on screen.
+    let ask = !tx.dry_run && !tx.yes && std::io::stdin().is_terminal();
+    out!("");
+    ui::section("Apps", &format!("{changing} to update · {} up to date", current.len()));
+    let w = groups.iter().map(|(_, a)| a.join(", ").len()).max().unwrap_or(0).max("up to date".len()).min(40);
+    for (what, members) in &groups {
+        out!("   {}  {}", ui::pad(&ui::b(members.join(", ")), w), ui::d(what));
+        if tx.dry_run {
+            continue;
+        }
+        for name in members {
+            let app = apps::load(name)?;
+            prefer(&app);
+            if !ask {
+                ui::capture();
+            }
+            let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
+                let repo = fetch::cached(cfg, &cli.root)?;
+                let repo = resolve::app_repo(cfg, &repo);
+                let hold: Vec<String> = db.holds()?.into_keys().collect();
+                let mut plan = resolve::update(installed, &repo, &hold)?;
+                plan.notes.retain(|n| !n.contains("(`update --downgrade` reverts)"));
+                Ok(plan)
+            });
+            // The detail only when it went wrong.
+            let detail = ui::captured();
+            if changed.is_err() {
+                out!("");
+                ui::section(&format!("App {name}"), "");
+                print!("{detail}");
+            }
+            let changed = changed?;
+            // Every time, not only on a change: a newer native's fixes reach every app.
+            apps::prepare(name)?;
+            if changed {
+                apps::export(&app)?;
+            }
         }
     }
     if !current.is_empty() {
-        out!("");
-        ui::section("Apps up to date", &current.len().to_string());
-        out!("   {}", ui::d(&current.join(", ")));
+        out!("   {}  {}", ui::pad(&ui::d("up to date"), w), ui::d(current.join(", ")));
+    }
+    if changing > 0 && !tx.dry_run {
+        out!("   {}", ui::d(format!("done in {:.1}s", started.elapsed().as_secs_f64())));
     }
     if !tx.dry_run {
         let _lock = tx::Lock::take(&Config::load(&in_root(&cli.root, &cli.config))?, &cli.root)?;
@@ -1435,6 +1472,9 @@ fn download_all(cfg: &Config, root: &Path, plan: &resolve::Plan, total_bytes: u6
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let queue: Vec<&syncdb::SyncPkg> = plan.install.iter().map(|i| &i.sp).collect();
+    if queue.is_empty() {
+        return Ok(Default::default());
+    }
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let finished = AtomicBool::new(false);

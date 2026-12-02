@@ -67,6 +67,29 @@ pub fn width() -> usize {
     if ok && ws.ws_col > 0 { (ws.ws_col as usize).min(100) } else { 80 }
 }
 
+/// What `out!` held back since `capture`, when something is collecting it.
+static HELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn emit(args: std::fmt::Arguments) {
+    use std::io::Write as _;
+    if let Some(held) = HELD.lock().unwrap().as_mut() {
+        let _ = std::fmt::Write::write_fmt(held, format_args!("{args}\n"));
+        return;
+    }
+    let _ = writeln!(std::io::stdout(), "{args}");
+}
+
+/// Hold back what `out!` prints from here on (warnings still show), for a
+/// step whose detail is only worth reading when it fails.
+pub fn capture() {
+    *HELD.lock().unwrap() = Some(String::new());
+}
+
+/// Stop holding back, and hand over what was held.
+pub fn captured() -> String {
+    HELD.lock().unwrap().take().unwrap_or_default()
+}
+
 /// `:: Title` with an optional dim note on the right.
 pub fn section(title: &str, right: &str) {
     let left = format!("{} {}", cb(FROST, "::"), b(title));
@@ -79,8 +102,9 @@ pub fn section(title: &str, right: &str) {
 }
 
 pub fn warn(msg: impl Display) {
+    use std::io::Write as _;
     crate::log::write("NATIVE", &format!("warning: {msg}"));
-    out!("   {} {msg}", cb(YELLOW, "!"));
+    let _ = writeln!(std::io::stdout(), "   {} {msg}", cb(YELLOW, "!"));
 }
 
 pub fn ok(msg: impl Display) {
