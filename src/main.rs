@@ -342,6 +342,16 @@ struct TxArgs {
     noscriptlet: bool,
 }
 
+/// `native:` in red on a terminal, for errors.
+fn error_mark() -> String {
+    use std::io::IsTerminal;
+    if std::env::var_os("NO_COLOR").is_none() && std::io::stderr().is_terminal() {
+        format!("\x1b[1;38;2;{};{};{}mnative:\x1b[0m", ui::RED.0, ui::RED.1, ui::RED.2)
+    } else {
+        "native:".to_string()
+    }
+}
+
 fn main() {
     // `native list | head` ends quietly; a commit holds SIGPIPE itself.
     // SAFETY: restoring the default disposition.
@@ -355,7 +365,7 @@ fn main() {
     let cli = Cli::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit());
     if let Err(e) = run(cli) {
         native_core::log::write("NATIVE", &format!("error: {e:#}"));
-        eprintln!("native: {e:#}");
+        eprintln!("{} {e:#}", error_mark());
         std::process::exit(1);
     }
 }
@@ -814,14 +824,14 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         Cmd::Unhold { ref package } => {
             if !Db::open_rw(&cli.db)?.unhold(package)? {
-                println!("{package} wasn't held (holds in native.toml stay until you edit it)");
+                println!("{} wasn't held {}", ui::b(package), ui::d("(holds in native.toml stay until you edit it)"));
             }
             Ok(())
         }
         Cmd::Prebuilt { ref packages, .. } if packages.is_empty() => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             for p in &cfg.prebuilt {
-                println!("{p}");
+                println!("{}", ui::b(p));
             }
             Ok(())
         }
@@ -876,10 +886,10 @@ fn run(mut cli: Cli) -> Result<()> {
             let (newest, _) = fetch::newest(&cfg, &cli.root)?;
             let plan = resolve::update(&installed, &resolve::update_repo(&cfg, &installed, &newest), &hold)?;
             for i in &plan.install {
-                println!("{} {} {}", i.sp.pkg.name, i.old.as_deref().unwrap_or("-"), i.sp.pkg.version);
+                println!("{} {} {}", ui::b(&i.sp.pkg.name), ui::d(i.old.as_deref().unwrap_or("-")), ui::c(ui::GREEN, &i.sp.pkg.version));
             }
             for r in &plan.remove {
-                println!("{} {} -", r.name, r.version);
+                println!("{} {} {}", ui::b(&r.name), ui::d(&r.version), ui::c(ui::RED, "-"));
             }
             Ok(())
         }
@@ -968,8 +978,8 @@ fn run(mut cli: Cli) -> Result<()> {
             let note = db.note(&package)?;
             let Some(p) = g.get(&package) else {
                 match note {
-                    Some(n) => println!("{package} is not installed. Note: {n}"),
-                    None => println!("{package} is not installed"),
+                    Some(n) => println!("{} {} {}", ui::cb(ui::FROST, &package), ui::d("is not installed. Note:"), ui::c(ui::YELLOW, n)),
+                    None => println!("{} {}", ui::cb(ui::FROST, &package), ui::d("is not installed")),
                 }
                 return Ok(());
             };
@@ -980,18 +990,18 @@ fn run(mut cli: Cli) -> Result<()> {
             if clear {
                 let mut db = Db::open_rw(&cli.db)?;
                 if !db.clear_note(&package)? {
-                    println!("{package} had no note");
+                    println!("{} {}", ui::b(&package), ui::d("had no note"));
                 }
             } else if text.is_empty() {
                 let db = Db::open(&cli.db)?;
                 match db.note(&package)? {
-                    Some(n) => println!("{n}"),
-                    None => println!("{package} has no note"),
+                    Some(n) => println!("{}", ui::c(ui::YELLOW, n)),
+                    None => println!("{} {}", ui::b(&package), ui::d("has no note")),
                 }
             } else {
                 let mut db = Db::open_rw(&cli.db)?;
                 if db.package(&package)?.is_none() {
-                    println!("note: {package} is not installed; the note is kept for when it is");
+                    ui::warn(format!("{} is not installed; the note is kept for when it is", ui::b(&package)));
                 }
                 db.set_note(&package, &text.join(" "))?;
             }
@@ -1001,7 +1011,11 @@ fn run(mut cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             let Some(p) = db.package(&package)? else { bail!("{package} is not installed") };
             for f in p.files {
-                println!("/{f}");
+                if f.ends_with('/') {
+                    println!("{}", ui::c(ui::BLUE, format!("/{f}")));
+                } else {
+                    println!("/{f}");
+                }
             }
             Ok(())
         }
@@ -1492,7 +1506,7 @@ fn set_prebuilt(cli: &Cli, names: &[String], on: bool, swap: Option<&TxArgs>) ->
             list.push(n.clone());
         } else if !on {
             if !list.contains(n) {
-                println!("{n} wasn't prebuilt (a pattern that covers it stays: edit native.toml)");
+                println!("{} wasn't prebuilt {}", ui::b(n), ui::d("(a pattern that covers it stays: edit native.toml)"));
             }
             list.retain(|p| p != n);
         }
@@ -1631,7 +1645,7 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
         }
         let status = std::process::Command::new("diff").arg("-u").arg("--label").arg(format!("default /{rel}")).arg("--label").arg(format!("yours /{rel}")).arg(&def).arg(in_root(&cli.root, path)).status()?;
         if status.code() == Some(0) {
-            println!("/{rel} is the same as the default");
+            ui::ok(format!("/{rel} is the same as the default"));
         }
         return Ok(());
     }
@@ -1656,7 +1670,7 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
         println!("{}  {m}", ui::c(ui::RED, "deleted"));
     }
     if !no_default.is_empty() {
-        println!("({} config files have no default to compare yet; reinstalling their packages adds them)", no_default.len());
+        println!("{}", ui::d(format!("({} config files have no default to compare yet; reinstalling their packages adds them)", no_default.len())));
     }
     // Leftovers from pacman's .pacnew/.pacsave days.
     let mut stray = vec![];
@@ -1690,7 +1704,7 @@ fn local_sp(path: &Path) -> Result<syncdb::SyncPkg> {
 /// back to older versions (to hold, so the next update doesn't redo it).
 fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package]) -> Result<(resolve::Plan, Vec<String>)> {
     let Some(t) = db.last_tx()? else { bail!("native hasn't made any changes yet") };
-    println!("undoing transaction {} ({}){}", t.id, t.command, if t.status == "done" { String::new() } else { format!(", which was {}", t.status) });
+    ui::section(&format!("Undoing transaction {}", t.id), &format!("{}{}", t.command, if t.status == "done" { String::new() } else { format!(", which was {}", t.status) }));
     let index = fetch::cache_index(cfg, root);
     // Not cached: forge keeps older versions on its server.
     let remote = std::cell::OnceCell::new();
@@ -1729,7 +1743,7 @@ fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package])
         bail!("can't undo: these versions are neither cached nor on forge any more: {}", missing.join(", "));
     }
     if !skipped.is_empty() {
-        println!("(reinstalls can't be undone, the same version is all there is: {})", skipped.join(", "));
+        println!("   {}", ui::d(format!("reinstalls can't be undone, the same version is all there is: {}", skipped.join(", "))));
     }
     let repo = fetch::cached(cfg, root).unwrap_or_default();
     Ok((resolve::revert(installed, &repo, installs, &removes)?, hold))
@@ -1743,7 +1757,7 @@ fn hold_after(cli: &Cli, packages: &[String], why: &str) -> Result<()> {
     for p in packages {
         db.hold(p, why)?;
     }
-    println!("held so updates leave them: {}  (native unhold <name> when you're ready)", packages.join(" "));
+    ui::ok(format!("held so updates leave them: {}  {}", packages.iter().map(ui::b).collect::<Vec<_>>().join(" "), ui::d("(native unhold <name> when you're ready)")));
     Ok(())
 }
 
@@ -1758,7 +1772,12 @@ fn clean(cli: &Cli, keep: Option<usize>, dry_run: bool) -> Result<()> {
         Err(_) => vec![],
     };
     let (files, freed) = prune_cache(&cfg, &cli.root, &installed, keep, dry_run)?;
-    println!("{} {} files, {}", if dry_run { "would remove" } else { "removed" }, files, human(freed as i64));
+    let what = format!("{} {} files, {}", if dry_run { "would remove" } else { "removed" }, ui::b(files), ui::b(human(freed as i64)));
+    if dry_run || files == 0 {
+        println!("   {what}");
+    } else {
+        ui::ok(what);
+    }
     Ok(())
 }
 
