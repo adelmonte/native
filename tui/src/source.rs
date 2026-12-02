@@ -604,7 +604,7 @@ impl Source {
         f.render_widget(p, right);
 
         let footer = match (&self.typing, &self.msg) {
-            (Some(q), _) => Line::from(vec![Span::styled(" find › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)), Span::styled(q.clone(), Style::new().fg(SNOW)), Span::styled("▏", Style::new().fg(FROST)), Span::styled("   Enter find · Esc cancel", Style::new().fg(DIM))]),
+            (Some(q), _) => Line::from(vec![Span::styled(" find › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)), Span::styled(q.clone(), Style::new().fg(SNOW)), Span::styled("   Enter find · Esc cancel", Style::new().fg(DIM))]),
             (None, Some((m, c))) if !self.entries.is_empty() => Line::styled(format!(" {m}"), Style::new().fg(*c)),
             _ => Line::styled(
                 format!(" ↑↓ file · Shift+↑↓ PgUp/PgDn scroll · ←→ sideways · w wrap{} · / find, n/N next · a {} · Esc back", if self.wrap { " (on)" } else { "" }, self.origin_heading()),
@@ -612,6 +612,9 @@ impl Source {
             ),
         };
         f.render_widget(Paragraph::new(footer), foot);
+        if let Some(q) = &self.typing {
+            f.set_cursor_position((foot.x + 8 + q.chars().count() as u16, foot.y));
+        }
     }
 }
 

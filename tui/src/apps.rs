@@ -328,7 +328,10 @@ impl Perms {
         self.top = top;
         lines.push(Line::raw(""));
         match &self.adding {
-            Some(t) => lines.push(Line::from(vec![Span::styled(" add folder: ", Style::new().fg(FROST)), Span::styled(t.clone(), Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))])),
+            Some(t) => {
+                f.set_cursor_position((inner.x + 13 + t.chars().count() as u16, inner.y + lines.len() as u16));
+                lines.push(Line::from(vec![Span::styled(" add folder: ", Style::new().fg(FROST)), Span::styled(t.clone(), Style::new().fg(GREEN))]));
+            }
             None => lines.push(Line::styled(" Space toggle · a add a folder · Ctrl+R defaults", Style::new().fg(DIM))),
         }
         let at = Rect::new(inner.x + 1, inner.y + lines.len() as u16, inner.width.saturating_sub(2), 1);

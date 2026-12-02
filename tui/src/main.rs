@@ -1086,11 +1086,14 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let qline = Line::from(vec![
         Span::styled(" › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
         Span::styled(app.query.clone(), Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
-        Span::styled("▏", Style::new().fg(FROST)),
         Span::raw(" ".repeat(qw.saturating_sub(4 + app.query.chars().count() + count.chars().count()))),
         Span::styled(count, Style::new().fg(DIM)),
     ]);
     f.render_widget(Paragraph::new(vec![qline, Line::styled("─".repeat(qw), Style::new().fg(BORDER))]), qa);
+    // The terminal's own cursor, in the shape and blink the user set; a box drawn over it takes it.
+    if app.menu.is_none() && app.note.is_none() && app.perms.is_none() && app.confirm.is_none() && app.help.is_none() && app.source.is_none() {
+        f.set_cursor_position((qa.x + 3 + app.query.chars().count() as u16, qa.y));
+    }
 
     let width = la.width as usize;
     app.page = (la.height as usize).max(1);
@@ -1243,8 +1246,9 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         let room = (inner.width as usize).saturating_sub(3);
         let shown: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
         let lines = vec![
-            Line::from(vec![Span::raw(" "), Span::styled(shown, Style::new().fg(GREEN)), Span::styled("▏", Style::new().fg(FROST))]),
+            Line::from(vec![Span::raw(" "), Span::styled(shown.clone(), Style::new().fg(GREEN))]),
         ];
+        f.set_cursor_position((inner.x + 1 + shown.chars().count() as u16, inner.y));
         f.render_widget(Paragraph::new(lines), inner);
         app.hit.buttons = buttons(f, Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1), &[("Save", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "empty clears it", app.focus);
     }
