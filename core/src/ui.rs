@@ -101,9 +101,24 @@ pub fn section(title: &str, right: &str) {
     }
 }
 
+/// The text without its colors.
+pub fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut esc = false;
+    for ch in s.chars() {
+        match (esc, ch) {
+            (false, '\x1b') => esc = true,
+            (true, 'm') => esc = false,
+            (true, _) => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub fn warn(msg: impl Display) {
     use std::io::Write as _;
-    crate::log::write("NATIVE", &format!("warning: {msg}"));
+    crate::log::write("NATIVE", &format!("warning: {}", plain(&msg.to_string())));
     let _ = writeln!(std::io::stdout(), "   {} {msg}", cb(YELLOW, "!"));
 }
 
