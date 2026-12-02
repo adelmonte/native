@@ -34,6 +34,8 @@ package_native() {
     install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native" "$pkgdir/usr/bin/native"
     install -dm755 "$pkgdir/usr/share/man/man1"
     "target/${CARGO_BUILD_TARGET:-.}/release/native" man > "$pkgdir/usr/share/man/man1/native.1"
+    install -dm755 "$pkgdir/usr/share/fish/vendor_completions.d"
+    "target/${CARGO_BUILD_TARGET:-.}/release/native" completions > "$pkgdir/usr/share/fish/vendor_completions.d/native.fish"
     install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 -t "$pkgdir/usr/share/native/apps" apps/*.toml

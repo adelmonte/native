@@ -3,7 +3,7 @@ mod show;
 use native_core::{apps, config, db, fetch, graph, out, err, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
 use anyhow::{Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use db::Db;
 use graph::Graph;
 use config::{Config, in_root};
@@ -267,7 +267,30 @@ enum Cmd {
     /// Print the manual page (native.1)
     #[command(hide = true)]
     Man,
+    /// Print the fish completions (native.fish)
+    #[command(hide = true)]
+    Completions,
 }
+
+/// What clap can't know: the names the commands take.
+const FISH_NAMES: &str = r#"
+function __native_takes
+    set -l cmd (commandline -opc)
+    contains -- $argv[1] $cmd[2..]
+end
+set -l installed remove info why note files hold unhold check downgrade mark unprebuilt
+set -l in_repos install sandbox prebuilt
+set -l apps run unsandbox allow deny reset
+for c in $installed
+    complete -c native -n "__native_takes $c" -f -a '(native search -qi 2>/dev/null)'
+end
+for c in $in_repos
+    complete -c native -n "__native_takes $c" -f -a '(native search -q 2>/dev/null)'
+end
+for c in $apps
+    complete -c native -n "__native_takes $c" -f -a '(native apps 2>/dev/null | string split -f1 " ")'
+end
+"#;
 
 /// The repo name for package files installed from disk.
 const LOCAL: &str = "local";
@@ -428,6 +451,11 @@ fn run(mut cli: Cli) -> Result<()> {
     match cmd {
         Cmd::Man => {
             print!("{}", man());
+            Ok(())
+        }
+        Cmd::Completions => {
+            clap_complete::generate(clap_complete::Shell::Fish, &mut Cli::command(), "native", &mut std::io::stdout());
+            print!("{FISH_NAMES}");
             Ok(())
         }
         Cmd::Install { ref packages, prebuilt: true, ref tx, .. } if !tx.dry_run && !packages.iter().any(|p| p.contains(".pkg.tar") || p.contains('/')) => {

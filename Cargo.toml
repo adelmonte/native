@@ -12,6 +12,7 @@ description = "Package manager: installs what forge builds; notes, history, one 
 native-core = { path = "core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 libc = "0.2"
 
 [profile.release]
