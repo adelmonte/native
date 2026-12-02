@@ -1036,6 +1036,9 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
             None => e,
         }
     })?;
+    if !plan.notes.is_empty() {
+        out!("");
+    }
     for n in &plan.notes {
         ui::warn(n);
     }
@@ -1049,6 +1052,9 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
         if going.is_empty() {
             out!("     {}", ui::d("none of these packages has a config file here"));
         }
+    }
+    if !plan.notes.is_empty() || plan.purge {
+        out!("");
     }
     if plan.is_empty() {
         if header && app.is_none() {
@@ -1132,7 +1138,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     }
     native_core::log::write("NATIVE", "transaction completed");
     ui::section("Done", &format!("{:.1}s", started.elapsed().as_secs_f64()));
-    out!("   {}  {}", ui::b(parts.join(" · ")), ui::d(if app.is_some() { "inside the app" } else { "native undo reverses it" }));
+    out!("   {}", ui::b(parts.join(" · ")));
     // The cache cleanup weighs what the system has; an app's root alone would mislead it.
     if cfg.auto_clean && app.is_none() {
         match db.packages().and_then(|now| prune_cache(&cfg, &cli.root, &now, cfg.cache_keep, false)) {
