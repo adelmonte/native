@@ -2,7 +2,7 @@
 # native and native-tui: builds from a source tarball made with `git archive`.
 pkgbase=native
 pkgname=('native' 'native-tui')
-pkgver=0.1.8
+pkgver=0.1.9
 pkgrel=1
 pkgdesc="Package manager for packages built by forge: notes, history, undo, no .pacnew"
 arch=('x86_64')
