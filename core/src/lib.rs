@@ -28,7 +28,6 @@ pub mod fetch;
 pub mod graph;
 pub mod hooks;
 pub mod log;
-pub mod pacconf;
 pub mod pacman;
 pub mod pkgfile;
 pub mod pkginfo;

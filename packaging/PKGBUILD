@@ -29,6 +29,8 @@ package_native() {
     optdepends=('native-tui: the browser `native` opens with no command')
     cd "$_src"
     install -Dm755 target/release/native "$pkgdir/usr/bin/native"
+    install -dm755 "$pkgdir/usr/share/man/man1"
+    target/release/native man > "$pkgdir/usr/share/man/man1/native.1"
     install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 -t "$pkgdir/usr/share/native/apps" apps/*.toml

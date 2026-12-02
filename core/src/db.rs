@@ -1,9 +1,7 @@
 //! The local database: installed packages, their files and relations, notes
 //! and the history of every change. One SQLite file.
 
-use crate::pacman::LogEntry;
 use crate::pkginfo::Package;
-use crate::version::vercmp;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::BTreeMap;
@@ -107,23 +105,6 @@ pub struct Db {
     conn: Connection,
 }
 
-/// What a sync changed.
-#[derive(Debug, Default)]
-pub struct SyncReport {
-    pub installed: usize,
-    pub upgraded: usize,
-    pub downgraded: usize,
-    pub reinstalled: usize,
-    pub removed: usize,
-    pub reason_changed: usize,
-}
-
-impl SyncReport {
-    pub fn changed(&self) -> bool {
-        self.installed + self.upgraded + self.downgraded + self.reinstalled + self.removed + self.reason_changed > 0
-    }
-}
-
 pub struct HistoryRow {
     pub time: String,
     pub action: String,
@@ -142,7 +123,7 @@ impl Db {
     /// Open for reading. Fails with a hint if the database doesn't exist yet.
     pub fn open(path: &Path) -> Result<Db> {
         if !path.exists() {
-            bail!("no native database at {} yet; run `sudo native sync` first", path.display());
+            bail!("no native database at {} yet: nothing has been installed", path.display());
         }
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let db = Db { conn, tx: None };
@@ -187,93 +168,6 @@ impl Db {
             bail!("database schema {v} is not the {SCHEMA_VERSION} this native understands");
         }
         Ok(())
-    }
-
-    /// Make the packages table match `pkgs` (what pacman has installed now),
-    /// recording each difference in the history.
-    pub fn sync(&mut self, pkgs: &[Package], source: &str) -> Result<SyncReport> {
-        let old: BTreeMap<String, (String, i64, bool)> = {
-            let mut st = self.conn.prepare("SELECT name, version, install_date, explicit FROM packages")?;
-            st.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?.collect::<Result<_, _>>()?
-        };
-        let mut report = SyncReport::default();
-        let t = now();
-        // The first sync is a snapshot of what's already there, not a list of
-        // installs; pacman.log has the real history.
-        let baseline = old.is_empty();
-        let tx = self.conn.transaction()?;
-        {
-            let mut hist = tx.prepare(
-                "INSERT INTO history (time, action, package, old_version, new_version, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?;
-            for p in pkgs {
-                let action = match old.get(&p.name) {
-                    None => {
-                        report.installed += 1;
-                        Some(("installed", None))
-                    }
-                    Some((v, date, explicit)) => match vercmp(&p.version, v) {
-                        std::cmp::Ordering::Greater => {
-                            report.upgraded += 1;
-                            Some(("upgraded", Some(v.clone())))
-                        }
-                        std::cmp::Ordering::Less => {
-                            report.downgraded += 1;
-                            Some(("downgraded", Some(v.clone())))
-                        }
-                        // Same version, newer install date: reinstalled (a forge rebuild).
-                        _ if *date != p.install_date => {
-                            report.reinstalled += 1;
-                            Some(("reinstalled", Some(v.clone())))
-                        }
-                        _ if *explicit != p.explicit => {
-                            report.reason_changed += 1;
-                            Some((if p.explicit { "marked explicit" } else { "marked dependency" }, Some(v.clone())))
-                        }
-                        _ => None,
-                    },
-                };
-                let Some((action, old_version)) = action else { continue };
-                if !baseline {
-                    let when = if action.starts_with("marked") || p.install_date == 0 { t } else { p.install_date };
-                    hist.execute(params![when, action, p.name, old_version, p.version, source])?;
-                }
-                tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
-                insert_package(&tx, p)?;
-            }
-            let current: std::collections::BTreeSet<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
-            for (name, (v, _, _)) in &old {
-                if !current.contains(name.as_str()) {
-                    report.removed += 1;
-                    hist.execute(params![t, "removed", name, v, Option::<String>::None, source])?;
-                    tx.execute("DELETE FROM packages WHERE name = ?1", [name])?;
-                }
-            }
-        }
-        tx.execute("INSERT OR REPLACE INTO meta VALUES ('last_sync', ?1)", [t.to_string()])?;
-        tx.commit()?;
-        Ok(report)
-    }
-
-    /// Fill an empty history from pacman.log, so `native history` reaches back
-    /// before native existed. Returns how many entries were added.
-    pub fn import_log(&mut self, entries: &[LogEntry]) -> Result<usize> {
-        let n: i64 = self.conn.query_row("SELECT count(*) FROM history WHERE source = 'pacman.log'", [], |r| r.get(0))?;
-        if n > 0 {
-            return Ok(0);
-        }
-        let tx = self.conn.transaction()?;
-        {
-            let mut st = tx.prepare(
-                "INSERT INTO history (time, action, package, old_version, new_version, source)
-                 VALUES (coalesce(unixepoch(?1), 0), ?2, ?3, ?4, ?5, 'pacman.log')",
-            )?;
-            for e in entries {
-                st.execute(params![iso_offset(&e.time), e.action, e.package, e.old, e.new])?;
-            }
-        }
-        tx.commit()?;
-        Ok(entries.len())
     }
 
     pub fn packages(&self) -> Result<Vec<Package>> {
@@ -379,15 +273,6 @@ impl Db {
     }
 
     /// Record one installed (or upgraded) package and its history entry.
-    /// Replace a package's record without adding history (its file list grew).
-    pub fn update_record(&mut self, p: &Package) -> Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
-        insert_package(&tx, p)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn record_install(&mut self, p: &Package, action: &str, old_version: Option<&str>) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM packages WHERE name = ?1", [&p.name])?;
@@ -497,16 +382,6 @@ impl Db {
         Ok(map)
     }
 
-    pub fn last_sync(&self) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT strftime('%Y-%m-%d %H:%M', value, 'unixepoch', 'localtime') FROM meta WHERE key = 'last_sync'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
 }
 
 fn insert_package(tx: &rusqlite::Transaction, p: &Package) -> Result<()> {
@@ -562,16 +437,6 @@ fn relation_list<'a>(p: &'a mut Package, kind: &str) -> &'a mut Vec<String> {
     }
 }
 
-/// pacman.log writes offsets as -0500; SQLite wants -05:00.
-fn iso_offset(t: &str) -> String {
-    let b = t.as_bytes();
-    if b.len() > 5 && (b[b.len() - 5] == b'+' || b[b.len() - 5] == b'-') && t[t.len() - 4..].bytes().all(|c| c.is_ascii_digit()) {
-        format!("{}:{}", &t[..t.len() - 2], &t[t.len() - 2..])
-    } else {
-        t.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,7 +447,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("native-db-ro-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("native.db");
-        Db::open_rw(&path).unwrap().sync(&[pkg("a", "1", &[])], "pacman").unwrap();
+        Db::open_rw(&path).unwrap().record_install(&pkg("a", "1", &[]), "installed", None).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
         let r = Db::open(&path).and_then(|db| db.packages());
@@ -618,30 +483,24 @@ mod tests {
     }
 
     #[test]
-    fn sync_records_history() {
+    fn records_history() {
         let dir = std::env::temp_dir().join(format!("native-db-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Db::open_rw(&dir.join("native.db")).unwrap();
-        let r = db.sync(&[pkg("a", "1.0-1", &["b"]), pkg("b", "2.0-1", &[])], "test").unwrap();
-        assert_eq!((r.installed, r.removed), (2, 0));
-        let r = db.sync(&[pkg("a", "1.1-1", &["b"])], "test").unwrap();
-        assert_eq!((r.upgraded, r.removed), (1, 1));
+        db.record_install(&pkg("a", "1.0-1", &["b"]), "installed", None).unwrap();
+        db.record_install(&pkg("b", "2.0-1", &[]), "installed", None).unwrap();
+        db.record_install(&pkg("a", "1.1-1", &["b"]), "upgraded", Some("1.0-1")).unwrap();
+        db.record_remove("b", "2.0-1", true).unwrap();
+        assert_eq!(db.packages().unwrap().len(), 1);
         let a = db.package("a").unwrap().unwrap();
         assert_eq!(a.version, "1.1-1");
         assert_eq!(a.depends, ["b"]);
         assert_eq!(db.owners("usr/bin/a").unwrap(), ["a"]);
         db.set_note("a", "testing").unwrap();
-        db.sync(&[], "test").unwrap();
+        db.record_remove("a", "1.1-1", true).unwrap();
         assert_eq!(db.note("a").unwrap().as_deref(), Some("testing"));
         let h = db.history(Some("a"), 10).unwrap();
-        assert_eq!(h.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["removed", "upgraded"]);
-        assert!(!db.sync(&[], "test").unwrap().changed());
+        assert_eq!(h.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["removed", "upgraded", "installed"]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn log_offsets() {
-        assert_eq!(iso_offset("2026-11-24T17:30:59-0500"), "2026-11-24T17:30:59-05:00");
-        assert_eq!(iso_offset("2026-11-24T17:30:59+0100"), "2026-11-24T17:30:59+01:00");
     }
 }

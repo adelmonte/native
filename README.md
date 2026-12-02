@@ -26,23 +26,30 @@ native search [words] [-q]
 
 native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--upgradable]
 native mark <pkg>... --dep|--explicit
-native missing <dep>...         which dependencies nothing installed satisfies
 native check [<pkg>] [--full]   installed files against the packages
 native info <pkg>               details, note, who needs it
 native why <pkg>                your note, and the chain of packages that pulled it in
 native note <pkg> "text"        attach a note; `--clear` removes it
 native files <pkg>
-native owns <path>
+native owns <path|command>
 native history [<pkg>] [-n N]
 
 native diff [<path>]            your config files against the package defaults
-native defaults                 defaults for packages installed before native
-native import-pacman-conf       print pacman.conf as native.toml
-native import                   take over a system pacman installed (once)
+native prebuilt [<pkg>...]      keep packages as the distro's binaries; no args lists them
+native unprebuilt <pkg>...
+
+native sandbox <pkg>...         install as apps, each in its own sandbox
+native unsandbox <app>...       back onto the system; `--delete` removes them
+native run <app> [args]
+native apps
+native allow <app> <permission> [value]
+native deny <app> <permission> [value]
+native reset <app>              permissions back to native's defaults
 ```
 
 `-n` shows the plan and stops. `--root <dir>` acts on a system installed
-under another directory.
+under another directory. `native <command> --help` and `man native` have
+every option; [SANDBOX.md](SANDBOX.md) covers apps.
 
 ## Config files without .pacnew
 
@@ -64,8 +71,7 @@ when a package's default moves on under your changes, native says so.
 
 ## Configuration
 
-`/etc/native.toml`; `native import-pacman-conf` writes one from
-`/etc/pacman.conf`.
+`/etc/native.toml`.
 
 ```toml
 protect = ["glibc", "bash", "native", "init-sv"]  # never removed without --force
@@ -78,19 +84,6 @@ downloads = 8
 name = "forge"
 server = "http://forge.lan:8081/forge"
 ```
-
-## Moving a pacman system over
-
-1. Install native, then `native import-pacman-conf > /etc/native.toml` and
-   check it.
-2. `native import` reads pacman's database and log into native's, along
-   with the install scripts native needs for later removals.
-3. Move your own hooks from `/etc/pacman.d/hooks` to `/etc/native/hooks`.
-4. `native update` with forge's repo listing `makepkg`, `native-keyring` and
-   `native-base`: they replace pacman, the distro keyrings and `base`.
-5. Archive `/var/lib/pacman`, `/etc/pacman.conf` and `/etc/pacman.d/gnupg`,
-   then delete them. The mirrorlists in `/etc/pacman.d` stay; native reads
-   them.
 
 ## Building
 

@@ -1,6 +1,6 @@
 mod show;
 
-use native_core::{apps, config, db, fetch, graph, out, err, pacconf, pacman, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
+use native_core::{apps, config, db, fetch, graph, out, err, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
@@ -12,19 +12,16 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "native", version, about = "Package manager: notes, history and one CLI over what forge builds")]
+#[command(name = "native", version, about = "Package manager: notes, history and one CLI over what forge builds", styles = help_styles())]
 struct Cli {
     /// The native database
-    #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db", global = true)]
+    #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db", value_name = "FILE", global = true)]
     db: PathBuf,
-    /// pacman's local database, read by `import`
-    #[arg(long, default_value = "/var/lib/pacman/local", global = true)]
-    pacman_db: PathBuf,
     /// Act on the system installed under this directory instead of /
-    #[arg(long, default_value = "/", global = true)]
+    #[arg(long, default_value = "/", value_name = "DIR", global = true)]
     root: PathBuf,
     /// native's configuration
-    #[arg(long, default_value = "/etc/native.toml", global = true)]
+    #[arg(long, default_value = "/etc/native.toml", value_name = "FILE", global = true)]
     config: PathBuf,
     /// Leave out for the browser (native-tui)
     #[command(subcommand)]
@@ -33,14 +30,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Take over a system pacman installed: read its database (and log, for the history) once
-    Import {
-        #[arg(long)]
-        quiet: bool,
-        /// pacman's log
-        #[arg(long, default_value = "/var/log/pacman.log")]
-        log: PathBuf,
-    },
     /// Install packages (and what they need) from the repos, or package files from disk
     Install {
         /// Packages, groups (every package in the group), or package files
@@ -80,13 +69,7 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Check the repos for what's new without installing anything (the browser and the hourly job use it)
-    Refresh {
-        /// Say nothing unless something's wrong
-        #[arg(short, long)]
-        quiet: bool,
-    },
-    /// Refresh the repos and upgrade everything (also take same-version rebuilds)
+    /// Refresh the repos and upgrade everything
     Update {
         /// Use the repo databases already downloaded
         #[arg(long)]
@@ -99,13 +82,6 @@ enum Cmd {
         downgrade: bool,
         #[command(flatten)]
         tx: TxArgs,
-    },
-    /// Your config files against the packages' defaults; with a path, the diff
-    Diff { path: Option<PathBuf> },
-    /// Put the default config files of packages installed before native under /usr/share/defaults
-    Defaults {
-        #[arg(short = 'n', long)]
-        dry_run: bool,
     },
     /// Search the repos by name and description
     Search {
@@ -121,54 +97,8 @@ enum Cmd {
         #[arg(short, long)]
         installed: bool,
     },
-    /// Reverse the last transaction, using the cached package files
-    Undo {
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Go back to an older cached version of a package, and hold it there
-    Downgrade {
-        package: String,
-        /// The version; leave out for the newest older one
-        version: Option<String>,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Keep a package at its version through updates; no package lists the holds
-    Hold {
-        package: Option<String>,
-        /// Why, for later
-        reason: Vec<String>,
-    },
-    /// Let a held package update again
-    Unhold { package: String },
-    /// Keep packages as the distro's binaries: forge never builds them (no names: list them)
-    Prebuilt {
-        packages: Vec<String>,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Let forge build packages again
-    Unprebuilt {
-        #[arg(required = true)]
-        packages: Vec<String>,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Remove cached package files, keeping installed versions and a few older ones
-    Clean {
-        /// Older versions to keep for each package besides the installed one
-        /// (default: cache_keep in native.toml)
-        #[arg(long)]
-        keep: Option<usize>,
-        #[arg(short = 'n', long)]
-        dry_run: bool,
-    },
-    /// Print /etc/pacman.conf converted to native.toml
-    ImportPacmanConf {
-        #[arg(default_value = "/etc/pacman.conf")]
-        path: PathBuf,
-    },
+    /// What a package is, its note, and who needs it
+    Info { package: String },
     /// List installed packages
     List {
         /// Only packages installed on purpose
@@ -199,27 +129,6 @@ enum Cmd {
         #[arg(long, hide = true)]
         buildinfo: bool,
     },
-    /// Print the dependencies (like `foo>=1.2` or `libfoo.so`) nothing installed satisfies
-    Missing { deps: Vec<String> },
-    /// Change why packages are installed: --dep (removable once nothing needs them) or --explicit
-    Mark {
-        #[arg(required = true)]
-        packages: Vec<String>,
-        #[arg(long, conflicts_with = "explicit", required_unless_present = "explicit")]
-        dep: bool,
-        #[arg(long)]
-        explicit: bool,
-    },
-    /// Check installed files: missing ones; with --full, changed content, permissions and links too
-    Check {
-        /// Packages to check; none checks everything
-        packages: Vec<String>,
-        /// Compare against the package files in the cache (others are only checked for missing files)
-        #[arg(long)]
-        full: bool,
-    },
-    /// What a package is, its note, and who needs it
-    Info { package: String },
     /// Why a package is installed: your note and what pulled it in
     Why { package: String },
     /// Show, set or clear the note on a package
@@ -241,14 +150,81 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 30)]
         count: usize,
     },
-    /// Install packages as apps: each in its own root under /var/lib/native/apps, run in a
-    /// sandbox. One already on the system moves there (what only it needed goes too)
+    /// Reverse the last transaction, using the cached package files
+    Undo {
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Go back to an older cached version of a package, and hold it there
+    Downgrade {
+        package: String,
+        /// The version; leave out for the newest older one
+        version: Option<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Keep a package at its version through updates (no package: list the holds)
+    Hold {
+        package: Option<String>,
+        /// Why, for later
+        reason: Vec<String>,
+    },
+    /// Let a held package update again
+    Unhold { package: String },
+    /// Your config files against the packages' defaults; with a path, the diff
+    Diff { path: Option<PathBuf> },
+    /// Check installed files: missing ones; with --full, changed content, permissions and links too
+    Check {
+        /// Packages to check; none checks everything
+        packages: Vec<String>,
+        /// Compare against the package files in the cache (others are only checked for missing files)
+        #[arg(long)]
+        full: bool,
+    },
+    /// Remove cached package files, keeping installed versions and a few older ones
+    Clean {
+        /// Older versions to keep for each package besides the installed one
+        /// (default: cache_keep in native.toml)
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(short = 'n', long)]
+        dry_run: bool,
+    },
+    /// Check the repos for what's new without installing anything
+    Refresh {
+        /// Say nothing unless something's wrong
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Change why packages are installed: --dep (removable once nothing needs them) or --explicit
+    Mark {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[arg(long, conflicts_with = "explicit", required_unless_present = "explicit")]
+        dep: bool,
+        #[arg(long)]
+        explicit: bool,
+    },
+    /// Keep packages as the distro's binaries, never forge's builds (no names: list them)
+    Prebuilt {
+        packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Let forge's builds of packages back in
+    Unprebuilt {
+        #[arg(required = true)]
+        packages: Vec<String>,
+        #[command(flatten)]
+        tx: TxArgs,
+    },
+    /// Install packages as apps, each in its own sandbox (one already installed moves there)
     Sandbox {
         packages: Vec<String>,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Put apps back on the system and delete their roots (their data in ~/.var/app stays)
+    /// Put apps back on the system (their data in ~/.var/app stays)
     Unsandbox {
         apps: Vec<String>,
         /// Delete the apps instead: nothing goes onto the system
@@ -266,19 +242,31 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// The apps: version, size, and the size no other app shares
+    /// List the apps: version, size, and the size no other app shares
     Apps {
         /// Every package in every app's root, one per line
         #[arg(long)]
         packages: bool,
     },
-    /// Let an app use something: wayland, audio, gpu, network, camera; or files, devices,
-    /// persistent, dbus, dbus_own, system_dbus with a value (`native allow zoom files ~/Documents`)
-    Allow { app: String, permission: String, value: Option<String> },
+    /// Give an app a permission: `native allow zoom camera`, `native allow zoom files ~/Documents`
+    Allow {
+        app: String,
+        /// wayland, audio, gpu, network, camera; or, with a value: files, devices, persistent,
+        /// dbus, dbus_own, system_dbus
+        permission: String,
+        value: Option<String>,
+    },
     /// Take a permission back (`native deny zoom network`)
     Deny { app: String, permission: String, value: Option<String> },
     /// Put an app's permissions back to native's defaults (forgets your changes)
     Reset { app: String },
+    /// Print the dependencies (like `foo>=1.2` or `libfoo.so`) nothing installed satisfies;
+    /// makepkg asks this
+    #[command(hide = true)]
+    Missing { deps: Vec<String> },
+    /// Print the manual page (native.1)
+    #[command(hide = true)]
+    Man,
 }
 
 /// The repo name for package files installed from disk.
@@ -326,6 +314,102 @@ fn main() {
     }
 }
 
+/// `--help` in the colors the rest of native uses.
+fn help_styles() -> clap::builder::Styles {
+    use clap::builder::styling::{Color, RgbColor, Style};
+    let fg = |(r, g, b): ui::Rgb| Style::new().fg_color(Some(Color::Rgb(RgbColor(r, g, b))));
+    clap::builder::Styles::styled()
+        .header(Style::new().bold())
+        .usage(Style::new().bold())
+        .literal(fg(ui::FROST).bold())
+        .placeholder(fg(ui::DIM))
+        .valid(fg(ui::GREEN))
+        .invalid(fg(ui::YELLOW))
+        .error(fg(ui::RED).bold())
+}
+
+/// The manual page, written from the same definitions `--help` prints.
+fn man() -> String {
+    use clap::{Args, CommandFactory};
+    fn esc(s: &str) -> String {
+        s.replace('\\', "\\e").replace('-', "\\-").replace('`', "")
+    }
+    fn usage(a: &clap::Arg) -> String {
+        let value = a.get_value_names().map(|v| v.join(" ")).unwrap_or_default();
+        if a.is_positional() {
+            let many = a.get_num_args().is_some_and(|n| n.max_values() > 1);
+            let v = format!("\\fI{}\\fR{}", esc(&value.to_lowercase()), if many { "..." } else { "" });
+            return if a.is_required_set() { v } else { format!("[{v}]") };
+        }
+        let mut names = vec![];
+        if let Some(c) = a.get_short() {
+            names.push(format!("\\fB\\-{c}\\fR"));
+        }
+        if let Some(l) = a.get_long() {
+            names.push(format!("\\fB\\-\\-{}\\fR", esc(l)));
+        }
+        let takes = a.get_action().takes_values();
+        format!("{}{}", names.join(", "), if takes { format!(" \\fI{}\\fR", esc(&value.to_lowercase())) } else { String::new() })
+    }
+    fn help(a: &clap::Arg) -> String {
+        let mut h = a.get_help().map(|h| h.to_string()).unwrap_or_default();
+        if let Some(d) = a.get_default_values().first().filter(|_| a.get_action().takes_values()) {
+            h.push_str(&format!(" (default: {})", d.to_string_lossy()));
+        }
+        esc(&h)
+    }
+    fn options<'a>(out: &mut String, args: impl Iterator<Item = &'a clap::Arg>, indent: bool) {
+        for a in args.filter(|a| !a.is_positional() && !a.is_hide_set()) {
+            if indent {
+                out.push_str(".RS\n");
+            }
+            out.push_str(&format!(".TP\n{}\n{}\n", usage(a), help(a)));
+            if indent {
+                out.push_str(".RE\n");
+            }
+        }
+    }
+    let cmd = Cli::command();
+    let shared: Vec<String> = TxArgs::augment_args(clap::Command::new("tx")).get_arguments().map(|a| a.get_id().to_string()).collect();
+    let mut out = format!(".TH NATIVE 1 \"\" \"native {}\"\n", env!("CARGO_PKG_VERSION"));
+    out.push_str(".SH NAME\nnative \\- package manager: install, remove, update, undo, and apps in sandboxes\n");
+    out.push_str(".SH SYNOPSIS\n\\fBnative\\fR [\\fIoptions\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n\\fBnative\\fR\n");
+    out.push_str(".SH DESCRIPTION\nnative installs packages from the forge repo and the distro's repos, keeps a note and a history for each, and can reverse what it did.\nWithout a command it opens the browser (native\\-tui).\nCommands that change the system need root.\n");
+    out.push_str(".SH COMMANDS\n");
+    for sub in cmd.get_subcommands().filter(|c| !c.is_hide_set()) {
+        let mut line = format!("\\fBnative {}\\fR", esc(sub.get_name()));
+        if sub.get_arguments().any(|a| !a.is_positional() && !a.is_hide_set()) {
+            line.push_str(" [\\fIoptions\\fR]");
+        }
+        for a in sub.get_arguments().filter(|a| a.is_positional()) {
+            line.push_str(&format!(" {}", usage(a)));
+        }
+        out.push_str(&format!(".TP\n{line}\n{}\n", esc(&sub.get_about().map(|a| a.to_string()).unwrap_or_default())));
+        options(&mut out, sub.get_arguments().filter(|a| !shared.contains(&a.get_id().to_string())), true);
+        if sub.get_arguments().any(|a| shared.contains(&a.get_id().to_string())) {
+            out.push_str(".RS\n.PP\nAlso takes the transaction options below.\n.RE\n");
+        }
+    }
+    out.push_str(".SH TRANSACTION OPTIONS\nFor the commands that install or remove packages.\n");
+    options(&mut out, TxArgs::augment_args(clap::Command::new("tx")).get_arguments(), false);
+    out.push_str(".SH OPTIONS\n");
+    options(&mut out, cmd.get_arguments(), false);
+    out.push_str(".SH FILES\n");
+    for (f, what) in [
+        ("/etc/native.toml", "Configuration: the repos, and packages to hold, protect or keep prebuilt."),
+        ("/etc/native/hooks", "Your own hooks, run with the ones packages install."),
+        ("/etc/native/apps", "Permissions you changed for sandboxed apps."),
+        ("/var/lib/native/native.db", "The database: installed packages, notes and history."),
+        ("/var/lib/native/apps", "The sandboxed apps, each in its own root."),
+        ("/usr/share/defaults", "Each package's config files as packaged; \\fBnative diff\\fR compares yours against them."),
+        ("/var/log/native.log", "What every transaction did."),
+    ] {
+        out.push_str(&format!(".TP\n\\fI{f}\\fR\n{what}\n"));
+    }
+    out.push_str(".SH EXAMPLES\n.nf\nsudo native install firefox\nsudo native update\nnative why readline\nsudo native undo\nsudo native sandbox zoom\nsudo native allow zoom files ~/Documents\nnative run zoom\n.fi\n");
+    out
+}
+
 /// No command: hand over to the browser, a separate program so the one
 /// that changes the system stays small. The same options go along.
 fn browser() -> Result<()> {
@@ -340,9 +424,12 @@ fn browser() -> Result<()> {
 
 fn run(mut cli: Cli) -> Result<()> {
     cli.db = in_root(&cli.root, &cli.db);
-    cli.pacman_db = in_root(&cli.root, &cli.pacman_db);
     let Some(cmd) = cli.cmd.take() else { return browser() };
     match cmd {
+        Cmd::Man => {
+            print!("{}", man());
+            Ok(())
+        }
         Cmd::Install { ref packages, prebuilt: true, ref tx, .. } if !tx.dry_run && !packages.iter().any(|p| p.contains(".pkg.tar") || p.contains('/')) => {
             // The install runs with them treated as prebuilt (forge's copy left
             // out of its lists); they're written to native.toml only once in.
@@ -482,7 +569,16 @@ fn run(mut cli: Cli) -> Result<()> {
                 let a = apps::load(&name)?;
                 let version = pkgs.iter().find(|p| p.name == a.package).map(|p| p.version.clone()).unwrap_or_else(|| "?".into());
                 let (total, own) = apps::size(&name);
-                println!("{:<16} {:<22} {:<28} {:>10}  {:>10} its own  {} packages", name, version, a.id, human(total as i64), human(own as i64), pkgs.len());
+                println!(
+                    "{} {} {} {}  {} {}  {}",
+                    ui::cb(ui::FROST, format!("{name:<16}")),
+                    ui::c(ui::GREEN, format!("{version:<22}")),
+                    ui::d(format!("{:<28}", a.id)),
+                    ui::b(format!("{:>10}", human(total as i64))),
+                    format!("{:>10}", human(own as i64)),
+                    ui::d("its own"),
+                    ui::d(format!("{} packages", pkgs.len()))
+                );
             }
             Ok(())
         }
@@ -561,54 +657,6 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Diff { ref path } => diff(&cli, path.as_deref()),
-        Cmd::Defaults { dry_run } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
-            if !dry_run && !running_as_root() && cli.root == Path::new("/") {
-                bail!("this needs root");
-            }
-            let mut db = if dry_run { Db::open(&cli.db)? } else { Db::open_rw(&cli.db)? };
-            let index = fetch::cache_index(&cfg, &cli.root);
-            let repo = fetch::cached(&cfg, &cli.root).unwrap_or_default();
-            let mut items = vec![];
-            let mut missing = vec![];
-            for p in db.packages()? {
-                if p.backup.is_empty() {
-                    continue;
-                }
-                // The full record, file list included: it's written back with the defaults added.
-                let Some(p) = db.package(&p.name)? else { continue };
-                // Only config files the package really ships (some list ones they don't).
-                let lacking = p.backup.iter().any(|(f, _)| p.files.contains(f) && !in_root(&cli.root, &Path::new("/").join(tx::DEFAULTS).join(f)).exists());
-                if !lacking {
-                    continue;
-                }
-                let cached = index.iter().find(|c| c.name == p.name && c.version == p.version).map(|c| c.path.clone());
-                let file = match cached {
-                    Some(f) => Some(f),
-                    None => match repo.iter().find(|sp| sp.pkg.name == p.name && sp.pkg.version == p.version) {
-                        Some(sp) if !dry_run => Some(fetch::package(&cfg, &cli.root, sp)?),
-                        Some(_) => Some(PathBuf::from("(would download)")),
-                        None => None,
-                    },
-                };
-                match file {
-                    Some(f) => items.push((p, f)),
-                    None => missing.push(format!("{} {}", p.name, p.version)),
-                }
-            }
-            if dry_run {
-                for (p, f) in &items {
-                    println!("{} {}  {}", p.name, p.version, f.display());
-                }
-            } else {
-                let n = tx::add_defaults(&cfg, &cli.root, &mut db, &items)?;
-                println!("defaults in place for {n} packages");
-            }
-            if !missing.is_empty() {
-                println!("no package file for (defaults come with their next update): {}", missing.join(", "));
-            }
-            Ok(())
-        }
         Cmd::Search { ref terms, quiet, lines, installed: true } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
@@ -664,10 +712,10 @@ fn run(mut cli: Cli) -> Result<()> {
                 Some(p) => Db::open_rw(&cli.db)?.hold(p, &reason.join(" ")),
                 None => {
                     for h in &cfg.hold {
-                        println!("{h}  (native.toml)");
+                        println!("{}  {}", ui::b(h), ui::d("(native.toml)"));
                     }
                     for (p, r) in Db::open(&cli.db)?.holds()? {
-                        println!("{p}{}", if r.is_empty() { String::new() } else { format!("  {r}") });
+                        println!("{}{}", ui::b(&p), if r.is_empty() { String::new() } else { format!("  {}", ui::d(r)) });
                     }
                     Ok(())
                 }
@@ -689,11 +737,6 @@ fn run(mut cli: Cli) -> Result<()> {
         Cmd::Prebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, true, Some(tx)),
         Cmd::Unprebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, false, Some(tx)),
         Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
-        Cmd::ImportPacmanConf { ref path } => {
-            let text = std::fs::read_to_string(in_root(&cli.root, path))?;
-            print!("{}", pacconf::to_native(&pacconf::parse(&text))?);
-            Ok(())
-        }
         Cmd::Refresh { quiet } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             if !running_as_root() && cli.root == Path::new("/") {
@@ -730,45 +773,6 @@ fn run(mut cli: Cli) -> Result<()> {
                 ui::section("Up to date", "");
             } else {
                 ui::section(&format!("{n} {} waiting", if n == 1 { "update" } else { "updates" }), "`update` takes them");
-            }
-            Ok(())
-        }
-        Cmd::Import { quiet, log } => {
-            if !cli.pacman_db.is_dir() {
-                bail!("no pacman database at {}", cli.pacman_db.display());
-            }
-            let _lock = tx::Lock::take_root(&cli.root)?;
-            let log = in_root(&cli.root, &log);
-            let pkgs = pacman::read_local(&cli.pacman_db)?;
-            let mut db = Db::open_rw(&cli.db)?;
-            let logged = match std::fs::read_to_string(&log) {
-                Ok(text) => db.import_log(&pacman::read_log(&text))?,
-                Err(_) => 0,
-            };
-            let first = db.last_sync()?.is_none();
-            let r = db.sync(&pkgs, "pacman")?;
-            for p in &pkgs {
-                if let Ok(s) = std::fs::read_to_string(cli.pacman_db.join(format!("{}-{}", p.name, p.version)).join("install")) {
-                    tx::keep_install_script(&cli.root, &p.name, &s)?;
-                }
-            }
-            if !quiet {
-                println!("{} packages{}", pkgs.len(), if first { " (first sync: taken as a snapshot)" } else { "" });
-                if logged > 0 {
-                    println!("history: {logged} entries from {}", log.display());
-                }
-                if r.changed() && !first {
-                    let parts = [
-                        (r.installed, "installed"),
-                        (r.upgraded, "upgraded"),
-                        (r.downgraded, "downgraded"),
-                        (r.reinstalled, "reinstalled"),
-                        (r.removed, "removed"),
-                        (r.reason_changed, "reason changed"),
-                    ];
-                    let s: Vec<String> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
-                    println!("{}", s.join(", "));
-                }
             }
             Ok(())
         }
@@ -912,6 +916,13 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         Cmd::Owns { path } => {
             let db = Db::open(&cli.db)?;
+            // A bare command name (`native owns bash`) is looked up in PATH.
+            let path = match std::env::var_os("PATH") {
+                Some(dirs) if path.components().count() == 1 && !path.exists() => {
+                    std::env::split_paths(&dirs).map(|d| d.join(&path)).find(|p| p.exists()).unwrap_or(path)
+                }
+                _ => path,
+            };
             let abs = std::fs::canonicalize(&path).unwrap_or(path.clone());
             let rel = abs.to_string_lossy().trim_start_matches('/').to_string();
             let owners = db.owners(&rel)?;
@@ -919,19 +930,13 @@ fn run(mut cli: Cli) -> Result<()> {
                 bail!("no package owns /{rel}");
             }
             for o in owners {
-                println!("/{rel} is owned by {o}");
+                println!("/{rel} is owned by {}", ui::cb(ui::FROST, o));
             }
             Ok(())
         }
         Cmd::History { package, count } => {
             let db = Db::open(&cli.db)?;
             show::history(&db.history(package.as_deref(), count)?);
-            // Only worth saying while pacman does the installing.
-            if db.last_tx()?.is_none()
-                && let Some(t) = db.last_sync()?
-            {
-                println!("(last synced from pacman {t})");
-            }
             Ok(())
         }
     }
@@ -1483,7 +1488,7 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
         let rel = path.to_string_lossy().trim_start_matches('/').to_string();
         let def = defaults(&rel);
         if !def.exists() {
-            bail!("no default for /{rel} (not a package config file, or `native defaults` hasn't run)");
+            bail!("no default for /{rel} (not a package config file, or its package predates native: reinstalling it adds the default)");
         }
         let status = std::process::Command::new("diff").arg("-u").arg("--label").arg(format!("default /{rel}")).arg("--label").arg(format!("yours /{rel}")).arg(&def).arg(in_root(&cli.root, path)).status()?;
         if status.code() == Some(0) {
@@ -1501,18 +1506,18 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
             } else if !def.exists() {
                 no_default.push(format!("/{f}"));
             } else if tx::md5_file(&mine).ok() != tx::md5_file(&def).ok() {
-                changed.push(format!("/{f}  ({})", p.name));
+                changed.push(format!("/{f}  {}", ui::d(format!("({})", p.name))));
             }
         }
     }
     for c in &changed {
-        println!("changed  {c}");
+        println!("{}  {c}", ui::c(ui::YELLOW, "changed"));
     }
     for m in &missing {
-        println!("deleted  {m}");
+        println!("{}  {m}", ui::c(ui::RED, "deleted"));
     }
     if !no_default.is_empty() {
-        println!("({} config files have no default to compare yet; `native defaults` fills them in)", no_default.len());
+        println!("({} config files have no default to compare yet; reinstalling their packages adds them)", no_default.len());
     }
     // Leftovers from pacman's .pacnew/.pacsave days.
     let mut stray = vec![];
@@ -1531,7 +1536,7 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
     }
     stray.sort();
     for s in stray {
-        println!("leftover {s}");
+        println!("{} {s}", ui::c(ui::ORANGE, "leftover"));
     }
     Ok(())
 }

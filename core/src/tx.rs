@@ -360,68 +360,13 @@ fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::
     Ok(out)
 }
 
-/// Put the packaged versions of installed packages' config files under
-/// /usr/share/defaults, for packages installed before native was (pacman
-/// left none there). `items` pairs each package with its package file.
-pub fn add_defaults(cfg: &Config, root: &Path, db: &mut Db, items: &[(Package, PathBuf)]) -> Result<usize> {
-    let _lock = Lock::take(cfg, root)?;
-    let as_root = running_as_root();
-    let mut count = 0;
-    for (p, file) in items {
-        if p.files.is_empty() {
-            bail!("{}: record without its file list; not writing it back", p.name);
-        }
-        let backups: BTreeSet<&str> = p.backup.iter().map(|(f, _)| f.as_str()).collect();
-        let mut added: Vec<String> = vec![];
-        let mut archive = pkgfile::archive(file)?;
-        for e in archive.entries()? {
-            let mut e = e?;
-            let name = e.path()?.to_string_lossy().to_string();
-            if !backups.contains(name.as_str()) || !matches!(e.header().entry_type(), tar::EntryType::Regular | tar::EntryType::Continuous) {
-                continue;
-            }
-            safe(&name)?;
-            let h = e.header().clone();
-            let def_rel = format!("{DEFAULTS}/{name}");
-            write_file(&root.join(&def_rel), &mut e, h.mode()? & 0o7777, as_root.then(|| (h.uid().unwrap_or(0), h.gid().unwrap_or(0))), h.mtime().ok(), &[])?;
-            added.push(def_rel);
-        }
-        if added.is_empty() {
-            continue;
-        }
-        for f in added.clone() {
-            let mut dir = Path::new(&f).parent();
-            while let Some(d) = dir.filter(|d| d.as_os_str().len() > DEFAULTS.len()) {
-                added.push(format!("{}/", d.display()));
-                dir = d.parent();
-            }
-        }
-        let mut info = p.clone();
-        info.files.extend(added);
-        info.files.sort();
-        info.files.dedup();
-        db.update_record(&info)?;
-        count += 1;
-    }
-    Ok(count)
-}
-
 fn script_dir(root: &Path, name: &str) -> PathBuf {
     in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
 
-/// The install script kept for an installed package (`import` copies
-/// pacman's in for packages pacman installed).
+/// The install script kept for an installed package.
 fn db_install_script(root: &Path, name: &str, _version: &str) -> Option<String> {
     std::fs::read_to_string(script_dir(root, name).join("install")).ok()
-}
-
-/// Keep a package's install script for its removal, replacing any kept one.
-pub fn keep_install_script(root: &Path, name: &str, script: &str) -> Result<()> {
-    let dir = script_dir(root, name);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("install"), script)?;
-    Ok(())
 }
 
 /// Run one function of an install script, if the script defines it.
