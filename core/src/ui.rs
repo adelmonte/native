@@ -90,14 +90,18 @@ pub fn captured() -> String {
     HELD.lock().unwrap().take().unwrap_or_default()
 }
 
-/// `:: Title` with an optional dim note on the right.
-pub fn section(title: &str, right: &str) {
+/// `:: Title` and an optional dim note, the way pacman writes them: a count
+/// in parentheses, `Packages (3)`, anything else after a colon.
+pub fn section(title: &str, note: &str) {
     let left = format!("{} {}", cb(FROST, "::"), b(title));
-    if right.is_empty() {
+    let text = plain(note);
+    let text = text.trim();
+    if text.is_empty() {
         out!("{left}");
+    } else if text.chars().all(|c| c.is_ascii_digit()) {
+        out!("{left} ({})", d(note));
     } else {
-        let gap = width().saturating_sub(vis(&left) + vis(right) + 1).max(2);
-        out!("{left}{}{}", " ".repeat(gap), d(right));
+        out!("{left}{} {}", b(":"), d(note));
     }
 }
 
