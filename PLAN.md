@@ -149,7 +149,7 @@ This needs the old default's hash, which the database keeps.
 5. Put it in the tree with origin `git` and the URL. forge builds it, and the
    release check follows new tags.
 6. If something can't be worked out (a vendored submodule, an unusual build),
-   native says exactly what and stops. That recipe gets fixed once by hand and
+   native says exactly what and stops. That PKGBUILD gets fixed once by hand and
    kept as a trim patch.
 
 ## The package tree: making it sound
@@ -164,7 +164,7 @@ every cycle:
    tree package (forge already records `elf-needed.json` and `elf-sonames.json`).
 3. **No outsiders on clients:** every installed package comes from `[forge]`.
 4. **No file conflicts** between any two packages in the repo.
-5. **Every recipe is accounted for:** an origin, a release source (nvchecker),
+5. **Every PKGBUILD is accounted for:** an origin, a release source (nvchecker),
    a documented trim patch if it's edited, and a known signing key.
 6. **Builds from its own repo:** the self-hosting check
    (`forge selfhost-check`) passes, so the chroot no longer needs distro repos.
@@ -175,7 +175,7 @@ only build because of something stale in the chroot.
 
 ### Where the tree stands (2026-11-27)
 
-A first closure check over the 726 recipes found:
+A first closure check over the 726 PKGBUILDs found:
 
 - **Build dependencies:** 333 names aren't in the tree, so builds still install
   them from Artix/Arch binaries. This is the real gap to self-hosting. Most are
@@ -192,17 +192,17 @@ A first closure check over the 726 recipes found:
   tests run.
 
 The way down: turn off documentation builds by default (a flag in forge's
-build settings, kept as trim patches where a recipe needs it), which removes
+build settings, kept as trim patches where a PKGBUILD needs it), which removes
 most of the documentation tools. Then add the remaining build tools to the
 tree, worst-offender first, until `forge selfhost-check` passes for every
 package, not just base-devel.
 
 ## Arch and Artix as upstreams
 
-forge pulls 648 recipes from Artix. About 460 of those are Arch's recipe
+forge pulls 648 PKGBUILDs from Artix. About 460 of those are Arch's PKGBUILD
 unchanged, or with cosmetic edits (`artix-meson`). Plan:
 
-- **Arch recipe, unmodified by Artix:** switch the origin to Arch. Updates
+- **Arch PKGBUILD, unmodified by Artix:** switch the origin to Arch. Updates
   arrive days sooner (zstd 1.6.0 and parallel were stuck waiting on Artix).
 - **Systemd removed by Artix** (filesystem, pam, polkit, dbus, util-linux,
   networkmanager, pipewire, mesa, …): keep following Artix. They do that work
@@ -211,7 +211,7 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
   bootlogd is gone (init-sv holds service output itself). elogind gets
   replaced by seat-session: seatd for devices plus the slice of the logind
   D-Bus API that's actually used. udev stays: libinput needs libudev.
-- **Long term:** recipes become ours (origin `local`), with Arch and Artix kept
+- **Long term:** PKGBUILDs become ours (origin `local`), with Arch and Artix kept
   as "advisory" upstreams that forge diffs against and reports on, but never
   merges automatically.
 
@@ -221,7 +221,7 @@ unchanged, or with cosmetic edits (`artix-meson`). Plan:
 
 | pacman.conf | native.toml | |
 |---|---|---|
-| `[repo]` + `Server` | `[[repos]]` name, server | Only forge. Artix, Arch and CachyOS stop being install sources; their recipes reach you as forge origins. No mirrorlists. |
+| `[repo]` + `Server` | `[[repos]]` name, server | Only forge. Artix, Arch and CachyOS stop being install sources; their PKGBUILDs reach you as forge origins. No mirrorlists. |
 | `HoldPkg` | `protect` | Never removed without `--force`. Defaults: glibc, bash, native, init-sv. |
 | `IgnorePkg` | `hold` | Never upgraded. |
 | `NoExtract` | `skip` | Same globs, `!` to bring a path back, last match wins. A leading `/` is stripped (pacman silently never matches those, so three of today's Firefox rules don't work). |

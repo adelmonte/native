@@ -45,9 +45,9 @@ changes as decisions are made.
   forge's only for a name no distro repo has. Nothing is compiled for an app:
   a tuned build doesn't make it smaller, and mixing forge's libraries with
   the distro's programs broke Anki and OBS (icu). What no distro repo has
-  comes as the vendor's own binary: an AUR `-bin` recipe that forge runs and
+  comes as the vendor's own binary: an AUR `-bin` PKGBUILD that forge runs and
   publishes without compiling (Blender, xemu, Ladybird, Audacity 4, Zoom).
-  forge keeps those recipes in its tree and never adopts an app's
+  forge keeps those PKGBUILDs in its tree and never adopts an app's
   dependencies.
 - **A root is the package's whole dependency closure**, so the package
   decides its size: the distro's blender made a 4.8 GiB root (compilers,

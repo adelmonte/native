@@ -24,14 +24,14 @@ enum Kind {
 /// The list's sections, in the order shown.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Group {
-    Recipe,
+    Pkgbuild,
     Patches,
     Forge,
     /// The origin's bookkeeping: hidden until asked for.
     Origin,
 }
 
-const GROUPS: [Group; 4] = [Group::Recipe, Group::Patches, Group::Forge, Group::Origin];
+const GROUPS: [Group; 4] = [Group::Pkgbuild, Group::Patches, Group::Forge, Group::Origin];
 
 enum Body {
     Text(String),
@@ -70,7 +70,7 @@ pub struct Source {
     pkg: String,
     /// The tree's name for it, once forge answered.
     base: String,
-    /// Where the recipe comes from: artix, arch, the AUR…
+    /// Where the PKGBUILD comes from: artix, arch, the AUR…
     origin: String,
     head: Vec<Line<'static>>,
     /// In the order shown.
@@ -111,7 +111,7 @@ fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// The origin's bookkeeping, not part of the recipe: .SRCINFO (which only
+/// The origin's bookkeeping, not part of the PKGBUILD: .SRCINFO (which only
 /// repeats the PKGBUILD), licences of the packaging, CI files, signing keys.
 fn bookkeeping(name: &str) -> bool {
     matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md") || ["LICENSES/", ".artixlinux/", "keys/"].iter().any(|p| name.starts_with(p))
@@ -122,13 +122,13 @@ fn entry_for(name: &str, origin: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let lower = name.to_lowercase();
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
-        "PKGBUILD" => (0, e(Group::Recipe, name, None)),
-        "ORIGIN" => (0, e(Group::Forge, "build settings", Some("ORIGIN: where the recipe comes from and how forge builds it".into()))),
-        "forge-trim.patch" => (1, e(Group::Forge, "forge's trim", Some(format!("forge-trim.patch: what forge cuts from {origin}'s recipe, and why")))),
+        "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
+        "ORIGIN" => (0, e(Group::Forge, "build settings", Some("ORIGIN: where the PKGBUILD comes from and how forge builds it".into()))),
+        "forge-trim.patch" => (1, e(Group::Forge, "forge's trim", Some(format!("forge-trim.patch: what forge cuts from {origin}'s PKGBUILD, and why")))),
         ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where forge looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
         _ if lower.ends_with(".patch") || lower.ends_with(".diff") => (0, e(Group::Patches, name, None)),
-        _ => (1, e(Group::Recipe, name, None)),
+        _ => (1, e(Group::Pkgbuild, name, None)),
     }
 }
 
@@ -176,7 +176,7 @@ impl Source {
         let title = Line::from(Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
         let (head, origin) = match aur {
             Some(base) => {
-                let mut facts = vec![Span::styled("recipe from the AUR", Style::new().fg(PURPLE)), Span::styled("  ·  not in forge yet: this is what forge would build", Style::new().fg(DIM))];
+                let mut facts = vec![Span::styled("PKGBUILD from the AUR", Style::new().fg(PURPLE)), Span::styled("  ·  not in forge yet: this is what forge would build", Style::new().fg(DIM))];
                 if base != pkg {
                     facts.insert(0, Span::styled(format!("part of {base}  ·  "), Style::new().fg(DIM)));
                 }
@@ -277,7 +277,7 @@ impl Source {
         if self.base != self.pkg {
             title.push(Span::styled(format!("  part of {}", self.base), Style::new().fg(DIM)));
         }
-        let mut facts: Vec<(String, Color)> = vec![(if source == "local" { "your own recipe".into() } else { format!("recipe from {source}") }, FROST), (policy_words(&s(&o["policy"])), SNOW)];
+        let mut facts: Vec<(String, Color)> = vec![(if source == "local" { "your own PKGBUILD".into() } else { format!("PKGBUILD from {source}") }, FROST), (policy_words(&s(&o["policy"])), SNOW)];
         if let Some(m) = o["march"].as_str() {
             facts.push((format!("built for {m}"), SNOW));
         }
@@ -335,7 +335,7 @@ impl Source {
             })
             .collect();
         if source != "local" && !source.is_empty() {
-            es.push((3, Entry { label: format!("{source}'s new changes"), group: Group::Forge, kind: Kind::Diff, body: Body::Later, about: Some(format!("what {source} changed in its recipe since forge last took it in")) }));
+            es.push((3, Entry { label: format!("{source}'s new changes"), group: Group::Forge, kind: Kind::Diff, body: Body::Later, about: Some(format!("what {source} changed in its PKGBUILD since forge last took it in")) }));
         }
         if let Some(log) = v["log"].as_object() {
             let tail = log.get("tail").and_then(|t| t.as_str()).unwrap_or_default().to_string();
@@ -539,7 +539,7 @@ impl Source {
                 self.rows.push(Row::Nothing);
             }
             let heading = match g {
-                Group::Recipe => "Recipe".to_string(),
+                Group::Pkgbuild => "PKGBUILD".to_string(),
                 Group::Patches => format!("Patches ({})", members.len()),
                 Group::Forge => "forge".to_string(),
                 Group::Origin => format!("{} {} ({}) · a", if self.show_origin { "▾" } else { "▸" }, self.origin_heading(), members.len()),
