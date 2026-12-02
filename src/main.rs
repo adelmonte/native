@@ -3,7 +3,7 @@ mod show;
 use native_core::{apps, config, db, fetch, graph, out, err, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
 use anyhow::{Result, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use db::Db;
 use graph::Graph;
 use config::{Config, in_root};
@@ -96,6 +96,9 @@ enum Cmd {
         /// Search what's installed instead of the repos
         #[arg(short, long)]
         installed: bool,
+        /// `name<TAB>description`, for shell completions
+        #[arg(long, hide = true)]
+        tab: bool,
     },
     /// What a package is, its note, and who needs it
     Info { package: String },
@@ -136,6 +139,7 @@ enum Cmd {
         package: String,
         /// The note; leave out to show the current one
         text: Vec<String>,
+        /// Remove the note
         #[arg(long, conflicts_with = "text")]
         clear: bool,
     },
@@ -187,6 +191,7 @@ enum Cmd {
         /// (default: cache_keep in native.toml)
         #[arg(long)]
         keep: Option<usize>,
+        /// Show what would be removed without removing it
         #[arg(short = 'n', long)]
         dry_run: bool,
     },
@@ -200,8 +205,10 @@ enum Cmd {
     Mark {
         #[arg(required = true)]
         packages: Vec<String>,
+        /// Installed as a dependency: removable once nothing needs it
         #[arg(long, conflicts_with = "explicit", required_unless_present = "explicit")]
         dep: bool,
+        /// Installed on purpose: stays until you remove it
         #[arg(long)]
         explicit: bool,
     },
@@ -218,48 +225,60 @@ enum Cmd {
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Install packages as apps, each in its own sandbox (one already installed moves there)
+    /// Install packages sandboxed, each in its own root (one already installed moves there)
     Sandbox {
         packages: Vec<String>,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Put apps back on the system (their data in ~/.var/app stays)
+    /// Put sandboxed packages back on the system (their data in ~/.var/app stays)
     Unsandbox {
+        #[arg(value_name = "NAME")]
         apps: Vec<String>,
-        /// Delete the apps instead: nothing goes onto the system
+        /// Delete them instead: nothing goes onto the system
         #[arg(long)]
         delete: bool,
         #[command(flatten)]
         tx: TxArgs,
     },
-    /// Start an app in its sandbox; arguments go to it
+    /// Start a sandboxed package; arguments go to it
     Run {
+        #[arg(value_name = "NAME")]
         app: String,
-        /// The arguments are the whole command (a program in the app's root and its arguments)
+        /// The arguments are the whole command (a program in its root and its arguments)
         #[arg(long)]
         exec: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// List the apps: version, size, and the size no other app shares
+    /// List what's sandboxed: version, size, and the size it shares with nothing else
+    #[command(name = "sandboxed", alias = "apps")]
     Apps {
-        /// Every package in every app's root, one per line
+        /// Every package in every sandbox's root, one per line
         #[arg(long)]
         packages: bool,
     },
-    /// Give an app a permission: `native allow zoom camera`, `native allow zoom files ~/Documents`
+    /// Give a sandboxed package a permission: `native allow zoom camera`, `native allow zoom files ~/Documents`
     Allow {
+        #[arg(value_name = "NAME")]
         app: String,
         /// wayland, audio, gpu, network, camera; or, with a value: files, devices, persistent,
         /// dbus, dbus_own, system_dbus
         permission: String,
         value: Option<String>,
     },
-    /// Take a permission back (`native deny zoom network`)
-    Deny { app: String, permission: String, value: Option<String> },
-    /// Put an app's permissions back to native's defaults (forgets your changes)
-    Reset { app: String },
+    /// Take a permission back from a sandboxed package (`native deny zoom network`)
+    Deny {
+        #[arg(value_name = "NAME")]
+        app: String,
+        permission: String,
+        value: Option<String>,
+    },
+    /// Put a sandboxed package's permissions back to native's defaults (forgets your changes)
+    Reset {
+        #[arg(value_name = "NAME")]
+        app: String,
+    },
     /// Print the dependencies (like `foo>=1.2` or `libfoo.so`) nothing installed satisfies;
     /// makepkg asks this
     #[command(hide = true)]
@@ -282,13 +301,13 @@ set -l installed remove info why note files hold unhold check downgrade mark unp
 set -l in_repos install sandbox prebuilt
 set -l apps run unsandbox allow deny reset
 for c in $installed
-    complete -c native -n "__native_takes $c" -f -a '(native search -qi 2>/dev/null)'
+    complete -c native -n "__native_takes $c" -f -a '(native search --tab -i 2>/dev/null)'
 end
 for c in $in_repos
-    complete -c native -n "__native_takes $c" -f -a '(native search -q 2>/dev/null)'
+    complete -c native -n "__native_takes $c" -f -a '(native search --tab 2>/dev/null)'
 end
 for c in $apps
-    complete -c native -n "__native_takes $c" -f -a '(native apps 2>/dev/null | string split -f1 " ")'
+    complete -c native -n "__native_takes $c" -f -a '(native sandboxed 2>/dev/null | string replace -r "^(\S+)\s+(\S+)\s+(\S+).*" "\$1\tsandboxed \$2 · \$3")'
 end
 "#;
 
@@ -330,11 +349,47 @@ fn main() {
     // As pacman: files and directories native creates aren't shaped by the caller's umask.
     // SAFETY: umask has no failure mode.
     unsafe { libc::umask(0o022) };
-    if let Err(e) = run(Cli::parse()) {
+    let mut cmd = Cli::command();
+    let template = help_template(&cmd);
+    cmd = cmd.help_template(template);
+    let cli = Cli::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit());
+    if let Err(e) = run(cli) {
         native_core::log::write("NATIVE", &format!("error: {e:#}"));
         eprintln!("native: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// The commands `--help` lists, in sections.
+const HELP_SECTIONS: &[(&str, &[&str])] = &[
+    ("Packages", &["install", "remove", "update", "search", "info", "list"]),
+    ("Looking into them", &["why", "note", "files", "owns", "history", "check", "diff"]),
+    ("Going back", &["undo", "downgrade", "hold", "unhold"]),
+    ("Sandboxed", &["sandbox", "unsandbox", "run", "sandboxed", "allow", "deny", "reset"]),
+    ("Upkeep", &["refresh", "clean", "mark", "prebuilt", "unprebuilt"]),
+];
+
+/// `native --help` with the commands in sections; any a section misses goes last.
+fn help_template(cmd: &clap::Command) -> String {
+    let w = cmd.get_subcommands().filter(|s| !s.is_hide_set()).map(|s| s.get_name().len()).max().unwrap_or(0);
+    let line = |s: &clap::Command| format!("  {}  {}\n", ui::pad(&ui::cb(ui::FROST, s.get_name()), w), s.get_about().map(|a| a.to_string()).unwrap_or_default());
+    let mut text = String::new();
+    for (title, names) in HELP_SECTIONS {
+        text += &format!("{}\n", ui::b(format!("{title}:")));
+        for s in names.iter().filter_map(|n| cmd.find_subcommand(n)) {
+            text += &line(s);
+        }
+        text += "\n";
+    }
+    let rest: Vec<&clap::Command> = cmd.get_subcommands().filter(|s| !s.is_hide_set() && !HELP_SECTIONS.iter().any(|(_, n)| n.contains(&s.get_name()))).collect();
+    if !rest.is_empty() {
+        text += &format!("{}\n", ui::b("Other:"));
+        for s in rest {
+            text += &line(s);
+        }
+        text += "\n";
+    }
+    format!("{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\n{text}{}\n{{options}}{{after-help}}", ui::b("Options:"))
 }
 
 /// `--help` in the colors the rest of native uses.
@@ -685,7 +740,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Diff { ref path } => diff(&cli, path.as_deref()),
-        Cmd::Search { ref terms, quiet, lines, installed: true } => {
+        Cmd::Search { ref terms, quiet, lines, installed: true, tab } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let notes = db.notes()?;
@@ -694,7 +749,11 @@ fn run(mut cli: Cli) -> Result<()> {
                 let hay = format!("{} {} {}", p.name, p.description, notes.get(&p.name).map(String::as_str).unwrap_or("")).to_lowercase();
                 terms.iter().all(|t| hay.contains(t.as_str()))
             };
-            if quiet || lines {
+            if tab {
+                for p in pkgs.iter().filter(|p| hit(p)) {
+                    println!("{}\t{}", p.name, p.description);
+                }
+            } else if quiet || lines {
                 for p in pkgs.iter().filter(|p| hit(p)) {
                     println!("{}", p.name);
                 }
@@ -703,7 +762,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Search { ref terms, quiet, lines, installed: false } => {
+        Cmd::Search { ref terms, quiet, lines, installed: false, tab } => {
             let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
             let repo = fetch::cached(&cfg, &cli.root).or_else(|_| fetch::refresh(&cfg, &cli.root))?;
             let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
@@ -723,7 +782,11 @@ fn run(mut cli: Cli) -> Result<()> {
                 .collect();
             // Name matches first, then alphabetical.
             hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
-            if quiet {
+            if tab {
+                for sp in hits {
+                    println!("{}\t{}", sp.pkg.name, sp.pkg.description);
+                }
+            } else if quiet {
                 for sp in hits {
                     println!("{}", sp.pkg.name);
                 }
@@ -1199,7 +1262,7 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
         resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
         let wanted = app.packages(&global);
         out!("");
-        ui::section(&format!("App {name}"), &format!("{} · {}", app.id, apps::root(name).display()));
+        ui::section(&format!("Sandboxed {name}"), &format!("{} · {}", app.id, apps::root(name).display()));
         let done = transact_in(cli, tx, false, Some(name), |cfg, _db, installed| {
             // The newest lists: an app's root has its own libraries, so it
             // needn't wait for the system's next update. A repo midway through
@@ -1347,7 +1410,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let ask = !tx.dry_run && !tx.yes && std::io::stdin().is_terminal();
     if changing > 0 {
         out!("");
-        ui::section("Apps", &format!("{changing} to update · {} up to date", current.len()));
+        ui::section("Sandboxed", &format!("{changing} to update · {} up to date", current.len()));
     }
     let w = groups.iter().map(|(_, a)| a.join(", ").len()).max().unwrap_or(0).max("up to date".len()).min(40);
     for (what, members) in &groups {
@@ -1373,7 +1436,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             let detail = ui::captured();
             if changed.is_err() {
                 out!("");
-                ui::section(&format!("App {name}"), "");
+                ui::section(&format!("Sandboxed {name}"), "");
                 print!("{detail}");
             }
             let changed = changed?;

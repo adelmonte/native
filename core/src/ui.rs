@@ -168,8 +168,8 @@ pub fn header(s: &Stats) {
     let right = [
         String::new(),
         format!("{} {}", cb(FROST, "native"), d(env!("CARGO_PKG_VERSION"))),
-        format!("{}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string())),
-        format!("{}  {}", kv("cache", human(s.cache)), updates),
+        format!("{}  {}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string()), kv("cache", human(s.cache))),
+        updates,
     ];
     for (art, r) in ART.iter().zip(right) {
         out!("{} {r}", c(WHITE, art));
