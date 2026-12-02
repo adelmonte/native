@@ -1,6 +1,6 @@
 [package]
 name = "native-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "native's engine: database, repos, resolver, transactions"
