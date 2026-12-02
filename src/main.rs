@@ -1311,8 +1311,10 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let changing: usize = groups.iter().map(|(_, a)| a.len()).sum();
     // Asking before each one needs its whole plan on screen.
     let ask = !tx.dry_run && !tx.yes && std::io::stdin().is_terminal();
-    out!("");
-    ui::section("Apps", &format!("{changing} to update · {} up to date", current.len()));
+    if changing > 0 {
+        out!("");
+        ui::section("Apps", &format!("{changing} to update · {} up to date", current.len()));
+    }
     let w = groups.iter().map(|(_, a)| a.join(", ").len()).max().unwrap_or(0).max("up to date".len()).min(40);
     for (what, members) in &groups {
         out!("   {}  {}", ui::pad(&ui::b(members.join(", ")), w), ui::d(what));
@@ -1348,7 +1350,9 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             }
         }
     }
-    if !current.is_empty() {
+    if changing == 0 {
+        out!("   {}", ui::d(format!("apps up to date: {}", current.join(", "))));
+    } else if !current.is_empty() {
         out!("   {}  {}", ui::pad(&ui::d("up to date"), w), ui::d(current.join(", ")));
     }
     if changing > 0 && !tx.dry_run {
