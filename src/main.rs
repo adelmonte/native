@@ -537,7 +537,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             // As yay did: one line naming what no repo has, so nothing updates.
             let foreign: Vec<&str> = installed.iter().filter(|p| !first.contains_key(p.name.as_str())).map(|p| p.name.as_str()).collect();
-            let foreign = (!foreign.is_empty()).then(|| format!("{} {}", ui::d("not in any repo, so nothing updates them:"), ui::b(foreign.join(" "))));
+            let foreign = (!foreign.is_empty()).then(|| format!("{} {}", ui::d("not in any repo, so nothing updates them:"), foreign.iter().map(|n| ui::b(n)).collect::<Vec<_>>().join(&ui::d(", "))));
             let repo = resolve::update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
