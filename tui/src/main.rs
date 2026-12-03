@@ -256,6 +256,8 @@ struct App {
     last_click: Option<(std::time::Instant, usize)>,
     /// The removal menu, when open: the highlighted choice and the packages.
     menu: Option<(usize, Vec<String>)>,
+    /// The box asking before Ctrl+E, when open: each package and whether it's explicit now.
+    mark: Option<Vec<(String, bool)>>,
     /// The note being written, when the box is open: the package and the text.
     note: Option<(String, String)>,
     /// The first row on screen.
@@ -1042,7 +1044,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
 
 fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     app.hit.buttons.clear();
-    if app.menu.is_none() && app.note.is_none() && app.perms.is_none() && app.confirm.is_none() {
+    if app.menu.is_none() && app.note.is_none() && app.mark.is_none() && app.perms.is_none() && app.confirm.is_none() {
         app.focus = 0;
     }
     let [top, tabs, body, foot] = Layout::vertical([Constraint::Length(5), Constraint::Length(1), Constraint::Min(5), Constraint::Length(1)]).areas(f.area());
@@ -1251,6 +1253,45 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         f.set_cursor_position((inner.x + 1 + shown.chars().count() as u16, inner.y));
         f.render_widget(Paragraph::new(lines), inner);
         app.hit.buttons = buttons(f, Rect::new(inner.x + 1, inner.y + 2, inner.width.saturating_sub(2), 1), &[("Save", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "empty clears it", app.focus);
+    }
+
+    if let Some(pkgs) = &app.mark {
+        let area = f.area();
+        let nw = pkgs.iter().map(|(n, _)| n.chars().count()).max().unwrap_or(0);
+        let shown = pkgs.len().min(area.height.saturating_sub(10) as usize).max(1);
+        let w = ((nw + 30).max(60) as u16).min(area.width.saturating_sub(4));
+        let h = (shown as u16 + 6 + u16::from(shown < pkgs.len())).min(area.height);
+        let r = Rect::new(area.x + (area.width - w) / 2, area.y + area.height.saturating_sub(h) / 2, w, h);
+        let what = if pkgs.len() == 1 { pkgs[0].0.clone() } else { format!("{} packages", pkgs.len()) };
+        let b = block(format!(" Change why {what} {} installed ", if pkgs.len() == 1 { "is" } else { "are" }));
+        let inner = b.inner(r);
+        f.render_widget(Clear, r);
+        f.render_widget(b, r);
+        let mut lines: Vec<Line> = pkgs
+            .iter()
+            .take(shown)
+            .map(|(n, explicit)| {
+                let (from, to, color) = if *explicit { ("explicit", "dependency", YELLOW) } else { ("dependency", "explicit", FROST) };
+                Line::from(vec![
+                    Span::styled(format!(" {n:<nw$}  "), Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
+                    Span::styled(from, Style::new().fg(DIM)),
+                    Span::styled(" → ", Style::new().fg(DIM)),
+                    Span::styled(to, Style::new().fg(color)),
+                ])
+            })
+            .collect();
+        if shown < pkgs.len() {
+            lines.push(Line::styled(format!(" and {} more", pkgs.len() - shown), Style::new().fg(DIM)));
+        }
+        lines.push(Line::raw(""));
+        if pkgs.iter().any(|(_, e)| *e) {
+            lines.push(Line::styled(" A dependency nothing needs is an orphan, and Orphans removes it.", Style::new().fg(DIM)));
+        } else {
+            lines.push(Line::styled(" An explicit package stays until you remove it.", Style::new().fg(DIM)));
+        }
+        let at = Rect::new(inner.x + 1, inner.y + lines.len() as u16 + 1, inner.width.saturating_sub(2), 1);
+        f.render_widget(Paragraph::new(lines), inner);
+        app.hit.buttons = buttons(f, at, &[("Change", KeyCode::Enter), ("Cancel", KeyCode::Esc)], "←/→ choose", app.focus);
     }
 
     if let Some(p) = &mut app.perms {
@@ -1463,7 +1504,7 @@ fn mouse(app: &mut App, data: &Data, m: MouseEvent) -> Option<KeyCode> {
     {
         return Some(key);
     }
-    if app.note.is_some() {
+    if app.note.is_some() || app.mark.is_some() {
         return None;
     }
     if app.confirm.is_some() {
@@ -1537,6 +1578,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         state: ListState::default(),
         marked: BTreeSet::new(),
         prebuilt: BTreeSet::new(),
+        mark: None,
         preview_pct: load_width(),
         preview_scroll: 0,
         page: 20,
@@ -1671,6 +1713,23 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 // The removal menu and the note box take the keys while open.
                 _ if app.menu.is_some() => action = menu_key(&mut app, code),
                 _ if app.note.is_some() => action = note_key(&mut app, code),
+                _ if app.mark.is_some() => match code {
+                    KeyCode::Enter | KeyCode::Char('y') => {
+                        let (to_dep, to_explicit): (Vec<_>, Vec<_>) = app.mark.take().unwrap_or_default().into_iter().partition(|(_, explicit)| *explicit);
+                        let mut cmds = vec![];
+                        if !to_dep.is_empty() {
+                            cmds.push([vec!["mark".to_string(), "--dep".into()], to_dep.into_iter().map(|(n, _)| n).collect()].concat());
+                        }
+                        if !to_explicit.is_empty() {
+                            cmds.push([vec!["mark".to_string(), "--explicit".into()], to_explicit.into_iter().map(|(n, _)| n).collect()].concat());
+                        }
+                        if !cmds.is_empty() {
+                            action = Some((cmds, false));
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => app.mark = None,
+                    _ => {}
+                },
                 _ if app.confirm.is_some() => match code {
                     KeyCode::Enter | KeyCode::Char('y') => {
                         if let Some(c) = app.confirm.take() {
@@ -1775,23 +1834,9 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                 KeyCode::Char('r') if ctrl => action = Some((vec![vec!["refresh".into(), "--quiet".into()]], false)),
                 // As SPM's package menu: flip why it's installed (explicit ↔ dependency).
                 KeyCode::Char('e') if ctrl && app.view == View::Remove => {
-                    let (mut to_dep, mut to_explicit) = (vec![], vec![]);
-                    for n in app.targets() {
-                        match data.installed.iter().find(|p| p.name == n) {
-                            Some(p) if p.explicit => to_dep.push(n),
-                            Some(_) => to_explicit.push(n),
-                            None => {}
-                        }
-                    }
-                    let mut cmds = vec![];
-                    if !to_dep.is_empty() {
-                        cmds.push([vec!["mark".to_string(), "--dep".into()], to_dep].concat());
-                    }
-                    if !to_explicit.is_empty() {
-                        cmds.push([vec!["mark".to_string(), "--explicit".into()], to_explicit].concat());
-                    }
-                    if !cmds.is_empty() {
-                        action = Some((cmds, false));
+                    let pkgs: Vec<(String, bool)> = app.targets().into_iter().filter_map(|n| data.installed.iter().find(|p| p.name == n).map(|p| (n, p.explicit))).collect();
+                    if !pkgs.is_empty() {
+                        app.mark = Some(pkgs);
                     }
                 }
                 KeyCode::Char(c) if !ctrl && !alt => {
