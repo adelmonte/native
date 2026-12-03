@@ -170,7 +170,7 @@ struct Data {
 
 impl Data {
     fn load(cli: &Cli) -> Result<Data> {
-        let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+        let cfg = Config::load_in(&cli.root, &cli.config)?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
         let ((repo, installable), index, cache, mut aur, apps) = std::thread::scope(|s| {

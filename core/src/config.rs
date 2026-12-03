@@ -2,7 +2,37 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// The rules native ships for fitting Arch's and Artix's packages to this
+/// system; native.toml adds to them.
+pub const COMPAT: &str = "/usr/share/native/compat.toml";
+
+/// One stand-in or several.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum StandIn {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StandIn {
+    pub fn names(&self) -> Vec<&str> {
+        match self {
+            StandIn::One(s) => vec![s.as_str()],
+            StandIn::Many(v) => v.iter().map(|s| s.as_str()).collect(),
+        }
+    }
+}
+
+/// compat.toml: only the rules, no settings.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Compat {
+    never: Vec<String>,
+    stand_in: BTreeMap<String, StandIn>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +96,16 @@ pub struct Config {
     /// Packages native acts as if no repo has (patterns, as in `skip`): never
     /// installed, on the system or in an app's root, even as a dependency.
     pub never: Vec<String>,
+    /// Dependencies met by other packages here: a dependency on the key
+    /// counts as one on each of its values (`"systemd-libs" = ["libudev",
+    /// "libelogind"]`). A soname value (`libelogind.so`) keeps the version
+    /// limit, which says the word size; a package name drops it, its versions
+    /// being its own. An empty list drops the dependency.
+    pub stand_in: BTreeMap<String, StandIn>,
+    /// Where packages put the init's service files (and scheduled jobs). A
+    /// package whose systemd unit runs a program none of its service files
+    /// does isn't installed. Empty: no check.
+    pub services: Vec<PathBuf>,
     /// Packages downloaded at once.
     pub downloads: usize,
     /// Show the AUR's packages in the browser (forge builds one before it's installed).
@@ -94,6 +134,8 @@ impl Default for Config {
             keep: vec![],
             prebuilt: vec![],
             never: vec![],
+            stand_in: BTreeMap::new(),
+            services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),
             downloads: 8,
             aur: true,
         }
@@ -146,6 +188,82 @@ impl Config {
         format!("prebuilt = {}", toml::Value::Array(list.iter().map(|s| toml::Value::String(s.clone())).collect()))
     }
 
+    /// native.toml under `root`, on top of the shipped rules (COMPAT): its
+    /// `never` patterns come after theirs (so a '!' takes one back out), and
+    /// its stand-ins replace theirs of the same name.
+    pub fn load_in(root: &Path, config: &Path) -> Result<Config> {
+        let mut cfg = Config::load(&in_root(root, config))?;
+        let path = in_root(root, Path::new(COMPAT));
+        let compat: Compat = match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Compat::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        cfg.merge(compat);
+        Ok(cfg)
+    }
+
+    fn merge(&mut self, compat: Compat) {
+        let mine = std::mem::take(&mut self.never);
+        self.never = compat.never.into_iter().chain(mine).collect();
+        for (k, v) in compat.stand_in {
+            self.stand_in.entry(k).or_insert(v);
+        }
+    }
+
+    /// A package's dependencies as this system meets them: stand-ins put in
+    /// (see `stand_in`), and optional dependencies on what `never` keeps out
+    /// left off. A dependency on a `never` package with no stand-in stays, so
+    /// planning stops and says why.
+    pub fn adapt(&self, p: &mut crate::pkginfo::Package) {
+        if self.stand_in.is_empty() && self.never.is_empty() {
+            return;
+        }
+        let mut deps: Vec<String> = vec![];
+        for d in std::mem::take(&mut p.depends) {
+            for n in self.stand_ins(&d) {
+                if !deps.contains(&n) {
+                    deps.push(n);
+                }
+            }
+        }
+        p.depends = deps;
+        let mut opt: Vec<String> = vec![];
+        for o in std::mem::take(&mut p.optdepends) {
+            let (dep, why) = match o.split_once(": ") {
+                Some((d, w)) => (d, Some(w)),
+                None => (o.as_str(), None),
+            };
+            for n in self.stand_ins(dep) {
+                if self.is_never(crate::pkginfo::dep_name(&n)) {
+                    continue;
+                }
+                let line = match why {
+                    Some(w) => format!("{n}: {w}"),
+                    None => n,
+                };
+                let name = |x: &str| crate::pkginfo::dep_name(x.split(": ").next().unwrap_or(x)).to_string();
+                if !opt.iter().any(|x| name(x) == name(&line)) {
+                    opt.push(line);
+                }
+            }
+        }
+        p.optdepends = opt;
+    }
+
+    /// What one dependency becomes under `stand_in`.
+    fn stand_ins(&self, dep: &str) -> Vec<String> {
+        let d = crate::pkginfo::parse_dep(dep);
+        let Some(s) = self.stand_in.get(d.name) else { return vec![dep.to_string()] };
+        s.names()
+            .into_iter()
+            .map(|n| match (d.op, d.version) {
+                (Some(op), Some(v)) if n.contains(".so") && crate::pkginfo::parse_dep(n).op.is_none() => format!("{n}{op}{v}"),
+                _ => n.to_string(),
+            })
+            .collect()
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         match std::fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).with_context(|| format!("reading {}", path.display())),
@@ -171,5 +289,52 @@ mod tests {
         assert_eq!(c.hold, ["linux"]);
         assert!(c.verify);
         assert_eq!(in_root(Path::new("/mnt"), Path::new("/var/lib/native")), Path::new("/mnt/var/lib/native"));
+    }
+
+    fn compat() -> Config {
+        let mut c: Config = toml::from_str("never = [\"!systemd-ukify\"]\n[stand_in]\nlibsystemd = \"mine\"\n").unwrap();
+        c.merge(
+            toml::from_str(
+                "never = [\"*systemd*\", \"*-openrc\"]\n[stand_in]\nsystemd-libs = [\"libudev\", \"libelogind\"]\n\"libsystemd.so\" = \"libelogind.so\"\nlibsystemd = \"libelogind\"\ngone = []\n",
+            )
+            .unwrap(),
+        );
+        c
+    }
+
+    #[test]
+    fn native_toml_adds_to_the_shipped_rules() {
+        let c = compat();
+        assert_eq!(c.never, ["*systemd*", "*-openrc", "!systemd-ukify"]);
+        assert!(c.is_never("systemd") && c.is_never("lib32-systemd") && c.is_never("acpid-openrc"));
+        assert!(!c.is_never("systemd-ukify"), "a '!' in native.toml takes a name back out");
+        assert_eq!(c.stand_in["libsystemd"].names(), ["mine"], "native.toml's stand-in wins");
+        assert!(toml::from_str::<Compat>("hold = [\"x\"]").is_err(), "compat.toml holds rules only");
+    }
+
+    #[test]
+    fn the_shipped_rules_read() {
+        let c: Compat = toml::from_str(include_str!("../../contrib/compat.toml")).unwrap();
+        let mut cfg = Config::default();
+        cfg.merge(c);
+        assert!(cfg.is_never("systemd") && cfg.is_never("artix-archlinux-support") && cfg.is_never("cronie-dinit"));
+        assert!(!cfg.is_never("libudev") && !cfg.is_never("s6"));
+        let mut p = crate::pkginfo::Package { depends: vec!["systemd-libs".into(), "libsystemd.so=0-32".into()], ..Default::default() };
+        cfg.adapt(&mut p);
+        assert_eq!(p.depends, ["libudev", "libelogind", "libelogind.so=0-32"]);
+    }
+
+    #[test]
+    fn stand_ins_replace_dependencies() {
+        let c = compat();
+        let mut p = crate::pkginfo::Package {
+            depends: vec!["glibc".into(), "systemd-libs>=255".into(), "libsystemd.so=0-64".into(), "systemd".into(), "libudev".into(), "gone>=1".into()],
+            optdepends: vec!["systemd-libs: journal output".into(), "python-systemd: journal".into(), "acpid-openrc".into(), "curl: downloads".into()],
+            ..Default::default()
+        };
+        c.adapt(&mut p);
+        // A package name's version limit goes; a soname's stays (it says 32 or 64 bits).
+        assert_eq!(p.depends, ["glibc", "libudev", "libelogind", "libelogind.so=0-64", "systemd"]);
+        assert_eq!(p.optdepends, ["libudev: journal output", "libelogind: journal output", "curl: downloads"]);
     }
 }

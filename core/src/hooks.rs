@@ -158,10 +158,11 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
         let what = if h.description.is_empty() { &h.name } else { &h.description };
         crate::log::write("HOOK", &format!("running '{}'...", h.name));
         out!("   {} {}", crate::ui::c(crate::ui::FROST, "›"), what.trim_end_matches("..."));
-        let mut cmd = Command::new(&h.exec[0]);
-        cmd.args(&h.exec[1..]).current_dir("/").stdin(Stdio::null());
+        let exec = shimmed(root, &h.exec).unwrap_or_else(|| h.exec.clone());
+        let mut cmd = Command::new(&exec[0]);
+        cmd.args(&exec[1..]).current_dir("/").stdin(Stdio::null());
         if root != Path::new("/") {
-            cmd = chrooted(root, &h.exec);
+            cmd = chrooted(root, &exec);
         }
         let input = h.needs_targets.then(|| targets.iter().map(|t| format!("{t}\n")).collect::<String>());
         let ok = match crate::ui::run_indented(cmd, 5, input) {
@@ -179,6 +180,57 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
         }
     }
     Ok(())
+}
+
+/// Bash functions standing in for systemd's commands where they're missing,
+/// put ahead of install scripts and of hooks that call them: Arch's scripts
+/// enable units and create users and directories through these.
+/// systemd-sysusers and systemd-tmpfiles hand over to esysusers and
+/// etmpfiles; systemctl does nothing, and says nothing is running.
+pub const SYSTEMD_SHIMS: &str = r#"
+command -v systemctl >/dev/null 2>&1 || systemctl() {
+    local a
+    for a; do
+        case $a in
+            -*) ;;
+            is-*|status) return 1 ;;
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
+command -v systemd-sysusers >/dev/null 2>&1 || systemd-sysusers() {
+    if command -v esysusers >/dev/null 2>&1; then esysusers "$@"; fi
+}
+command -v systemd-tmpfiles >/dev/null 2>&1 || systemd-tmpfiles() {
+    if command -v etmpfiles >/dev/null 2>&1; then etmpfiles "$@"; fi
+}
+command -v systemd-hwdb >/dev/null 2>&1 || systemd-hwdb() {
+    if command -v udevadm >/dev/null 2>&1; then udevadm hwdb --update >/dev/null 2>&1; fi
+    return 0
+}
+command -v systemd-detect-virt >/dev/null 2>&1 || systemd-detect-virt() {
+    case " $* " in
+        *" -r "*|*" --chroot "*|*" -q "*|*" --quiet "*) ;;
+        *) echo none ;;
+    esac
+    return 1
+}
+"#;
+
+const SHIMMED: [&str; 5] = ["systemctl", "systemd-sysusers", "systemd-tmpfiles", "systemd-hwdb", "systemd-detect-virt"];
+
+/// A hook's Exec through SYSTEMD_SHIMS when it names one of those commands
+/// and `root` doesn't have it.
+fn shimmed(root: &Path, exec: &[String]) -> Option<Vec<String>> {
+    let prog = exec.first()?;
+    let name = Path::new(prog).file_name()?.to_str()?;
+    if !SHIMMED.contains(&name) || (prog.starts_with('/') && crate::config::in_root(root, Path::new(prog)).exists()) {
+        return None;
+    }
+    let mut argv = vec!["/usr/bin/bash".to_string(), "-c".to_string(), format!("{SYSTEMD_SHIMS}\n\"$0\" \"$@\""), name.to_string()];
+    argv.extend(exec[1..].iter().cloned());
+    Some(argv)
 }
 
 /// A command run inside `root` (needs root privileges): under bwrap,
@@ -340,6 +392,34 @@ mod tests {
         };
         assert_eq!(h.matches(&c).unwrap(), ["usr/lib/modules/7.4.0/"]);
         assert!(h.matches(&Changes::default()).is_none());
+    }
+
+    fn shim(script: &str) -> (i32, String) {
+        let o = Command::new("/usr/bin/bash").arg("-c").arg(format!("{SYSTEMD_SHIMS}\n{script}")).env("PATH", "/nonexistent").output().unwrap();
+        (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).trim().to_string())
+    }
+
+    #[test]
+    fn systemd_commands_stand_in_where_missing() {
+        assert_eq!(shim("systemctl daemon-reload").0, 0);
+        assert_eq!(shim("systemctl --no-reload enable --now foo.service").0, 0);
+        assert_eq!(shim("systemctl is-active -q foo.service").0, 1, "nothing is running under systemd");
+        assert_eq!(shim("systemctl --version").0, 1);
+        assert_eq!(shim("systemd-sysusers foo.conf").0, 0);
+        assert_eq!(shim("systemd-tmpfiles --create foo.conf").0, 0);
+        assert_eq!(shim("systemd-detect-virt"), (1, "none".into()));
+        assert_eq!(shim("systemd-detect-virt --chroot"), (1, String::new()));
+        assert_eq!(shim("if systemctl is-enabled foo; then echo on; else echo off; fi").1, "off");
+    }
+
+    #[test]
+    fn hooks_calling_missing_systemd_commands_go_through_the_shims() {
+        let root = Path::new("/nonexistent-root");
+        let argv = shimmed(root, &["/usr/bin/systemctl".into(), "daemon-reload".into()]).unwrap();
+        assert_eq!(argv[0], "/usr/bin/bash");
+        assert_eq!(&argv[3..], ["systemctl", "daemon-reload"]);
+        assert!(shimmed(root, &["/usr/bin/ldconfig".into()]).is_none());
+        assert!(shimmed(Path::new("/"), &["/usr/bin/bash".into()]).is_none());
     }
 
     #[test]

@@ -172,7 +172,9 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     let mut pkgs: Vec<(usize, PkgFile)> = vec![];
     for (i, inst) in plan.install.iter().enumerate() {
         let path = files.get(&inst.sp.pkg.name).with_context(|| format!("no file for {}", inst.sp.pkg.name))?;
-        let pf = PkgFile::read(path)?;
+        let mut pf = PkgFile::read(path)?;
+        // Recorded as planned: with this system's stand-ins.
+        cfg.adapt(&mut pf.info);
         if pf.info.name != inst.sp.pkg.name || pf.info.version != inst.sp.pkg.version {
             bail!("{} is {} {}, not the {} {} the repo lists", path.display(), pf.info.name, pf.info.version, inst.sp.pkg.name, inst.sp.pkg.version);
         }
@@ -395,7 +397,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     let mut argv: Vec<String> = vec![
         "/usr/bin/bash".into(),
         "-c".into(),
-        r#". "$1"; shift; f=$1; shift; if declare -F "$f" >/dev/null; then "$f" "$@"; fi"#.into(),
+        format!(r#"{}. "$1"; shift; f=$1; shift; if declare -F "$f" >/dev/null; then "$f" "$@"; fi"#, hooks::SYSTEMD_SHIMS),
         "native".into(),
         format!("/{rel}"),
         func.into(),

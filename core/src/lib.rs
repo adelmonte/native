@@ -31,6 +31,7 @@ pub mod pacman;
 pub mod pkgfile;
 pub mod pkginfo;
 pub mod resolve;
+pub mod services;
 pub mod syncdb;
 pub mod tx;
 pub mod ui;

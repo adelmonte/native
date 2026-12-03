@@ -39,6 +39,7 @@ package_native() {
     install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 -t "$pkgdir/usr/share/native/apps" apps/*.toml
+    install -Dm644 contrib/compat.toml "$pkgdir/usr/share/native/compat.toml"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native/LICENSE"
 }
 

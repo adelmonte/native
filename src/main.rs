@@ -552,7 +552,8 @@ fn run(mut cli: Cli) -> Result<()> {
                     names.push(n.to_string());
                 } else if t.contains(".pkg.tar") && path.is_file() {
                     let path = std::fs::canonicalize(path)?;
-                    let pf = pkgfile::PkgFile::read(&path)?;
+                    let mut pf = pkgfile::PkgFile::read(&path)?;
+                    cfg.adapt(&mut pf.info);
                     names.push(pf.info.name.clone());
                     let csize = path.metadata()?.len();
                     repo.push(syncdb::SyncPkg { repo: LOCAL.into(), filename: path.to_string_lossy().into(), csize, sha256: String::new(), pkg: pf.info });
@@ -648,7 +649,7 @@ fn run(mut cli: Cli) -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Apps { packages } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             for name in apps::list() {
                 let db = Db::open(&apps::db_path(&name))?;
                 let pkgs = db.packages()?;
@@ -742,7 +743,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     None => fetch::fetch_remote(cfg, &cli.root, remote.iter().find(|r| r.version == *pick).expect("listed above"))?,
                 };
                 let repo = fetch::cached(cfg, &cli.root).unwrap_or_default();
-                resolve::revert(installed, &repo, vec![(local_sp(&path)?, cur.explicit)], &[])
+                resolve::revert(installed, &repo, vec![(local_sp(cfg, &path)?, cur.explicit)], &[])
             })?;
             if done {
                 hold_after(&cli, std::slice::from_ref(package), "downgraded")?;
@@ -773,7 +774,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Search { ref terms, quiet, lines, installed: false, tab } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             let repo = fetch::cached(&cfg, &cli.root).or_else(|_| fetch::refresh(&cfg, &cli.root))?;
             let installed: std::collections::HashMap<String, String> = match Db::open(&cli.db) {
                 Ok(db) => db.packages()?.into_iter().map(|p| (p.name, p.version)).collect(),
@@ -808,7 +809,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Hold { ref package, ref reason } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             match package {
                 Some(p) => Db::open_rw(&cli.db)?.hold(p, &reason.join(" ")),
                 None => {
@@ -829,7 +830,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Prebuilt { ref packages, .. } if packages.is_empty() => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             for p in &cfg.prebuilt {
                 println!("{}", ui::b(p));
             }
@@ -839,7 +840,7 @@ fn run(mut cli: Cli) -> Result<()> {
         Cmd::Unprebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, false, Some(tx)),
         Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
         Cmd::Refresh { quiet } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             if !running_as_root() && cli.root == Path::new("/") {
                 bail!("refresh writes the repo cache; run it with sudo");
             }
@@ -878,7 +879,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::List { upgradable: true, .. } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             let db = Db::open(&cli.db)?;
             let installed = db.packages()?;
             let mut hold = cfg.hold.clone();
@@ -914,12 +915,12 @@ fn run(mut cli: Cli) -> Result<()> {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let in_repos: std::collections::HashSet<String> = if foreign {
-                let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+                let cfg = Config::load_in(&cli.root, &cli.config)?;
                 fetch::cached(&cfg, &cli.root)?.into_iter().map(|sp| sp.pkg.name).collect()
             } else {
                 Default::default()
             };
-            let cfg = if prebuilt { Some(Config::load(&in_root(&cli.root, &cli.config))?) } else { None };
+            let cfg = if prebuilt { Some(Config::load_in(&cli.root, &cli.config)?) } else { None };
             let notes = db.notes()?;
             let g = Graph::new(&pkgs);
             let orphan_set: Vec<&str> = if orphans { g.orphans() } else { vec![] };
@@ -936,7 +937,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Mark { ref packages, dep, .. } => {
-            let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+            let cfg = Config::load_in(&cli.root, &cli.config)?;
             if !running_as_root() && cli.root == Path::new("/") {
                 bail!("changing the system needs root");
             }
@@ -963,7 +964,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 Some(p) => show::info(&p, &g, db.note(&p.name)?),
                 None => {
                     // Not installed: what the repos offer under that name.
-                    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+                    let cfg = Config::load_in(&cli.root, &cli.config)?;
                     let repo = fetch::cached(&cfg, &cli.root)?;
                     let Some(sp) = repo.iter().find(|sp| sp.pkg.name == package) else { bail!("{package} is not installed, and no repo has it") };
                     show::repo_info(sp, &g, cfg.is_upstream(&sp.repo));
@@ -1109,7 +1110,7 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 /// database, the system's config, downloads and lock.
 fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
     let started = std::time::Instant::now();
-    let mut cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let mut cfg = Config::load_in(&cli.root, &cli.config)?;
     if app.is_some() {
         cfg.skip.extend(apps::SKIP.iter().map(|s| s.to_string()));
     }
@@ -1136,9 +1137,13 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     }
     let plan = make_plan(&cfg, &db, &installed).map_err(|e| {
         let text = format!("{e:#}");
-        match text.split_whitespace().map(|w| w.trim_end_matches(',')).find(|w| cfg.is_never(w)) {
-            Some(w) => e.context(format!("{w} is in `never` in native.toml, so native won't install it")),
-            None => e,
+        let words: Vec<&str> = text.split_whitespace().map(|w| pkginfo::dep_name(w.trim_end_matches([',', ':', ';']))).collect();
+        if let Some(w) = words.iter().find(|w| fetch::hidden(w)) {
+            e.context(format!("{w} is in `never` (native.toml or {}), so native won't install it", config::COMPAT))
+        } else if let Some(w) = words.iter().find(|w| matches!(**w, "pacman" | "libalpm.so")) {
+            e.context(format!("{w}: native replaces pacman, so programs built on it (yay, paru, pacman-contrib, pkgfile) don't work here"))
+        } else {
+            e
         }
     })?;
     if !plan.notes.is_empty() {
@@ -1195,6 +1200,30 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     if args.download_only {
         ui::section("Downloaded", &format!("{} files in the cache; nothing installed", files.len()));
         return Ok(false);
+    }
+    // A daemon that would come with only a systemd unit stops everything, before
+    // any change: its PKGBUILD needs patching first. Sandboxed apps run no daemons.
+    if app.is_none() {
+        let mut old_units: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+        for i in plan.install.iter().filter(|i| i.old.is_some()) {
+            if let Some(p) = db.package(&i.sp.pkg.name)? {
+                old_units.extend(p.files.into_iter().filter(|f| native_core::services::is_unit(f)).map(|f| (p.name.clone(), f)));
+            }
+        }
+        let paths: Vec<&Path> = plan.install.iter().filter_map(|i| files.get(&i.sp.pkg.name).map(|p| p.as_path())).collect();
+        let unrun = native_core::services::in_packages(&paths, &cfg.services, &old_units)?;
+        if !unrun.is_empty() {
+            let lines: Vec<String> = unrun
+                .iter()
+                .map(|u| format!("{}: {} runs {} {}", u.package, u.unit, u.program, if u.timer { "on a schedule" } else { "as a service" }))
+                .collect();
+            let dirs: Vec<String> = cfg.services.iter().map(|d| d.display().to_string()).collect();
+            bail!(
+                "nothing was changed: these daemons come with only a systemd unit:\n  {}\nPatch the PKGBUILD in forge first: ship a service for it (in {}), or leave the unit out",
+                lines.join("\n  "),
+                dirs.join(" or ")
+            );
+        }
     }
     let out = tx::commit(&cfg, &root, &mut db, &plan, &files, &tx::Options {
             run_scripts: true,
@@ -1260,7 +1289,7 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
     let _lists = AppLists::on();
     if !tx.dry_run && running_as_root() {
         // One stopped partway before (Ctrl+C mid-download): start clean.
-        let _lock = tx::Lock::take(&Config::load(&in_root(&cli.root, &cli.config))?, &cli.root)?;
+        let _lock = tx::Lock::take(&Config::load_in(&cli.root, &cli.config)?, &cli.root)?;
         apps::remove_empty();
     }
     let global = apps::global()?;
@@ -1383,7 +1412,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let _lists = AppLists::on();
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
-    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let cfg = Config::load_in(&cli.root, &cli.config)?;
     let repo = resolve::app_repo(&cfg, &fetch::cached(&cfg, &cli.root)?);
     let prefer = |app: &apps::App| resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
     // A look at every app first: apps taking the same packages share a line.
@@ -1468,7 +1497,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         out!("   {}", ui::d(format!("done in {:.1}s", started.elapsed().as_secs_f64())));
     }
     if !tx.dry_run {
-        let _lock = tx::Lock::take(&Config::load(&in_root(&cli.root, &cli.config))?, &cli.root)?;
+        let _lock = tx::Lock::take(&Config::load_in(&cli.root, &cli.config)?, &cli.root)?;
         apps::remove_empty();
         apps::prune_store();
     }
@@ -1695,8 +1724,9 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
 }
 
 /// A package file on disk, as something a plan can install.
-fn local_sp(path: &Path) -> Result<syncdb::SyncPkg> {
-    let pf = pkgfile::PkgFile::read(path)?;
+fn local_sp(cfg: &Config, path: &Path) -> Result<syncdb::SyncPkg> {
+    let mut pf = pkgfile::PkgFile::read(path)?;
+    cfg.adapt(&mut pf.info);
     Ok(syncdb::SyncPkg { repo: LOCAL.into(), filename: path.to_string_lossy().into(), csize: path.metadata()?.len(), sha256: String::new(), pkg: pf.info })
 }
 
@@ -1728,7 +1758,7 @@ fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package])
             "removed" | "upgraded" | "downgraded" => match find(pkg, old) {
                 Some(path) => {
                     let explicit = installed.iter().find(|p| &p.name == pkg).map(|p| p.explicit).unwrap_or(*explicit);
-                    installs.push((local_sp(&path)?, explicit));
+                    installs.push((local_sp(cfg, &path)?, explicit));
                     // Going back to an older version: held, or the next update redoes it.
                     if action == "upgraded" || (action != "removed" && new.as_deref().is_some_and(|n| version::vercmp(old, n).is_lt())) {
                         hold.push(pkg.clone());
@@ -1764,7 +1794,7 @@ fn hold_after(cli: &Cli, packages: &[String], why: &str) -> Result<()> {
 /// Remove cached package files: never an installed version, and `keep`
 /// older versions of each package stay for undo and downgrade.
 fn clean(cli: &Cli, keep: Option<usize>, dry_run: bool) -> Result<()> {
-    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let cfg = Config::load_in(&cli.root, &cli.config)?;
     let keep = keep.unwrap_or(cfg.cache_keep);
     let _lock = if dry_run { None } else { Some(tx::Lock::take(&cfg, &cli.root)?) };
     let installed = match Db::open(&cli.db) {
@@ -1840,7 +1870,7 @@ fn human(bytes: i64) -> String {
 /// `full` against its package file. Exits non-zero when something's off.
 fn check(cli: &Cli, names: &[String], full: bool) -> Result<()> {
     use native_core::check::{Problem, check as check_pkg, package_file};
-    let cfg = Config::load(&in_root(&cli.root, &cli.config))?;
+    let cfg = Config::load_in(&cli.root, &cli.config)?;
     let db = Db::open(&cli.db)?;
     let pkgs: Vec<pkginfo::Package> = if names.is_empty() {
         db.packages()?.iter().filter_map(|p| db.package(&p.name).transpose()).collect::<Result<_>>()?

@@ -80,10 +80,35 @@ skip = []            # paths never written (NoExtract)
 keep = []            # paths never replaced once present (NoUpgrade)
 downloads = 8
 
+services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
+
 [[repos]]
 name = "forge"
 server = "http://forge.lan:8081/forge"
 ```
+
+## Arch and Artix packages
+
+Packages from the distro repos and the AUR are made for systemd and the usual
+inits. native fits them to this system:
+
+- **Rules** ship in `/usr/share/native/compat.toml`. `never` lists packages
+  native acts as if no repo has, even as a dependency: systemd, other inits
+  and their per-service packages. `stand_in` maps dependencies onto the
+  packages that meet them here (`systemd-libs` → `libudev` + `libelogind`).
+  A package that needs systemd itself is refused, and native says why.
+  `/etc/native.toml` adds to both lists: `"!name"` in its `never` takes a name
+  back out, and its stand-ins replace the shipped ones.
+- **Install scripts and hooks** that call `systemctl`, `systemd-sysusers`,
+  `systemd-tmpfiles`, `systemd-hwdb` or `systemd-detect-virt` get stand-ins
+  while they run: the sysusers and tmpfiles calls go to esysusers and
+  etmpfiles, and systemctl does nothing.
+- **Daemons with only a systemd unit** aren't installed: when a package's
+  unit runs a program that none of its service files or jobs (under
+  `services`) does, native stops before changing anything and names it.
+  Patch the PKGBUILD in forge to ship a service or leave the unit out; forge
+  refuses to build such a package too. Units the installed version already
+  has are left alone.
 
 ## Building
 

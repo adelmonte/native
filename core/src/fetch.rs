@@ -408,11 +408,31 @@ pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     Ok(prebuilt_first(cfg, read_dbs(&cached_dbs(cfg, root)?)?))
 }
 
+/// Names, and what they provide, that `never` took out of the lists read so far.
+static HIDDEN: std::sync::Mutex<std::collections::BTreeSet<String>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Did `never` keep a package by this name (or one providing it) out of the lists?
+pub fn hidden(name: &str) -> bool {
+    HIDDEN.lock().unwrap().contains(name)
+}
+
 /// Names in `prebuilt` install from the distro: other repos' builds of them
 /// are left out wherever an upstream repo has the name.
 fn prebuilt_first(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
     // `never`: gone from every list, so nothing can pick them, a dependency included.
-    all.retain(|sp| !cfg.is_never(&sp.pkg.name));
+    let mut hidden = HIDDEN.lock().unwrap();
+    all.retain(|sp| {
+        if !cfg.is_never(&sp.pkg.name) {
+            return true;
+        }
+        hidden.insert(sp.pkg.name.clone());
+        hidden.extend(sp.pkg.provides.iter().map(|p| crate::pkginfo::dep_name(p).to_string()));
+        false
+    });
+    drop(hidden);
+    for sp in &mut all {
+        cfg.adapt(&mut sp.pkg);
+    }
     if cfg.prebuilt.is_empty() {
         return all;
     }
