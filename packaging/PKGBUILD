@@ -11,7 +11,7 @@ depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewr
 makedepends=('cargo')
 options=('!lto')
 source=("native-$pkgver.tar.gz")
-sha256sums=('78f2f84718009d50efda8a78adcba3280b8ec279feaac3f49170b70c77bfd332')
+sha256sums=('0c3ce8a83fe3240bf2837dbb987d1434cb81f7d9dded1d24515d5f79541fed13')
 
 prepare() {
     cd "native-$pkgver"
