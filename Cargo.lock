@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "native"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -1038,7 +1038,7 @@ dependencies = [
 
 [[package]]
 name = "native-core"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "native-tui"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "anyhow",
  "clap",
