@@ -61,6 +61,9 @@ pub struct Upstream {
     /// Only forge's builds use it: native leaves it out.
     #[serde(default)]
     pub build_only: bool,
+    /// Only sandboxed apps install from it, never the system.
+    #[serde(default)]
+    pub apps: bool,
 }
 
 /// forge's upstream.toml: the distro repos it builds against.
@@ -77,6 +80,8 @@ struct PublishedRepo {
     server: Option<String>,
     #[serde(default)]
     build_only: bool,
+    #[serde(default)]
+    apps: bool,
 }
 
 /// `[forge]`: what the forge command needs on a machine that sends its
@@ -279,7 +284,7 @@ impl Config {
             if r.server.is_some() && r.distro.is_none() {
                 bail!("{}'s repo list has {} at its own server; native only reaches distro repos through mirrorlists", self.upstream_from, r.name);
             }
-            list.push(Upstream { name: r.name, mirrorlist: PathBuf::new(), distro: r.distro, build_only: r.build_only });
+            list.push(Upstream { name: r.name, mirrorlist: PathBuf::new(), distro: r.distro, build_only: r.build_only, apps: r.apps });
         }
         Ok(Some(self.resolve(list)?))
     }
@@ -398,12 +403,13 @@ mod tests {
         std::fs::create_dir_all(root.join("repos")).unwrap();
         std::fs::write(
             root.join("repos/upstream.toml"),
-            "[[upstream]]\nname = \"world\"\ndistro = \"artix\"\n[[upstream]]\nname = \"core\"\ndistro = \"arch\"\nbuild_only = true\n[[upstream]]\nname = \"extra\"\ndistro = \"arch\"\n",
+            "[[upstream]]\nname = \"world\"\ndistro = \"artix\"\napps = true\n[[upstream]]\nname = \"core\"\ndistro = \"arch\"\nbuild_only = true\n[[upstream]]\nname = \"extra\"\ndistro = \"arch\"\n",
         )
         .unwrap();
         let list = c.published_upstream(&root).unwrap().unwrap();
         let got: Vec<(&str, &Path)> = list.iter().map(|u| (u.name.as_str(), u.mirrorlist.as_path())).collect();
         assert_eq!(got, [("world", Path::new("/m-artix")), ("extra", Path::new("/m-arch"))], "build-only repos left out");
+        assert!(list[0].apps && !list[1].apps, "apps-only repos keep their flag");
         let c: Config = toml::from_str("upstream_from = \"forge\"\nrepo_dir = \"/repos\"\n").unwrap();
         assert!(c.published_upstream(&root).unwrap_err().to_string().contains("[mirrorlists]"));
         std::fs::remove_dir_all(&root).unwrap();

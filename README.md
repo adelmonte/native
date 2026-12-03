@@ -108,6 +108,9 @@ name = "extra"
 distro = "arch"      # or mirrorlist = "/etc/pacman.d/mirrorlist"
 ```
 
+A repo marked `apps = true` (in forge's list or yours) is fetched, but only
+sandboxed apps install from it; the system never sees its packages.
+
 ## Arch and Artix packages
 
 Packages from the distro repos and the AUR are made for systemd and the usual

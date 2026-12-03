@@ -158,6 +158,10 @@ fn wanted(r: &crate::config::Repo) -> bool {
     !r.apps || APPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+fn wanted_upstream(u: &Upstream) -> bool {
+    !u.apps || APPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn refresh(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     Ok(refresh_report(cfg, root, &mut |_| {})?.0)
 }
@@ -218,7 +222,7 @@ fn newest_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<(Dbs<'a>, bool)> {
     let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
     let mut dbs = vec![];
     let mut newer = false;
-    let names = cfg.repos.iter().filter(|r| wanted(r)).map(|r| (&r.name, !r.apps)).chain(cfg.upstream.iter().map(|u| (&u.name, false)));
+    let names = cfg.repos.iter().filter(|r| wanted(r)).map(|r| (&r.name, !r.apps)).chain(cfg.upstream.iter().filter(|u| wanted_upstream(u)).map(|u| (&u.name, false)));
     for (name, required) in names {
         let f = format!("{name}.db");
         let (a, b) = (main.join(&f), preview.join(&f));
@@ -249,7 +253,7 @@ fn cached_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<Dbs<'a>> {
         }
         dbs.push((r.name.as_str(), db, true));
     }
-    for u in &cfg.upstream {
+    for u in cfg.upstream.iter().filter(|u| wanted_upstream(u)) {
         let db = dir.join(format!("{}.db", u.name));
         if db.exists() {
             dbs.push((u.name.as_str(), db, false));
@@ -398,7 +402,9 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         let st = RepoStatus { name: u.name.clone(), packages: pkgs.len(), upstream: true, updated, stale: last_err };
         each(&st);
         report.push(st);
-        all.extend(pkgs);
+        if wanted_upstream(u) {
+            all.extend(pkgs);
+        }
     }
     std::fs::write(dir.join(".checked"), b"")?;
     Ok((prebuilt_first(cfg, all), report))
