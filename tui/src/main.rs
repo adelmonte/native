@@ -1367,7 +1367,9 @@ fn sandbox_cmds(data: &Data, app: &str, package: &str) -> Vec<Vec<String>> {
     let sandbox = vec!["sandbox".to_string(), app.to_string()];
     if data.aur.contains_key(package) {
         let add = ["forge", "add", "--wait", "--from", "aur", package].map(String::from).to_vec();
-        vec![add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["refresh".into(), "--quiet".into()], sandbox]
+        // Only this package (and what it brought), not everything forge has waiting.
+        let build = ["forge", "build", "--wait", package].map(String::from).to_vec();
+        vec![add, build, vec!["refresh".into(), "--quiet".into()], sandbox]
     } else {
         vec![sandbox]
     }
@@ -1890,8 +1892,9 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             if !aur.is_empty() {
                                 // forge takes it in (with what it needs), builds it, then it's
                                 // installed from forge after an update brings the new lists.
-                                let add = [vec!["forge".to_string(), "add".into(), "--wait".into(), "--from".into(), "aur".into()], aur].concat();
-                                cmds.extend([add, vec!["forge".into(), "build".into(), "--wait".into()], vec!["update".into()], install]);
+                                let add = [vec!["forge".to_string(), "add".into(), "--wait".into(), "--from".into(), "aur".into()], aur.clone()].concat();
+                                let build = [vec!["forge".to_string(), "build".into(), "--wait".into()], aur].concat();
+                                cmds.extend([add, build, vec!["update".into()], install]);
                             } else if t.iter().any(|n| data.is_new(n)) {
                                 cmds.extend([vec!["update".into()], install]);
                             } else if !t.is_empty() {
