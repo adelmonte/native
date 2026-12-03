@@ -61,10 +61,14 @@ pub fn pad(s: &str, w: usize) -> String {
 }
 
 pub fn width() -> usize {
+    cols(libc::STDOUT_FILENO).min(100)
+}
+
+fn cols(fd: libc::c_int) -> usize {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: TIOCGWINSZ fills a winsize.
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 { (ws.ws_col as usize).min(100) } else { 80 }
+    let ok = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 { ws.ws_col as usize } else { 80 }
 }
 
 /// What `out!` held back since `capture`, when something is collecting it.
@@ -246,19 +250,23 @@ impl Bar {
         let cells = 24;
         let full = ((frac.clamp(0.0, 1.0)) * cells as f64).round() as usize;
         let bar = format!("{}{}", cb(FROST, "━".repeat(full)), d("━".repeat(cells - full)));
-        format!(
-            "{} {:<12} {bar}  {}  {}  {}",
-            cb(FROST, "::"),
-            b(self.label),
-            b(format!("{done}/{total}")),
-            d(format!("{} / {}", human(bytes), human(total_bytes))),
-            d(format!("{}/s", human((bytes as f64 / secs) as u64)))
-        )
+        let head = format!("{} {:<12} ", cb(FROST, "::"), b(self.label));
+        let mut parts = vec![bar, b(format!("{done}/{total}")), d(format!("{} / {}", human(bytes), human(total_bytes))), d(format!("{}/s", human((bytes as f64 / secs) as u64)))];
+        // A line that wraps can't be redrawn in place: drop what matters least until it fits.
+        let room = cols(libc::STDERR_FILENO).saturating_sub(1);
+        for drop in [3, 2, 0] {
+            if vis(&head) + vis(&parts.join("  ")) <= room {
+                break;
+            }
+            parts.remove(drop);
+        }
+        let line = format!("{head}{}", parts.join("  "));
+        if vis(&line) <= room { line } else { plain(&line).chars().take(room).collect() }
     }
 
     pub fn draw(&self, done: usize, total: usize, bytes: u64, total_bytes: u64) {
         if self.tty {
-            err_inline(&format!("\r\x1b[2K{}", self.line(done, total, bytes, total_bytes)));
+            err_inline(&format!("\r{}\x1b[K", self.line(done, total, bytes, total_bytes)));
         }
     }
 

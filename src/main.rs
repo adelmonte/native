@@ -616,7 +616,9 @@ fn run(mut cli: Cli) -> Result<()> {
                 err!("(not root: using the repo databases from the last refresh)");
                 fetch::cached(cfg, &cli.root)?
             } else {
-                refresh_shown(cfg, &cli.root, false)?
+                let repo = refresh_shown(cfg, &cli.root, false)?;
+                out!("");
+                repo
             };
             // Packages pacman installed have no repo on record: the repo with
             // that very version is where they came from.
