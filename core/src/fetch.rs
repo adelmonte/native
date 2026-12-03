@@ -366,7 +366,17 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         report.push(st);
         all.extend(pkgs);
     }
-    for u in &cfg.upstream {
+    let fetched = fetch_upstream_list(cfg, root);
+    let upstream = match &fetched {
+        Ok(Some(list)) => list.clone(),
+        _ => cfg.upstream.clone(),
+    };
+    if let Err(e) = fetched {
+        let st = RepoStatus { name: format!("{}'s repo list", cfg.upstream_from), packages: 0, upstream: true, updated: false, stale: Some(format!("{e:#}")) };
+        each(&st);
+        report.push(st);
+    }
+    for u in &upstream {
         let db = dir.join(format!("{}.db", u.name));
         let mut last_err = None;
         let mut updated = false;
@@ -392,6 +402,31 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     }
     std::fs::write(dir.join(".checked"), b"")?;
     Ok((prebuilt_first(cfg, all), report))
+}
+
+/// Fetch the upstream list `upstream_from` names (upstream.toml beside its
+/// database, signed like it) and read it. None: not set.
+fn fetch_upstream_list(cfg: &Config, root: &Path) -> Result<Option<Vec<Upstream>>> {
+    if cfg.upstream_from.is_empty() {
+        return Ok(None);
+    }
+    let r = cfg.repos.iter().find(|r| r.name == cfg.upstream_from).with_context(|| format!("upstream_from = \"{}\": no such repo", cfg.upstream_from))?;
+    let path = cfg.upstream_file(root);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    let new = PathBuf::from(format!("{}.new", path.display()));
+    download(&format!("{}/upstream.toml", r.server), &new)?;
+    if cfg.verify {
+        let sig = PathBuf::from(format!("{}.sig", new.display()));
+        download(&format!("{}/upstream.toml.sig", r.server), &sig)?;
+        let ok = verify_sig(cfg, root, &new, &sig);
+        let _ = std::fs::remove_file(&sig);
+        if let Err(e) = ok {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
+    }
+    std::fs::rename(&new, &path)?;
+    cfg.published_upstream(root)
 }
 
 /// An upstream repo's servers from its mirrorlist, in order.

@@ -1,6 +1,6 @@
 //! /etc/native.toml. Every setting has a default; paths are inside `root`.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,44 @@ pub struct Repo {
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     pub name: String,
+    /// Its mirrorlist. Default: its distro's, from `mirrorlists`.
+    #[serde(default)]
     pub mirrorlist: PathBuf,
+    /// Whose repo it is ("arch", "artix"), naming its mirrorlist.
+    #[serde(default)]
+    pub distro: Option<String>,
+    /// Only forge's builds use it: native leaves it out.
+    #[serde(default)]
+    pub build_only: bool,
+}
+
+/// forge's upstream.toml: the distro repos it builds against.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Published {
+    upstream: Vec<PublishedRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublishedRepo {
+    name: String,
+    distro: Option<String>,
+    server: Option<String>,
+    #[serde(default)]
+    build_only: bool,
+}
+
+/// `[forge]`: what the forge command needs on a machine that sends its
+/// builds to a server. native only checks the spelling.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForgeClient {
+    /// SSH target of the build server. Empty: forge runs here.
+    pub server: String,
+    /// How to run forge on the server.
+    pub remote_command: Option<String>,
+    /// Tell the server what's installed here after each transaction.
+    pub track_installed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,6 +97,14 @@ pub struct Upstream {
 pub struct Config {
     pub repos: Vec<Repo>,
     pub upstream: Vec<Upstream>,
+    /// Take the upstream list from this repo (forge's upstream.toml, fetched
+    /// by every refresh) in place of `upstream`, so this machine uses the
+    /// distro repos forge builds against. Empty: `upstream` as written.
+    pub upstream_from: String,
+    /// Each distro's mirrorlist here, for repos named by distro.
+    pub mirrorlists: BTreeMap<String, PathBuf>,
+    /// The forge command's client settings (see ForgeClient).
+    pub forge: ForgeClient,
     /// Keys the upstream repos sign with (native-keyring installs it).
     pub upstream_keyring: PathBuf,
     /// Downloaded packages.
@@ -117,6 +162,9 @@ impl Default for Config {
         Config {
             repos: vec![],
             upstream: vec![],
+            upstream_from: String::new(),
+            mirrorlists: BTreeMap::new(),
+            forge: ForgeClient::default(),
             upstream_keyring: "/etc/native/keys/upstream.gpg".into(),
             cache_dir: "/var/cache/native/pkg".into(),
             cache_keep: 0,
@@ -200,7 +248,56 @@ impl Config {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         cfg.merge(compat);
+        if let Some(list) = cfg.published_upstream(root)? {
+            cfg.upstream = list;
+        }
+        let list = std::mem::take(&mut cfg.upstream);
+        cfg.upstream = cfg.resolve(list)?;
         Ok(cfg)
+    }
+
+    /// Where the list `upstream_from` names is kept.
+    pub fn upstream_file(&self, root: &Path) -> PathBuf {
+        in_root(root, &self.repo_dir).join("upstream.toml")
+    }
+
+    /// The upstream list as `upstream_from`'s repo last published it, with
+    /// mirrorlists filled in. None: not set, or not fetched yet.
+    pub fn published_upstream(&self, root: &Path) -> Result<Option<Vec<Upstream>>> {
+        if self.upstream_from.is_empty() {
+            return Ok(None);
+        }
+        let path = self.upstream_file(root);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let p: Published = toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        let mut list = vec![];
+        for r in p.upstream {
+            if r.server.is_some() && r.distro.is_none() {
+                bail!("{}'s repo list has {} at its own server; native only reaches distro repos through mirrorlists", self.upstream_from, r.name);
+            }
+            list.push(Upstream { name: r.name, mirrorlist: PathBuf::new(), distro: r.distro, build_only: r.build_only });
+        }
+        Ok(Some(self.resolve(list)?))
+    }
+
+    /// Leave out build-only repos and give each the mirrorlist of its distro.
+    fn resolve(&self, list: Vec<Upstream>) -> Result<Vec<Upstream>> {
+        let mut out = vec![];
+        for mut u in list.into_iter().filter(|u| !u.build_only) {
+            if u.mirrorlist.as_os_str().is_empty() {
+                let Some(d) = &u.distro else { bail!("upstream repo {} has neither a mirrorlist nor a distro", u.name) };
+                let Some(m) = self.mirrorlists.get(d) else {
+                    bail!("upstream repo {} is {d}'s: add {d} = \"<its mirrorlist>\" under [mirrorlists] in native.toml", u.name)
+                };
+                u.mirrorlist = m.clone();
+            }
+            out.push(u);
+        }
+        Ok(out)
     }
 
     fn merge(&mut self, compat: Compat) {
@@ -289,6 +386,28 @@ mod tests {
         assert_eq!(c.hold, ["linux"]);
         assert!(c.verify);
         assert_eq!(in_root(Path::new("/mnt"), Path::new("/var/lib/native")), Path::new("/mnt/var/lib/native"));
+    }
+
+    #[test]
+    fn forges_repo_list_replaces_upstream() {
+        let root = std::env::temp_dir().join(format!("native-upstream-{}", std::process::id()));
+        let text = "upstream_from = \"forge\"\nrepo_dir = \"/repos\"\n[forge]\nserver = \"me@box\"\n[mirrorlists]\nartix = \"/m-artix\"\narch = \"/m-arch\"\n[[upstream]]\nname = \"old\"\nmirrorlist = \"/m\"\n";
+        let c: Config = toml::from_str(text).unwrap();
+        assert_eq!(c.forge.server, "me@box");
+        assert!(c.published_upstream(&root).unwrap().is_none(), "nothing fetched yet: the list as written");
+        std::fs::create_dir_all(root.join("repos")).unwrap();
+        std::fs::write(
+            root.join("repos/upstream.toml"),
+            "[[upstream]]\nname = \"world\"\ndistro = \"artix\"\n[[upstream]]\nname = \"core\"\ndistro = \"arch\"\nbuild_only = true\n[[upstream]]\nname = \"extra\"\ndistro = \"arch\"\n",
+        )
+        .unwrap();
+        let list = c.published_upstream(&root).unwrap().unwrap();
+        let got: Vec<(&str, &Path)> = list.iter().map(|u| (u.name.as_str(), u.mirrorlist.as_path())).collect();
+        assert_eq!(got, [("world", Path::new("/m-artix")), ("extra", Path::new("/m-arch"))], "build-only repos left out");
+        let c: Config = toml::from_str("upstream_from = \"forge\"\nrepo_dir = \"/repos\"\n").unwrap();
+        assert!(c.published_upstream(&root).unwrap_err().to_string().contains("[mirrorlists]"));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(toml::from_str::<Config>("[forge]\nsevrer = \"x\"\n").is_err(), "[forge] keys are checked");
     }
 
     fn compat() -> Config {

@@ -85,6 +85,27 @@ services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 [[repos]]
 name = "forge"
 server = "http://forge.lan:8081/forge"
+
+# The distro repos: the ones forge builds against (its upstream.toml, fetched
+# on every refresh), each through this machine's mirrorlist for its distro.
+upstream_from = "forge"
+
+[mirrorlists]
+arch = "/etc/pacman.d/mirrorlist"
+artix = "/etc/pacman.d/mirrorlist-artix"
+
+# The forge command's settings when builds run on another machine.
+[forge]
+server = "user@forge.lan"
+remote_command = "sudo forge"
+```
+
+Without `upstream_from`, list the distro repos yourself, in order:
+
+```toml
+[[upstream]]
+name = "extra"
+distro = "arch"      # or mirrorlist = "/etc/pacman.d/mirrorlist"
 ```
 
 ## Arch and Artix packages
