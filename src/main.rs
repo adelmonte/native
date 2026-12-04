@@ -1093,7 +1093,7 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
         println!();
     }
     if !apps.is_empty() {
-        println!("   {} {}", ui::d("for sandboxed apps only:"), apps.join("  "));
+        println!("   {} {}", ui::d("sandboxed only:"), apps.join("  "));
     }
     for s in stale {
         ui::warn(s);

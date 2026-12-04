@@ -108,8 +108,8 @@ name = "extra"
 distro = "arch"      # or mirrorlist = "/etc/pacman.d/mirrorlist"
 ```
 
-A repo marked `apps = true` (in forge's list or yours) is fetched, but only
-sandboxed apps install from it; the system never sees its packages.
+A repo marked `sandboxed = true` (in forge's list or yours) is fetched, but
+only sandboxed apps install from it; the system never sees its packages.
 
 ## Arch and Artix packages
 

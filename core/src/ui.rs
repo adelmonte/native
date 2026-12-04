@@ -172,13 +172,13 @@ pub fn header(s: &Stats) {
         Some(n) => format!("{} {}", cb(YELLOW, n), d(if n == 1 { "update" } else { "updates" })),
         None => String::new(),
     };
-    // Two lines beside the art's lower two.
-    let version = format!("{} {}", cb(FROST, "native"), d(env!("CARGO_PKG_VERSION")));
+    // As the TUI's header: three lines beside the art's lower three.
+    let cache = kv("cache", human(s.cache));
     let right = [
         String::new(),
-        String::new(),
-        if updates.is_empty() { version } else { format!("{version}  {updates}") },
-        format!("{}  {}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string()), kv("cache", human(s.cache))),
+        format!("{} {}", cb(FROST, "native"), d(env!("CARGO_PKG_VERSION"))),
+        format!("{}  {}  {}  {}", kv("packages", s.packages.to_string()), kv("explicit", s.explicit.to_string()), kv("sandboxed", s.apps.to_string()), kv("orphans", s.orphans.to_string())),
+        if updates.is_empty() { cache } else { format!("{cache}  {updates}") },
     ];
     for (art, r) in ART.iter().zip(right) {
         out!("{} {r}", c(WHITE, art));

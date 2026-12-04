@@ -42,7 +42,7 @@ pub struct Repo {
     pub server: String,
     /// Only sandboxed apps install from it (forge's builds against the distro's
     /// libraries); the system never does.
-    #[serde(default)]
+    #[serde(default, rename = "sandboxed", alias = "apps")]
     pub apps: bool,
 }
 
@@ -62,7 +62,7 @@ pub struct Upstream {
     #[serde(default)]
     pub build_only: bool,
     /// Only sandboxed apps install from it, never the system.
-    #[serde(default)]
+    #[serde(default, rename = "sandboxed", alias = "apps")]
     pub apps: bool,
 }
 
@@ -80,7 +80,7 @@ struct PublishedRepo {
     server: Option<String>,
     #[serde(default)]
     build_only: bool,
-    #[serde(default)]
+    #[serde(default, rename = "sandboxed", alias = "apps")]
     apps: bool,
 }
 
@@ -403,7 +403,7 @@ mod tests {
         std::fs::create_dir_all(root.join("repos")).unwrap();
         std::fs::write(
             root.join("repos/upstream.toml"),
-            "[[upstream]]\nname = \"world\"\ndistro = \"artix\"\napps = true\n[[upstream]]\nname = \"core\"\ndistro = \"arch\"\nbuild_only = true\n[[upstream]]\nname = \"extra\"\ndistro = \"arch\"\n",
+            "[[upstream]]\nname = \"world\"\ndistro = \"artix\"\nsandboxed = true\n[[upstream]]\nname = \"core\"\ndistro = \"arch\"\nbuild_only = true\n[[upstream]]\nname = \"extra\"\ndistro = \"arch\"\n",
         )
         .unwrap();
         let list = c.published_upstream(&root).unwrap().unwrap();
