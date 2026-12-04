@@ -140,6 +140,8 @@ pub struct RepoStatus {
     pub name: String,
     pub packages: usize,
     pub upstream: bool,
+    /// Only sandboxed apps install from it.
+    pub apps: bool,
     /// Downloaded a newer database (false: unchanged, or the old copy kept).
     pub updated: bool,
     /// Why the old copy is in use, when a refresh failed.
@@ -348,7 +350,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
                 }
             }
             let pkgs = if db.exists() { syncdb::read(&r.name, &db).unwrap_or_default() } else { vec![] };
-            let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, updated: matches!(fresh, Ok(true)), stale: fresh.err().map(|e| format!("{e:#}")) };
+            let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, apps: true, updated: matches!(fresh, Ok(true)), stale: fresh.err().map(|e| format!("{e:#}")) };
             each(&st);
             report.push(st);
             if wanted(r) {
@@ -365,7 +367,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
             verify_sig(cfg, root, &db, &sig)?;
         }
         let pkgs = syncdb::read(&r.name, &db)?;
-        let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, updated, stale: None };
+        let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, apps: false, updated, stale: None };
         each(&st);
         report.push(st);
         all.extend(pkgs);
@@ -376,7 +378,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         _ => cfg.upstream.clone(),
     };
     if let Err(e) = fetched {
-        let st = RepoStatus { name: format!("{}'s repo list", cfg.upstream_from), packages: 0, upstream: true, updated: false, stale: Some(format!("{e:#}")) };
+        let st = RepoStatus { name: format!("{}'s repo list", cfg.upstream_from), packages: 0, upstream: true, apps: false, updated: false, stale: Some(format!("{e:#}")) };
         each(&st);
         report.push(st);
     }
@@ -399,7 +401,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
             last_err = Some(format!("no servers in {}", u.mirrorlist.display()));
         }
         let pkgs = if db.exists() { syncdb::read(&u.name, &db).unwrap_or_default() } else { vec![] };
-        let st = RepoStatus { name: u.name.clone(), packages: pkgs.len(), upstream: true, updated, stale: last_err };
+        let st = RepoStatus { name: u.name.clone(), packages: pkgs.len(), upstream: true, apps: u.apps, updated, stale: last_err };
         each(&st);
         report.push(st);
         if wanted_upstream(u) {

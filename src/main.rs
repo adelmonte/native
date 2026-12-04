@@ -1053,12 +1053,15 @@ fn run(mut cli: Cli) -> Result<()> {
 /// Refresh every repo, showing each as it's done.
 fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb::SyncPkg>> {
     use std::io::Write;
-    let label = if cfg.upstream.is_empty() { String::new() } else { format!("{} + {} upstream", cfg.repos.len(), cfg.upstream.len()) };
+    // Apps-only repos are shown apart: the system never installs from them.
+    let system = cfg.upstream.iter().filter(|u| !u.apps).count();
+    let label = if system == 0 { String::new() } else { format!("{} + {} upstream", cfg.repos.iter().filter(|r| !r.apps).count(), system) };
     ui::section("Refreshing", &label);
     let cell = 24;
     let per_row = (ui::width().saturating_sub(3) / cell).max(1);
     let mut col = 0;
     let mut stale = vec![];
+    let mut apps = vec![];
     let refresh = if preview { fetch::refresh_preview } else { fetch::refresh_report };
     let (pkgs, _) = refresh(cfg, root, &mut |st| {
         let mark = match (&st.stale, st.updated) {
@@ -1066,6 +1069,13 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
             (None, true) => ui::cb(ui::GREEN, "✓"),
             (None, false) => ui::d("·"),
         };
+        if let Some(e) = &st.stale {
+            stale.push(format!("{}: {e}; using the last copy", st.name));
+        }
+        if st.apps {
+            apps.push(format!("{mark} {} {}", ui::c(ui::SNOW, &st.name), ui::d(st.packages)));
+            return;
+        }
         let name = if st.upstream { ui::c(ui::SNOW, &st.name) } else { ui::cb(ui::FROST, &st.name) };
         let text = format!("{mark} {name} {}", ui::d(st.packages));
         if col == 0 {
@@ -1078,12 +1088,12 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
             col = 0;
         }
         let _ = std::io::stdout().flush();
-        if let Some(e) = &st.stale {
-            stale.push(format!("{}: {e}; using the last copy", st.name));
-        }
     })?;
     if col != 0 {
         println!();
+    }
+    if !apps.is_empty() {
+        println!("   {} {}", ui::d("for sandboxed apps only:"), apps.join("  "));
     }
     for s in stale {
         ui::warn(s);
