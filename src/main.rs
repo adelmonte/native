@@ -254,7 +254,7 @@ enum Cmd {
     /// List what's sandboxed: version, size, and the size it shares with nothing else
     #[command(name = "sandboxed", alias = "apps")]
     Apps {
-        /// Every package in every sandbox's root, one per line
+        /// Every package forge built in a sandbox's root, one per line
         #[arg(long)]
         packages: bool,
     },
@@ -656,8 +656,8 @@ fn run(mut cli: Cli) -> Result<()> {
                 let db = Db::open(&apps::db_path(&name))?;
                 let pkgs = db.packages()?;
                 if packages {
-                    // What forge keeps building for the apps: not what stays prebuilt.
-                    for p in pkgs.iter().filter(|p| !cfg.is_prebuilt(&p.name)) {
+                    // What forge builds for the apps: what came from its repo.
+                    for p in pkgs.iter().filter(|p| !cfg.is_upstream(&p.repo) && !cfg.is_prebuilt(&p.name)) {
                         println!("{}", p.name);
                     }
                     continue;
@@ -1125,6 +1125,8 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     let mut cfg = Config::load_in(&cli.root, &cli.config)?;
     if app.is_some() {
         cfg.skip.extend(apps::SKIP.iter().map(|s| s.to_string()));
+    } else if !cfg.prefer.is_empty() {
+        resolve::prefer(cfg.prefer.iter().cloned());
     }
     if !args.dry_run && !running_as_root() && (cli.root == Path::new("/") || app.is_some()) {
         bail!("changing the system needs root");

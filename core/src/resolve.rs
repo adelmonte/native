@@ -509,7 +509,7 @@ fn order(install: Vec<Install>) -> Vec<Install> {
 
 /// What `update` may take: everything from forge; from upstream only
 /// upgrades of what came from upstream and forge doesn't have yet, and
-/// never an upstream package's replaces.
+/// never an upstream package's replaces, nor forge's of a prebuilt name.
 pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[SyncPkg]) -> Vec<SyncPkg> {
     let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
     let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
@@ -519,6 +519,8 @@ pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[S
             let mut sp = sp.clone();
             if cfg.is_upstream(&sp.repo) {
                 sp.pkg.replaces.clear();
+            } else {
+                sp.pkg.replaces.retain(|r| !cfg.is_prebuilt(parse_dep(r).name));
             }
             sp
         })
@@ -649,6 +651,18 @@ mod tests {
         assert!(plan.notes.iter().any(|n| n.contains("a: installed 2-1 > forge 1-1")), "{:?}", plan.notes);
         let plan = update_with(&installed, &repo, &[], true).unwrap();
         assert_eq!(names(&plan), ["a"]);
+    }
+
+    #[test]
+    fn update_skips_forge_replacing_a_prebuilt_name() {
+        let cfg = crate::config::Config { prebuilt: vec!["*".into()], upstream: vec![crate::config::Upstream { name: "core".into(), mirrorlist: "/m".into(), distro: None, build_only: false, apps: false }], ..Default::default() };
+        let installed = vec![pkg("base-devel", "1-2", &[])];
+        let mut ours = pkg("native-base-devel", "1-2", &["native-base"]);
+        ours.replaces = vec!["base-devel".into()];
+        let mut theirs = sp(pkg("base-devel", "1-2", &[]));
+        theirs.repo = "core".into();
+        let repo = update_repo(&cfg, &installed, &[sp(ours), theirs]);
+        assert!(update(&installed, &repo, &[]).unwrap().install.is_empty());
     }
 
     #[test]

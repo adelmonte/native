@@ -324,6 +324,11 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
             std::fs::create_dir_all(&sdir)?;
             std::fs::write(sdir.join("install"), s)?;
         }
+        // Before its script: a later package's script may already run a
+        // program that loads libsystemd.
+        if cfg.stand_in.contains_key("libsystemd") {
+            libsystemd_links(root);
+        }
         if scriptlets {
             match &old {
                 Some(o) => scriptlet(root, &pf.info.name, script, "post_upgrade", &[new_ver, &o.version])?,
@@ -342,6 +347,25 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
 }
 
 /// Removals with what depends on a package before the package itself.
+/// Where elogind stands in for systemd's library (stand_in's "libsystemd"):
+/// programs built for systemd load libsystemd.so.0 and get elogind's, in 32
+/// bits too, and builds asking pkg-config for libsystemd get elogind's.
+pub fn libsystemd_links(root: &Path) {
+    for (dir, theirs, ours) in [
+        ("usr/lib", "libelogind.so.0", "libsystemd.so.0"),
+        ("usr/lib", "libelogind.so", "libsystemd.so"),
+        ("usr/lib32", "libelogind.so.0", "libsystemd.so.0"),
+        ("usr/lib32", "libelogind.so", "libsystemd.so"),
+        ("usr/lib/pkgconfig", "libelogind.pc", "libsystemd.pc"),
+        ("usr/lib32/pkgconfig", "libelogind.pc", "libsystemd.pc"),
+    ] {
+        let d = in_root(root, Path::new("/").join(dir).as_path());
+        if d.join(theirs).exists() && d.join(ours).symlink_metadata().is_err() {
+            let _ = std::os::unix::fs::symlink(theirs, d.join(ours));
+        }
+    }
+}
+
 fn removal_order<'a>(db: &Db, plan: &'a Plan) -> Result<Vec<&'a crate::resolve::Remove>> {
     let mut left: Vec<(&crate::resolve::Remove, Option<Package>)> = vec![];
     for r in &plan.remove {

@@ -80,6 +80,7 @@ hold = []            # never upgraded
 skip = []            # paths never written (NoExtract)
 keep = []            # paths never replaced once present (NoUpgrade)
 downloads = 8
+prefer = []          # taken when several packages provide a dependency
 
 services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 

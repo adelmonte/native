@@ -467,15 +467,9 @@ fn exports_file(name: &str) -> PathBuf {
     root(name).join("var/lib/native/exports")
 }
 
-/// Artix's stand-in for systemd's library, as the system has it: programs
-/// built for Arch load libsystemd.so.0 and get elogind's, in 32 bits too.
+/// Artix's stand-in for systemd's library, as the system has it.
 fn elogind_as_libsystemd(name: &str) {
-    for lib in ["usr/lib", "usr/lib32"] {
-        let dir = root(name).join(lib);
-        if dir.join("libelogind.so.0").exists() && dir.join("libsystemd.so.0").symlink_metadata().is_err() {
-            let _ = std::os::unix::fs::symlink("libelogind.so.0", dir.join("libsystemd.so.0"));
-        }
-    }
+    crate::tx::libsystemd_links(&root(name));
 }
 
 /// Put the app's launchers and icons where the desktop looks

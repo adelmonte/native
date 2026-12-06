@@ -158,6 +158,9 @@ pub struct Config {
     pub services: Vec<PathBuf>,
     /// Packages downloaded at once.
     pub downloads: usize,
+    /// Which package to take when several provide a dependency and none is
+    /// installed (`prefer = ["rust"]` over rustup for cargo).
+    pub prefer: Vec<String>,
     /// Show the AUR's packages in the browser (forge builds one before it's installed).
     pub aur: bool,
 }
@@ -190,6 +193,7 @@ impl Default for Config {
             stand_in: BTreeMap::new(),
             services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),
             downloads: 8,
+            prefer: vec![],
             aur: true,
         }
     }
