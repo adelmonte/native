@@ -104,7 +104,7 @@ fn kind_of(name: &str) -> Kind {
         Kind::Shell
     } else if lower.ends_with(".patch") || lower.ends_with(".diff") {
         Kind::Diff
-    } else if name == "ORIGIN" || lower.ends_with(".toml") || name == ".SRCINFO" {
+    } else if name == "SETTINGS" || lower.ends_with(".toml") || name == ".SRCINFO" {
         Kind::Toml
     } else {
         Kind::Plain
@@ -123,8 +123,7 @@ fn entry_for(name: &str, origin: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
         "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
-        "ORIGIN" => (0, e(Group::Forge, "build settings", Some("ORIGIN: where the PKGBUILD comes from and how forge builds it".into()))),
-        "forge-trim.patch" => (1, e(Group::Forge, "forge's trim", Some(format!("forge-trim.patch: what forge cuts from {origin}'s PKGBUILD, and why")))),
+        "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how forge builds and updates the package".into()))),
         ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where forge looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
         _ if lower.ends_with(".patch") || lower.ends_with(".diff") => (0, e(Group::Patches, name, None)),
@@ -699,13 +698,13 @@ mod tests {
 
     #[test]
     fn files_in_sections() {
-        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "ORIGIN", "forge-trim.patch", "PKGBUILD", "a.install", ".nvchecker.toml"]
+        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "PKGBUILD", "a.install", ".nvchecker.toml"]
             .iter()
             .map(|n| entry_for(n, "artix", kind_of(n), Body::Text(String::new())))
             .collect();
         es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
         let labels: Vec<&str> = es.iter().map(|(_, e)| e.label.as_str()).collect();
-        assert_eq!(labels, ["PKGBUILD", "a.install", "fix.patch", "build settings", "forge's trim", "release check", ".SRCINFO", "keys/pgp/A.asc"]);
+        assert_eq!(labels, ["PKGBUILD", "a.install", "fix.patch", "build settings", "release check", ".SRCINFO", "keys/pgp/A.asc"]);
     }
 
     #[test]

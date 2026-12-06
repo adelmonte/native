@@ -1,8 +1,3 @@
-source = "local"
-url = ""
-path = ""
-commit = ""
-imported = "2026-11-28"
 policy = "manual"
 nvchecker_generated = false
 local_changes = []
