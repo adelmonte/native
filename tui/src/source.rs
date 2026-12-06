@@ -118,7 +118,7 @@ fn bookkeeping(name: &str) -> bool {
 }
 
 /// A tree file as the list shows it: its section, place in it, name and what it is.
-fn entry_for(name: &str, origin: &str, kind: Kind, body: Body) -> (u8, Entry) {
+fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let lower = name.to_lowercase();
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
@@ -152,14 +152,12 @@ fn policy_words(p: &str) -> String {
         "hold-majors" => "major versions wait".into(),
         "manual" => "updated by hand".into(),
         "upstream" => "follows upstream releases".into(),
-        "origin" => "follows its origin".into(),
         _ => format!("policy {p}"),
     }
 }
 
 fn change_words(c: &str) -> String {
     match c {
-        "trim" => "trimmed by forge".into(),
         "rust-target" => "rust target fix".into(),
         _ => format!("changed by forge: {c}"),
     }
@@ -233,7 +231,7 @@ impl Source {
                     self.msg = Some(if e.contains("is not in the tree") { (self.missing.clone(), YELLOW) } else { (e, RED) });
                 }
                 Msg::Aur(Ok(files)) => {
-                    let mut es: Vec<(u8, Entry)> = files.into_iter().map(|(name, text)| entry_for(&name, "the AUR", kind_of(&name), Body::Text(text))).collect();
+                    let mut es: Vec<(u8, Entry)> = files.into_iter().map(|(name, text)| entry_for(&name, kind_of(&name), Body::Text(text))).collect();
                     es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
                     self.entries = es.into_iter().map(|(_, e)| e).collect();
                     self.msg = None;
@@ -264,9 +262,9 @@ impl Source {
     fn from_forge(&mut self, v: &Value) {
         let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
         self.base = s(&v["base"]);
-        let o = &v["origin"];
+        let o = &v["settings"];
         let st = &v["state"];
-        let source = s(&o["source"]);
+        let source = "local".to_string();
         self.origin = source.clone();
         let mut title = vec![
             Span::styled(self.pkg.clone(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
@@ -276,7 +274,7 @@ impl Source {
         if self.base != self.pkg {
             title.push(Span::styled(format!("  part of {}", self.base), Style::new().fg(DIM)));
         }
-        let mut facts: Vec<(String, Color)> = vec![(if source == "local" { "your own PKGBUILD".into() } else { format!("PKGBUILD from {source}") }, FROST), (policy_words(&s(&o["policy"])), SNOW)];
+        let mut facts: Vec<(String, Color)> = vec![("your own PKGBUILD".into(), FROST), (policy_words(&s(&o["policy"])), SNOW)];
         if let Some(m) = o["march"].as_str() {
             facts.push((format!("built for {m}"), SNOW));
         }
@@ -303,7 +301,7 @@ impl Source {
             Some(b) => facts.push((format!("{b} published"), YELLOW)),
             None => facts.push(("not published yet".into(), YELLOW)),
         }
-        for (key, what) in [("build_failed", "last build failed"), ("bump_failed", "last update failed"), ("follow_conflict", "origin's change didn't merge")] {
+        for (key, what) in [("build_failed", "last build failed"), ("bump_failed", "last update failed")] {
             if !st[key].is_null() {
                 facts.push((what.into(), RED));
             }
@@ -330,7 +328,7 @@ impl Source {
                     Some(t) => Body::Text(t.to_string()),
                     None => Body::Binary(f["size"].as_u64().unwrap_or(0)),
                 };
-                entry_for(&name, &source, kind_of(&name), body)
+                entry_for(&name, kind_of(&name), body)
             })
             .collect();
         if source != "local" && !source.is_empty() {
@@ -700,7 +698,7 @@ mod tests {
     fn files_in_sections() {
         let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "PKGBUILD", "a.install", ".nvchecker.toml"]
             .iter()
-            .map(|n| entry_for(n, "artix", kind_of(n), Body::Text(String::new())))
+            .map(|n| entry_for(n, kind_of(n), Body::Text(String::new())))
             .collect();
         es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
         let labels: Vec<&str> = es.iter().map(|(_, e)| e.label.as_str()).collect();
