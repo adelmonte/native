@@ -5,10 +5,11 @@ A package manager for systems whose packages are built by
 updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and no `.pacnew` files.
 
-It replaces pacman. It installs the same `.pkg.tar.zst` packages and runs
-the same ALPM hooks and install scripts, from forge's repo and, for what
-forge doesn't build, the distro repos. `makepkg` keeps working: the
-`makepkg` package asks native wherever it used to ask pacman.
+It takes pacman's place: it installs the same `.pkg.tar.zst` packages and
+runs the same ALPM hooks and install scripts, from forge's repo. Its own
+database is `/var/lib/native/native.db`; nothing of pacman's is kept or
+needed. `makepkg` keeps working: the `makepkg` package asks native wherever
+it used to ask pacman.
 
 ## Commands
 
@@ -24,7 +25,7 @@ native unhold <pkg>
 native clean [--keep N]         cached packages, keeping installed and N older versions
 native search [words] [-q]
 
-native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--upgradable]
+native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--prebuilt|--upgradable]
 native mark <pkg>... --dep|--explicit
 native check [<pkg>] [--full]   installed files against the packages
 native info <pkg>               details, note, who needs it
@@ -41,7 +42,7 @@ native unprebuilt <pkg>...
 native sandbox <pkg>...         install as apps, each in its own sandbox
 native unsandbox <app>...       back onto the system; `--delete` removes them
 native run <app> [args]
-native apps
+native sandboxed                list what's sandboxed
 native allow <app> <permission> [value]
 native deny <app> <permission> [value]
 native reset <app>              permissions back to native's defaults
@@ -49,7 +50,7 @@ native reset <app>              permissions back to native's defaults
 
 `-n` shows the plan and stops. `--root <dir>` acts on a system installed
 under another directory. `native <command> --help` and `man native` have
-every option; [SANDBOX.md](SANDBOX.md) covers apps.
+every option; [SANDBOX.md](SANDBOX.md) covers sandboxed apps.
 
 ## Config files without .pacnew
 
@@ -100,7 +101,8 @@ server = "user@forge.lan"
 remote_command = "sudo forge"
 ```
 
-Without `upstream_from`, list the distro repos yourself, in order:
+The distro repos are for what forge doesn't build yet and for sandboxed
+apps. Without `upstream_from`, list them yourself, in order:
 
 ```toml
 [[upstream]]
@@ -113,8 +115,8 @@ only sandboxed apps install from it; the system never sees its packages.
 
 ## Arch and Artix packages
 
-Packages from the distro repos and the AUR are made for systemd and the usual
-inits. native fits them to this system:
+Packages from the distro repos are made for systemd and the usual inits.
+native fits them to this system:
 
 - **Rules** ship in `/usr/share/native/compat.toml`. `never` lists packages
   native acts as if no repo has, even as a dependency: systemd, other inits
