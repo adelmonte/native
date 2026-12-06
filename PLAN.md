@@ -74,11 +74,10 @@ server over SSH as `forge` does today: `native drop`, `native status`,
 
 ## TUI
 
-The Install tab still lists the AUR (the `aur` setting, `native_core::aur`)
-and the distro repos, and picking something forge lacks adopts it into the
-tree. With the tree all ours that path goes away: what's left to browse is
-forge's repo. Open: what the Install tab is for then, unless there's a shared
-repo of generic builds that others contribute to.
+The Install tab lists forge's repo and the distro repos; the AUR is gone.
+Something only a distro has installs as its binary until a PKGBUILD for it
+goes into the tree with `forge add`. Open: a shared repo of generic builds
+that others contribute to would give the tab more to browse.
 
 ## Open questions
 

@@ -19,7 +19,6 @@ macro_rules! err {
 }
 
 pub mod apps;
-pub mod aur;
 pub mod check;
 pub mod config;
 pub mod db;

@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use serde_json::Value;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -36,10 +36,6 @@ const GROUPS: [Group; 4] = [Group::Pkgbuild, Group::Patches, Group::Forge, Group
 enum Body {
     Text(String),
     Binary(u64),
-    /// Fetched only when it's first looked at.
-    Later,
-    Loading,
-    Failed(String),
 }
 
 struct Entry {
@@ -54,8 +50,6 @@ struct Entry {
 
 enum Msg {
     Forge(Result<Value, String>),
-    Aur(Result<Vec<(String, String)>, String>),
-    OriginDiff(Result<String, String>),
 }
 
 /// What a row of the list is, for the mouse.
@@ -89,7 +83,6 @@ pub struct Source {
     msg: Option<(String, Color)>,
     /// What to say when forge's tree doesn't have it.
     missing: String,
-    tx: Sender<Msg>,
     rx: Receiver<Msg>,
     waiting: usize,
     rows: Vec<Row>,
@@ -164,32 +157,17 @@ fn change_words(c: &str) -> String {
 }
 
 impl Source {
-    /// Start loading `pkg`'s files: from the AUR when `aur` (its package base) is
-    /// given, else from forge's tree; `missing` is said when the tree doesn't have it.
-    pub fn open(pkg: &str, aur: Option<String>, missing: String) -> Source {
-        let (tx, rx) = channel();
-        let t = tx.clone();
+    /// Start loading `pkg`'s files from forge's tree; `missing` is said when
+    /// the tree doesn't have it.
+    pub fn open(pkg: &str, missing: String) -> Source {
+        let (t, rx) = channel();
         let name = pkg.to_string();
         let title = Line::from(Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
-        let (head, origin) = match aur {
-            Some(base) => {
-                let mut facts = vec![Span::styled("PKGBUILD from the AUR", Style::new().fg(PURPLE)), Span::styled("  ·  not in forge yet: this is what forge would build", Style::new().fg(DIM))];
-                if base != pkg {
-                    facts.insert(0, Span::styled(format!("part of {base}  ·  "), Style::new().fg(DIM)));
-                }
-                std::thread::spawn(move || {
-                    let _ = t.send(Msg::Aur(native_core::aur::files(&base).map_err(|e| format!("{e:#}"))));
-                });
-                (vec![title, Line::from(facts)], "the AUR".to_string())
-            }
-            None => {
-                std::thread::spawn(move || {
-                    let r = forge(&["show", &name, "--json"]).and_then(|s| serde_json::from_str(&s).map_err(|e| format!("forge answered something else: {e}")));
-                    let _ = t.send(Msg::Forge(r));
-                });
-                (vec![title], String::new())
-            }
-        };
+        std::thread::spawn(move || {
+            let r = forge(&["show", &name, "--json"]).and_then(|s| serde_json::from_str(&s).map_err(|e| format!("forge answered something else: {e}")));
+            let _ = t.send(Msg::Forge(r));
+        });
+        let (head, origin) = (vec![title], String::new());
         Source {
             pkg: pkg.to_string(),
             base: pkg.to_string(),
@@ -206,7 +184,6 @@ impl Source {
             found: String::new(),
             msg: Some(("loading…".into(), DIM)),
             missing,
-            tx,
             rx,
             waiting: 1,
             rows: vec![],
@@ -230,24 +207,8 @@ impl Source {
                 Msg::Forge(Err(e)) => {
                     self.msg = Some(if e.contains("is not in the tree") { (self.missing.clone(), YELLOW) } else { (e, RED) });
                 }
-                Msg::Aur(Ok(files)) => {
-                    let mut es: Vec<(u8, Entry)> = files.into_iter().map(|(name, text)| entry_for(&name, kind_of(&name), Body::Text(text))).collect();
-                    es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
-                    self.entries = es.into_iter().map(|(_, e)| e).collect();
-                    self.msg = None;
-                }
-                Msg::Aur(Err(e)) => self.msg = Some((e, RED)),
-                Msg::OriginDiff(r) => {
-                    if let Some(e) = self.entries.iter_mut().find(|e| e.kind == Kind::Diff && matches!(e.body, Body::Loading)) {
-                        e.body = match r {
-                            Ok(t) => Body::Text(t),
-                            Err(m) => Body::Failed(m),
-                        };
-                    }
-                }
             }
         }
-        self.fetch_later();
     }
 
     /// Wait for what's on its way (for rendering one frame as text).
@@ -331,9 +292,6 @@ impl Source {
                 entry_for(&name, kind_of(&name), body)
             })
             .collect();
-        if source != "local" && !source.is_empty() {
-            es.push((3, Entry { label: format!("{source}'s new changes"), group: Group::Forge, kind: Kind::Diff, body: Body::Later, about: Some(format!("what {source} changed in its PKGBUILD since forge last took it in")) }));
-        }
         if let Some(log) = v["log"].as_object() {
             let tail = log.get("tail").and_then(|t| t.as_str()).unwrap_or_default().to_string();
             let total = log.get("lines").and_then(|n| n.as_u64()).unwrap_or(0);
@@ -347,20 +305,6 @@ impl Source {
         self.msg = None;
     }
 
-    /// Start fetching the selected entry if it's one fetched on demand.
-    fn fetch_later(&mut self) {
-        let Some(e) = self.entries.get_mut(self.sel) else { return };
-        if !matches!(e.body, Body::Later) {
-            return;
-        }
-        e.body = Body::Loading;
-        self.waiting += 1;
-        let (t, base) = (self.tx.clone(), self.base.clone());
-        std::thread::spawn(move || {
-            let _ = t.send(Msg::OriginDiff(forge(&["origin-diff", &base])));
-        });
-    }
-
     /// The entries the list shows, in order.
     fn visible(&self) -> Vec<usize> {
         (0..self.entries.len()).filter(|&i| self.show_origin || self.entries[i].group != Group::Origin).collect()
@@ -372,7 +316,6 @@ impl Source {
             self.scroll = 0;
             self.hscroll = 0;
             self.to_end = self.entries[i].kind == Kind::Log;
-            self.fetch_later();
         }
     }
 
@@ -587,8 +530,6 @@ impl Source {
                     Body::Text(t) if t.trim().is_empty() => lines.push(Line::styled("empty", Style::new().fg(DIM))),
                     Body::Text(t) => lines.extend(t.lines().map(|l| paint(e.kind, l, &self.found))),
                     Body::Binary(n) => lines.push(Line::styled(format!("not text ({}): not shown", native_core::ui::human(*n)), Style::new().fg(DIM))),
-                    Body::Later | Body::Loading => lines.push(Line::styled("asking forge…", Style::new().fg(DIM))),
-                    Body::Failed(m) => lines.push(Line::styled(m.clone(), Style::new().fg(RED))),
                 }
                 let count = self.text().map(|t| format!(" · {} lines ", t.lines().count())).unwrap_or_else(|| " ".into());
                 (format!(" {}{count}", e.label), lines)

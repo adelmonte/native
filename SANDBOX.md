@@ -168,8 +168,7 @@ Other settings, beside `[allow]`:
   settings for. Each row says `prebuilt` (a distro's or the vendor's binary)
   or `forge` (compiled on the build server).
 - Ctrl+S on a package in Install or Remove sandboxes it, after a box with
-  warnings drawn from what the package is. One only the AUR has goes through
-  forge first.
+  warnings drawn from what the package is.
 - Enter on an app not sandboxed sandboxes it; on a sandboxed one it opens the
   permissions box: Space toggles, a adds a folder, Ctrl+R goes back to the
   defaults, Enter saves (through `native allow`/`deny`).

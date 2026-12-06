@@ -162,8 +162,6 @@ struct Data {
     checked: Option<std::time::SystemTime>,
     /// Installed packages no repo has: nothing updates them.
     foreign: BTreeSet<String>,
-    /// AUR packages no repo has, by name.
-    aur: BTreeMap<String, native_core::aur::AurPkg>,
     /// Sandboxed apps and the ones native has settings for.
     apps: Vec<apps::Info>,
 }
@@ -173,16 +171,15 @@ impl Data {
         let cfg = Config::load_in(&cli.root, &cli.config)?;
         let db = Db::open(&cli.db)?;
         let installed = db.packages()?;
-        let ((repo, installable), index, cache, mut aur, apps) = std::thread::scope(|s| {
+        let ((repo, installable), index, cache, apps) = std::thread::scope(|s| {
             let repos = s.spawn(|| {
                 let (newest, installable) = native_core::fetch::newest_and_installable(&cfg, &cli.root);
                 (newest.map(|(r, _)| r).unwrap_or_default(), installable.unwrap_or_default())
             });
             let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
             let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
-            let aur = s.spawn(|| if cfg.aur { native_core::aur::load(&cfg, &cli.root).into_iter().map(|a| (a.name.clone(), a)).collect() } else { BTreeMap::new() });
             let apps = s.spawn(|| apps::load(&cfg));
-            (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), aur.join().unwrap_or_default(), apps.join().unwrap_or_default())
+            (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), apps.join().unwrap_or_default())
         });
         let mut winner = HashMap::new();
         for (i, sp) in repo.iter().enumerate() {
@@ -208,11 +205,9 @@ impl Data {
                 v.dedup();
             }
         }
-        aur.retain(|name, _| !winner.contains_key(name));
         let foreign = installed.iter().filter(|p| !winner.contains_key(&p.name)).map(|p| p.name.clone()).collect();
         Ok(Data {
             foreign,
-            aur,
             apps,
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
@@ -494,13 +489,13 @@ impl App {
         };
         match view {
             View::Install => {
-                // SPM's order: installed first, then repo priority (forge, then
-                // upstream as pacman.conf had them), then name. Matches keep it.
+                // Installed first, then repo priority (forge, then upstream in
+                // the order native.toml gives them), then name. Matches keep it.
                 let rank: HashMap<&str, usize> = data.cfg.repos.iter().map(|r| r.name.as_str()).chain(data.cfg.upstream.iter().map(|u| u.name.as_str())).enumerate().map(|(i, n)| (n, i)).collect();
                 let mut seen = BTreeSet::new();
                 let mut pkgs: Vec<&SyncPkg> = data.repo.iter().filter(|sp| seen.insert(sp.pkg.name.as_str())).collect();
                 pkgs.sort_by_cached_key(|&sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.as_str()));
-                let mut rows: Vec<Row> = pkgs
+                pkgs
                     .into_iter()
                     .map(|sp| Row {
                         name: sp.pkg.name.clone(),
@@ -510,35 +505,7 @@ impl App {
                         installed: have.contains_key(sp.pkg.name.as_str()),
                         desc: sp.pkg.description.clone(),
                     })
-                    .collect();
-                // The AUR last, as SPM had it.
-                // There are a lot of them: made side by side.
-                let aur: Vec<&native_core::aur::AurPkg> = data.aur.values().collect();
-                let chunk = aur.len().div_ceil(std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
-                std::thread::scope(|s| {
-                    let have = &have;
-                    let parts: Vec<_> = aur
-                        .chunks(chunk)
-                        .map(|part| {
-                            s.spawn(move || {
-                                part.iter()
-                                    .map(|a| Row {
-                                        name: a.name.clone(),
-                                        version: a.version.clone(),
-                                        extra: "aur".into(),
-                                        extra_color: PURPLE,
-                                        installed: have.contains_key(a.name.as_str()),
-                                        desc: a.description.clone(),
-                                    })
-                                    .collect::<Vec<Row>>()
-                            })
-                        })
-                        .collect();
-                    for p in parts {
-                        rows.extend(p.join().unwrap_or_default());
-                    }
-                });
-                rows
+                    .collect()
             }
             View::Remove => data
                 .installed
@@ -692,31 +659,28 @@ impl App {
         }
     }
 
-    /// Open the source viewer on the highlighted package: forge's tree, or
-    /// the AUR for an AUR package forge doesn't have.
+    /// Open the source viewer on the highlighted package: forge's tree.
     fn open_source(&mut self, data: &Data) {
         let Some(name) = self.current().map(|r| r.name.clone()) else { return };
-        let aur = data.aur.get(&name).map(|a| a.base.clone());
         let missing = match data.winner.get(&name).map(|&i| data.repo[i].repo.as_str()) {
-            Some(r) if data.cfg.is_upstream(r) => format!("{name} isn't in forge's tree yet: it comes from {r}, upstream. forge takes in what's installed at its next cycle."),
+            Some(r) if data.cfg.is_upstream(r) => format!("{name} isn't in forge's tree: it comes from {r}, upstream. Add a PKGBUILD with forge add to build it."),
             Some(r) => format!("{name} is in {r} but not in forge's tree"),
             None => format!("{name} isn't in forge's tree, and no repo has it"),
         };
-        self.source = Some(source::Source::open(&name, aur, missing));
+        self.source = Some(source::Source::open(&name, missing));
     }
 
     /// Ask before sandboxing the highlighted package, with what makes it a poor app.
     fn ask_sandbox(&mut self, data: &Data) {
         let Some(name) = self.current().map(|r| r.name.clone()) else { return };
-        let aur = data.aur.contains_key(&name);
-        if !data.winner.contains_key(&name) && !data.installed.iter().any(|p| p.name == name) && !aur {
+        if !data.winner.contains_key(&name) && !data.installed.iter().any(|p| p.name == name) {
             return;
         }
         let files = if data.installed.iter().any(|p| p.name == name) { data.db.package(&name).ok().flatten().map(|p| p.files).unwrap_or_default() } else { vec![] };
         let g = Graph::new(&data.installed);
         let needed = g.needed_by(&name);
         let terminal = !files.is_empty() && !files.iter().any(|f| f.starts_with("usr/share/applications/") && f.ends_with(".desktop"));
-        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), terminal, aur, name });
+        self.confirm = Some(apps::Confirm { warnings: apps::warnings(&files, &needed), known: native_core::apps::known(&name), terminal, name });
     }
 
     fn targets(&self) -> Vec<String> {
@@ -920,31 +884,6 @@ fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
     items.iter().map(|i| (i.clone(), color)).collect()
 }
 
-/// An AUR package: what helps decide whether to trust it, and how it gets here.
-fn aur_details(lines: &mut Vec<Line<'static>>, a: &native_core::aur::AurPkg) {
-    lines.push(kv_line("status", vec![Span::styled("○ not installed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
-    lines.push(kv_line("source", vec![Span::styled("AUR", Style::new().fg(PURPLE)), Span::styled("  forge builds it (minutes), then it installs", Style::new().fg(DIM))]));
-    lines.push(kv_line("votes", vec![Span::raw(a.votes.to_string()), Span::styled(format!("  popularity {:.2}", a.popularity), Style::new().fg(DIM))]));
-    lines.push(kv_line(
-        "maintainer",
-        vec![match &a.maintainer {
-            Some(m) => Span::raw(m.clone()),
-            None => Span::styled("none (orphaned)", Style::new().fg(RED)),
-        }],
-    ));
-    lines.push(kv_line("updated", vec![Span::raw(native_core::ui::when(a.last_modified))]));
-    if let Some(t) = a.out_of_date {
-        lines.push(kv_line("out of date", vec![Span::styled(format!("flagged {}", native_core::ui::when(t)), Style::new().fg(RED))]));
-    }
-    if a.base != a.name {
-        lines.push(kv_line("base", vec![Span::raw(a.base.clone())]));
-    }
-    lines.push(kv_line("url", vec![Span::styled(a.url.clone(), Style::new().fg(BLUE))]));
-    lines.push(kv_line("page", vec![Span::styled(format!("https://aur.archlinux.org/packages/{}", a.name), Style::new().fg(BLUE))]));
-    lines.push(Line::raw(""));
-    lines.push(Line::styled("Anyone can upload to the AUR: read its PKGBUILD on the page above before installing.", Style::new().fg(DIM)));
-}
-
 fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let Some(row) = app.current() else { return Text::default() };
     if app.view == View::Apps {
@@ -953,17 +892,16 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let installed = data.installed.iter().find(|p| p.name == row.name);
     let sp = data.winner.get(&row.name).map(|&i| &data.repo[i]);
     let mut lines: Vec<Line> = vec![];
-    let aur = data.aur.get(&row.name);
-    let title_repo = installed.map(|p| p.repo.clone()).filter(|r| !r.is_empty()).or_else(|| sp.map(|s| s.repo.clone())).or_else(|| aur.map(|_| "aur".into())).unwrap_or_default();
-    let version = installed.map(|p| p.version.clone()).or_else(|| sp.map(|s| s.pkg.version.clone())).or_else(|| aur.map(|a| a.version.clone())).unwrap_or_default();
+    let title_repo = installed.map(|p| p.repo.clone()).filter(|r| !r.is_empty()).or_else(|| sp.map(|s| s.repo.clone())).unwrap_or_default();
+    let version = installed.map(|p| p.version.clone()).or_else(|| sp.map(|s| s.pkg.version.clone())).unwrap_or_default();
     lines.push(Line::from(vec![
         Span::styled(row.name.clone(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
         Span::styled(version, Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
-        Span::styled(title_repo.clone(), Style::new().fg(if title_repo == "aur" { PURPLE } else if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
+        Span::styled(title_repo.clone(), Style::new().fg(if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
     ]));
-    let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).or_else(|| aur.map(|a| a.description.clone())).unwrap_or_default();
+    let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).unwrap_or_default();
     lines.push(Line::styled(desc, Style::new().fg(SNOW)));
     lines.push(Line::raw(""));
     if data.cfg.is_prebuilt(&row.name) {
@@ -1033,10 +971,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 }
                 lines.push(kv_line("packager", vec![Span::styled(s.pkg.packager.clone(), Style::new().fg(DIM))]));
             }
-            None => match data.aur.get(&row.name) {
-                Some(a) => aur_details(&mut lines, a),
-                None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
-            },
+            None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
         },
     }
     Text::from(lines)
@@ -1359,20 +1294,6 @@ fn leave() {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::PopKeyboardEnhancementFlags);
     }
     ratatui::restore();
-}
-
-/// What sandboxes `app`, whose package is `package`: one only the AUR has
-/// goes through forge first, as installing it does.
-fn sandbox_cmds(data: &Data, app: &str, package: &str) -> Vec<Vec<String>> {
-    let sandbox = vec!["sandbox".to_string(), app.to_string()];
-    if data.aur.contains_key(package) {
-        let add = ["forge", "add", "--wait", "--from", "aur", package].map(String::from).to_vec();
-        // Only this package (and what it brought), not everything forge has waiting.
-        let build = ["forge", "build", "--wait", package].map(String::from).to_vec();
-        vec![add, build, vec!["refresh".into(), "--quiet".into()], sandbox]
-    } else {
-        vec![sandbox]
-    }
 }
 
 /// Run native with each set of arguments without leaving the TUI, for
@@ -1738,7 +1659,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             if !c.known {
                                 app.then_perms = Some(c.name.clone());
                             }
-                            action = Some((sandbox_cmds(&data, &c.name, &c.name), true));
+                            action = Some((vec![vec!["sandbox".to_string(), c.name.clone()]], true));
                         }
                     }
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('n') => app.confirm = None,
@@ -1887,15 +1808,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             let (pre, t): (Vec<String>, Vec<String>) = t.into_iter().partition(|n| app.prebuilt.contains(n));
                             let pre_install = (!pre.is_empty()).then(|| [vec!["install".to_string(), "--prebuilt".into()], pre].concat());
                             let install = [vec!["install".to_string()], t.clone()].concat();
-                            let aur: Vec<String> = t.iter().filter(|n| data.aur.contains_key(*n)).cloned().collect();
                             let mut cmds: Vec<Vec<String>> = pre_install.into_iter().collect();
-                            if !aur.is_empty() {
-                                // forge takes it in (with what it needs), builds it, then it's
-                                // installed from forge after an update brings the new lists.
-                                let add = [vec!["forge".to_string(), "add".into(), "--wait".into(), "--from".into(), "aur".into()], aur.clone()].concat();
-                                let build = [vec!["forge".to_string(), "build".into(), "--wait".into()], aur].concat();
-                                cmds.extend([add, build, vec!["update".into()], install]);
-                            } else if t.iter().any(|n| data.is_new(n)) {
+                            if t.iter().any(|n| data.is_new(n)) {
                                 cmds.extend([vec!["update".into()], install]);
                             } else if !t.is_empty() {
                                 cmds.push(install);
@@ -1913,7 +1827,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                                 app.perms = Some(apps::Perms::open(i));
                                 None
                             }
-                            Some(i) => Some((sandbox_cmds(&data, &i.name, &i.app.package), true)),
+                            Some(i) => Some((vec![vec!["sandbox".to_string(), i.name.clone()]], true)),
                             None => None,
                         },
                         View::Downgrade => match (&app.versions_of, app.current()) {
