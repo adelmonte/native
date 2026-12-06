@@ -123,7 +123,7 @@ impl View {
         match self {
             View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+N note",
             View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+E explicit/dependency · Ctrl+N note",
-            View::Updates => "Enter update everything",
+            View::Updates => "Tab skip this time · Enter update (all but the skipped)",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
             View::History => "Ctrl+Z undo the last change",
@@ -1018,7 +1018,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     let inner = lb.inner(left);
     f.render_widget(lb, left);
     let [qa, la] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
-    let count = format!("{}/{}{} ", app.shown.len(), app.rows.len(), if app.marked.is_empty() { String::new() } else { format!(" · {} marked", app.marked.len()) });
+    let count = format!("{}/{}{} ", app.shown.len(), app.rows.len(), if app.marked.is_empty() { String::new() } else { format!(" · {} {}", app.marked.len(), if app.view == View::Updates { "skipped" } else { "marked" }) });
     let qw = qa.width as usize;
     let qline = Line::from(vec![
         Span::styled(" › ", Style::new().fg(FROST).add_modifier(Modifier::BOLD)),
@@ -1069,7 +1069,11 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
         .take(h)
         .map(|&i| {
             let r = &app.rows[i];
-            let mark = if app.marked.contains(&r.name) { Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") };
+            let mark = match (app.marked.contains(&r.name), app.view) {
+                (true, View::Updates) => Span::styled("✗ ", Style::new().fg(RED).add_modifier(Modifier::BOLD)),
+                (true, _) => Span::styled("✓ ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)),
+                (false, _) => Span::raw("  "),
+            };
             let dot = if r.installed { Span::styled("● ", Style::new().fg(GREEN)) } else { Span::styled("○ ", Style::new().fg(DIM)) };
             let used = 4 + nw + 1 + vw + 1 + ew + 1;
             let desc = fit(&r.desc, width.saturating_sub(used));
@@ -1788,7 +1792,7 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                     app.switch(VIEWS[next as usize], &data);
                 }
                 KeyCode::Tab => {
-                    if matches!(app.view, View::Install | View::Remove | View::Orphans)
+                    if matches!(app.view, View::Install | View::Remove | View::Orphans | View::Updates)
                         && let Some(r) = app.current()
                     {
                         let name = r.name.clone();
@@ -1821,7 +1825,13 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                             app.menu = Some((0, t));
                             None
                         }
-                        View::Updates if !data.updates.is_empty() => Some((vec![vec!["update".into()]], true)),
+                        View::Updates if !data.updates.is_empty() => {
+                            let mut update = vec!["update".to_string()];
+                            if !app.marked.is_empty() {
+                                update.extend(["--ignore".to_string(), app.marked.iter().cloned().collect::<Vec<_>>().join(",")]);
+                            }
+                            Some((vec![update], true))
+                        }
                         View::Apps => match app.current().and_then(|r| data.apps.iter().find(|i| i.name == r.name)) {
                             Some(i) if i.installed() => {
                                 app.perms = Some(apps::Perms::open(i));
