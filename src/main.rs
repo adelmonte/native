@@ -788,10 +788,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let mut hits: Vec<&syncdb::SyncPkg> = repo
                 .iter()
                 .filter(|sp| seen.insert(sp.pkg.name.as_str()))
-                .filter(|sp| {
-                    let hay = format!("{} {}", sp.pkg.name, sp.pkg.description).to_lowercase();
-                    terms.iter().all(|t| hay.contains(t.as_str()))
-                })
+                .filter(|sp| terms.iter().all(|t| search_match(&sp.pkg.name, &sp.pkg.description, t)))
                 .collect();
             // Name matches first, then alphabetical.
             hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
@@ -1930,4 +1927,10 @@ fn check(cli: &Cli, names: &[String], full: bool) -> Result<()> {
         ui::section(&format!("{bad} with problems"), &summary);
         std::process::exit(1)
     }
+}
+
+/// A search term matches anywhere in the name, but only at the start of a
+/// word in the description ("obs" finds obs-studio, not every "jobs").
+fn search_match(name: &str, description: &str, term: &str) -> bool {
+    name.to_lowercase().contains(term) || description.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(term))
 }

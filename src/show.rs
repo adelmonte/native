@@ -214,7 +214,7 @@ pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: 
             None => String::new(),
         };
         if ui::on() {
-            out!("{}{} {} {}{mark}", repo_tag(&sp.repo, upstream(&sp.repo)), d("/"), b(&sp.pkg.name), c(GREEN, &sp.pkg.version));
+            out!("{}{}{} {}{mark}", repo_tag(&sp.repo, upstream(&sp.repo)), d("/"), b(&sp.pkg.name), c(GREEN, &sp.pkg.version));
             out!("    {}", d(&sp.pkg.description));
         } else {
             out!("{}/{} {}{}\n    {}", sp.repo, sp.pkg.name, sp.pkg.version, if mark.is_empty() { "" } else { " [installed]" }, sp.pkg.description);
