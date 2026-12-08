@@ -1,0 +1,15 @@
+package = "vacuumtube"
+id = "rocks.shy.VacuumTube"
+
+[allow]
+wayland = true
+audio = true
+gpu = true
+network = true
+# Gamepads and TV remotes.
+devices = ["all"]
+dbus = ["org.freedesktop.ScreenSaver"]
+dbus_own = ["org.mpris.MediaPlayer2.chromium.*"]
+
+[env]
+ELECTRON_OZONE_PLATFORM_HINT = "wayland"
