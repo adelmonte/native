@@ -176,7 +176,14 @@ impl<'a> Ctx<'a> {
 pub fn install(installed: &[Package], repo: &[SyncPkg], targets: &[String]) -> Result<Plan> {
     let ctx = Ctx::new(installed, repo);
     let mut plan = Plan::default();
-    for t in targets {
+    // Names first, then what only something provides: a name asked for that
+    // also provides it (jack2 for jack) wins over picking a provider apart.
+    let named = |t: &&String| ctx.repo.get(parse_dep(t).name).is_some_and(|sp| parse_dep(t).satisfied_by(&sp.pkg));
+    let (first, rest): (Vec<&String>, Vec<&String>) = targets.iter().partition(named);
+    for t in first.into_iter().chain(rest) {
+        if !named(&t) && plan.install.iter().any(|i| parse_dep(t).satisfied_by(&i.sp.pkg)) {
+            continue;
+        }
         let Some(sp) = ctx.provider(t)? else { bail!("no repo has {t}") };
         if plan.install.iter().any(|i| i.sp.pkg.name == sp.pkg.name) {
             continue;
@@ -593,6 +600,21 @@ mod tests {
         assert_eq!(names(&plan), ["libfoo", "app"]);
         assert!(plan.install[1].explicit && !plan.install[0].explicit);
         assert_eq!(plan.install[0].why, Why::Dependency("app".into()));
+    }
+
+    #[test]
+    fn a_named_target_answers_for_what_it_provides() {
+        let mut jack2 = pkg("jack2", "1-1", &[]);
+        jack2.provides = vec!["jack".into()];
+        let mut pw = pkg("pipewire-jack", "1-1", &[]);
+        pw.provides = vec!["jack".into()];
+        pw.conflicts = vec!["jack2".into()];
+        let mut pw_repo = sp(pw);
+        pw_repo.repo = "forge".into();
+        let mut jack2_repo = sp(jack2);
+        jack2_repo.repo = "extra".into();
+        let plan = install(&[], &[pw_repo, jack2_repo], &["jack".into(), "jack2".into()]).unwrap();
+        assert_eq!(names(&plan), ["jack2"]);
     }
 
     #[test]
