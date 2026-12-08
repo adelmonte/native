@@ -367,6 +367,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
             verify_sig(cfg, root, &db, &sig)?;
         }
         let pkgs = syncdb::read(&r.name, &db)?;
+        fetch_flags(cfg, root, &dir, r);
         let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, apps: false, updated, stale: None };
         each(&st);
         report.push(st);
@@ -410,6 +411,56 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     }
     std::fs::write(dir.join(".checked"), b"")?;
     Ok((prebuilt_first(cfg, all), report))
+}
+
+/// A repo's flags.toml (what forge built each package with), signed like
+/// its database. Softly: a repo without one just shows none.
+fn fetch_flags(cfg: &Config, root: &Path, dir: &Path, r: &Repo) {
+    let path = dir.join(format!("{}.flags.toml", r.name));
+    let fresh = download_if_newer(&format!("{}/flags.toml", r.server), &path);
+    if !cfg.verify || !path.exists() {
+        return;
+    }
+    let sig = dir.join(format!("{}.flags.toml.sig", r.name));
+    let checked = (|| {
+        if matches!(fresh, Ok(true)) || !sig.exists() {
+            download(&format!("{}/flags.toml.sig", r.server), &sig)?;
+        }
+        verify_sig(cfg, root, &path, &sig)
+    })();
+    if checked.is_err() {
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&sig);
+    }
+}
+
+/// What a forge package was built with, as forge recorded it at build time.
+#[derive(Debug, Clone, Default)]
+pub struct BuildFlags {
+    /// The version these are for.
+    pub version: String,
+    /// CFLAGS, RUSTFLAGS, lto ("on"/"off"), tests ("on"/"off")...
+    pub values: std::collections::BTreeMap<String, String>,
+}
+
+/// Every repo's recorded build flags, by package name (the first repo's
+/// win), from the newest lists: the preview copies when `refresh` made them.
+pub fn build_flags(cfg: &Config, root: &Path) -> std::collections::HashMap<String, BuildFlags> {
+    let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
+    let mut all = std::collections::HashMap::new();
+    for r in cfg.repos.iter().filter(|r| !r.apps) {
+        let name = format!("{}.flags.toml", r.name);
+        let file = if mtime(&preview.join(&name)) > mtime(&main.join(&name)) { preview.join(&name) } else { main.join(&name) };
+        let Ok(text) = std::fs::read_to_string(file) else { continue };
+        let Ok(table) = text.parse::<toml::Table>() else { continue };
+        for (name, v) in table {
+            let Some(t) = v.as_table() else { continue };
+            let mut values: std::collections::BTreeMap<String, String> = t.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect();
+            let version = values.remove("version").unwrap_or_default();
+            all.entry(name).or_insert(BuildFlags { version, values });
+        }
+    }
+    all
 }
 
 /// Fetch the upstream list `upstream_from` names (upstream.toml beside its

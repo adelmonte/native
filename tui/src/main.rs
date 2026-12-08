@@ -164,6 +164,8 @@ struct Data {
     foreign: BTreeSet<String>,
     /// Sandboxed apps and the ones native has settings for.
     apps: Vec<apps::Info>,
+    /// What forge built each package with, as it recorded at build time.
+    flags: HashMap<String, native_core::fetch::BuildFlags>,
 }
 
 impl Data {
@@ -209,6 +211,7 @@ impl Data {
         Ok(Data {
             foreign,
             apps,
+            flags: native_core::fetch::build_flags(&cfg, &cli.root),
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
@@ -884,6 +887,42 @@ fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
     items.iter().map(|i| (i.clone(), color)).collect()
 }
 
+/// What forge built a package with, recorded at build time: the target,
+/// optimization, LTO and tests in a line, then the flags themselves.
+fn built_with(lines: &mut Vec<Line<'static>>, data: &Data, name: &str, repo: &str, version: &str, width: usize) {
+    if repo.is_empty() || data.cfg.is_upstream(repo) || data.cfg.is_apps(repo) {
+        return;
+    }
+    let Some(f) = data.flags.get(name) else {
+        lines.push(kv_line("built with", vec![Span::styled("not recorded", Style::new().fg(DIM)), Span::styled("  built before forge kept its flags", Style::new().fg(DIM))]));
+        return;
+    };
+    let v = &f.values;
+    let cflags = v.get("CFLAGS").map(String::as_str).unwrap_or("");
+    let word = |prefix: &str| cflags.split_whitespace().rfind(|w| w.starts_with(prefix)).map(String::from);
+    let mut summary: Vec<String> = vec![];
+    summary.push(match word("-march=") {
+        Some(m) => m,
+        None if cflags.contains("-march=x86-64 ") || cflags.is_empty() => "generic x86-64".into(),
+        None => "-march unset".into(),
+    });
+    summary.extend(word("-O"));
+    summary.push(format!("LTO {}", v.get("lto").map(String::as_str).unwrap_or("?")));
+    summary.push(format!("tests {}", v.get("tests").map(String::as_str).unwrap_or("?")));
+    let mut head = vec![Span::styled(summary.join(" · "), Style::new().fg(GREEN))];
+    if f.version != version {
+        head.push(Span::styled(format!("  for {}, the repo's", f.version), Style::new().fg(DIM)));
+    }
+    lines.push(kv_line("built with", head));
+    let words = |k: &str| -> Vec<(String, Color)> { v.get(k).map(|t| t.split_whitespace().map(|w| (w.to_string(), SNOW)).collect()).unwrap_or_default() };
+    for k in ["CFLAGS", "CXXFLAGS", "LTOFLAGS", "LDFLAGS", "RUSTFLAGS", "GOAMD64"] {
+        if k == "CXXFLAGS" && v.get("CXXFLAGS") == v.get("CFLAGS") {
+            continue;
+        }
+        kv_words(lines, &format!("  {k}"), words(k), width);
+    }
+}
+
 fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
     let Some(row) = app.current() else { return Text::default() };
     if app.view == View::Apps {
@@ -937,6 +976,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             let cfgs: Vec<String> = p.backup.iter().map(|(f, _)| format!("/{f}")).collect();
             kv_words(&mut lines, "config", plain(&cfgs, SNOW), width);
             lines.push(kv_line("packager", vec![Span::styled(p.packager.clone(), Style::new().fg(DIM))]));
+            built_with(&mut lines, data, &p.name, &p.repo, &p.version, width);
             let all = data.db.package(&p.name).ok().flatten().map(|p| p.files).unwrap_or_default();
             let files: Vec<&String> = all.iter().filter(|f| !f.ends_with('/')).collect();
             lines.push(Line::raw(""));
@@ -970,6 +1010,7 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                     }
                 }
                 lines.push(kv_line("packager", vec![Span::styled(s.pkg.packager.clone(), Style::new().fg(DIM))]));
+                built_with(&mut lines, data, &row.name, &s.repo, &s.pkg.version, width);
             }
             None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
         },
