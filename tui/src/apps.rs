@@ -45,7 +45,7 @@ fn flatpak_has(id: &str) -> bool {
     [PathBuf::from("/var/lib/flatpak/app"), home().join(".local/share/flatpak/app")].iter().any(|d| d.join(id).exists())
 }
 
-/// The installed apps, then the ones native has defaults for, by name.
+/// The installed apps, then the ones native has defaults for that Flatpak still has, by name.
 pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
     let installed = apps::list();
     let mut names = installed.clone();
@@ -65,6 +65,10 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                 let on = installed.contains(name);
                 s.spawn(move || {
                     let app = apps::load(name).ok()?;
+                    let flatpak = flatpak_has(&app.id);
+                    if !on && !flatpak {
+                        return None;
+                    }
                     let (version, packages, size, repo, distro) = if on {
                         let pkgs = native_core::db::Db::open(&apps::db_path(name)).and_then(|db| db.packages()).unwrap_or_default();
                         let main = pkgs.iter().find(|p| p.name == app.package);
@@ -76,7 +80,7 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                     };
                     let vendor = !cfg.is_upstream(&repo) && (app.vendor || app.package.ends_with("-bin"));
                     Some(Info {
-                        flatpak: flatpak_has(&app.id),
+                        flatpak,
                         changed: Path::new(apps::SETTINGS).join(format!("{name}.toml")).exists(),
                         name: name.clone(),
                         app,
