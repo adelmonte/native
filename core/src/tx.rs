@@ -390,6 +390,15 @@ fn script_dir(root: &Path, name: &str) -> PathBuf {
     in_root(root, Path::new("/var/lib/native/scripts")).join(name)
 }
 
+/// Keep a package's install script for its removal (`import-pacman` copies
+/// pacman's in), replacing any kept one.
+pub fn keep_install_script(root: &Path, name: &str, script: &str) -> Result<()> {
+    let dir = script_dir(root, name);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("install"), script)?;
+    Ok(())
+}
+
 /// The install script kept for an installed package.
 fn db_install_script(root: &Path, name: &str, _version: &str) -> Option<String> {
     std::fs::read_to_string(script_dir(root, name).join("install")).ok()

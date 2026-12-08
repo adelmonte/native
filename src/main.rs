@@ -30,6 +30,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Take over a system pacman installed: record its packages (files, config
+    /// hashes, install scripts) once; `update` then swaps each for the repo's build
+    #[command(name = "import-pacman")]
+    ImportPacman {
+        /// pacman's local database
+        #[arg(long, default_value = "/var/lib/pacman/local", value_name = "DIR")]
+        from: PathBuf,
+    },
     /// Install packages (and what they need) from the repos, or package files from disk
     Install {
         /// Packages, groups (every package in the group), or package files
@@ -125,6 +133,9 @@ enum Cmd {
         /// Only packages `prebuilt` in native.toml keeps as the distro's binaries
         #[arg(long)]
         prebuilt: bool,
+        /// Only packages imported from pacman that no repo build has replaced yet
+        #[arg(long)]
+        imported: bool,
         /// What `update` would change, as `name old new` (from the latest refresh, no root needed)
         #[arg(short, long)]
         upgradable: bool,
@@ -888,6 +899,27 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Cmd::ImportPacman { ref from } => {
+            if !running_as_root() && cli.root == Path::new("/") {
+                bail!("changing the system needs root");
+            }
+            let from = in_root(&cli.root, from);
+            if !from.is_dir() {
+                bail!("no pacman database at {}", from.display());
+            }
+            let _lock = tx::Lock::take_root(&cli.root)?;
+            let pkgs = native_core::pacman::read_local(&from)?;
+            let mut db = Db::open_rw(&cli.db)?;
+            let added = db.import(&pkgs.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>())?;
+            for (p, script) in &pkgs {
+                if let Some(s) = script {
+                    tx::keep_install_script(&cli.root, &p.name, s)?;
+                }
+            }
+            ui::ok(format!("{added} of {} packages imported from pacman", pkgs.len()));
+            out!("   `native update` now swaps each for its repo build; `native list --imported` shows what's left");
+            Ok(())
+        }
         Cmd::Missing { deps } => {
             let pkgs = Db::open(&cli.db)?.packages()?;
             let missing: Vec<&String> = deps.iter().filter(|d| !pkgs.iter().any(|p| native_core::pkginfo::parse_dep(d).satisfied_by(p))).collect();
@@ -899,7 +931,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, prebuilt, .. } => {
+        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, prebuilt, imported, .. } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let in_repos: std::collections::HashSet<String> = if foreign {
@@ -921,6 +953,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     && (!unnoted || note.is_none())
                     && (!foreign || !in_repos.contains(&p.name))
                     && cfg.as_ref().is_none_or(|c| c.is_prebuilt(&p.name))
+                    && (!imported || p.repo == native_core::pacman::IMPORTED)
             });
             Ok(())
         }

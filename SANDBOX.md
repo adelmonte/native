@@ -160,6 +160,7 @@ Other settings, beside `[allow]`:
 | `wrap` | put in front of whatever starts, launchers included: a helper that has to be up first, ending in `exec "$@"` (Steam's X server and private session bus) |
 | `no_flatpak_info` | no `/.flatpak-info`, for a program that acts differently when it finds one (Steam asks for Flatpak's own services) |
 | `vendor` | its package wraps the vendor's binary though its name doesn't end in `-bin`: shown as prebuilt |
+| `gpu_driver` | (global.toml) a host folder with a GPU driver's own libraries, bound at `/run/host/gpu` into apps allowed the GPU, ahead of the root's: for NVIDIA, whose libraries must match the host's kernel module, the way Flatpak's GL extension does it. `/dev/nvidia*` come along with `gpu` |
 | `[env]` | environment variables |
 
 ## native-tui: the Sandboxed tab (done)

@@ -121,6 +121,11 @@ pub struct App {
     pub with: Vec<String>,
     /// Which to take when several packages provide what it needs (jack: pipewire-jack).
     pub prefer: Vec<String>,
+    /// A host folder with a GPU driver's own libraries, for a driver whose
+    /// libraries must match the host's kernel module (NVIDIA): apps allowed the
+    /// GPU see it at /run/host/gpu, with lib/, lib32/, egl_vendor.d/,
+    /// egl_external_platform.d/, gbm/ and vulkan/icd.d/ inside. Set in global.toml.
+    pub gpu_driver: String,
     pub allow: Allow,
     pub env: BTreeMap<String, String>,
 }
@@ -775,6 +780,36 @@ fn bus_proxy(app: &App, e: &Env, dir: &Path, info: &Path, system: bool) -> Resul
 
 /// Start the app under bwrap and wait for it. `exec`: a program (and its
 /// arguments) to start instead of its default command; `args` go after.
+/// The GPU driver folder an app allowed the GPU gets, if one is set and there.
+fn gpu_driver(app: &App, global: &App) -> Option<PathBuf> {
+    if !app.allow.gpu {
+        return None;
+    }
+    let dir = if app.gpu_driver.is_empty() { &global.gpu_driver } else { &app.gpu_driver };
+    Some(PathBuf::from(dir)).filter(|d| !dir.is_empty() && d.is_dir())
+}
+
+/// Where the loaders look for the driver at /run/host/gpu, ahead of the root's own.
+fn gpu_driver_env(host: &Path, ld_library_path: Option<&str>) -> Vec<(&'static str, String)> {
+    let g = "/run/host/gpu";
+    let mut ld = format!("{g}/lib:{g}/lib32");
+    if let Some(old) = ld_library_path.filter(|p| !p.is_empty()) {
+        ld = format!("{ld}:{old}");
+    }
+    let mut v = vec![
+        ("LD_LIBRARY_PATH", ld),
+        ("__EGL_VENDOR_LIBRARY_DIRS", format!("{g}/egl_vendor.d:/usr/share/glvnd/egl_vendor.d")),
+        ("__EGL_EXTERNAL_PLATFORM_CONFIG_DIRS", format!("{g}/egl_external_platform.d:/usr/share/egl/egl_external_platform.d")),
+        ("GBM_BACKENDS_PATH", format!("{g}/gbm")),
+        ("VK_ADD_DRIVER_FILES", format!("{g}/vulkan/icd.d")),
+    ];
+    // An X program inside (through Xwayland) asks glvnd for the server's GLX vendor, which isn't this driver's.
+    if host.join("lib/libGLX_nvidia.so.0").exists() {
+        v.push(("__GLX_VENDOR_LIBRARY_NAME", "nvidia".into()));
+    }
+    v
+}
+
 pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) -> Result<i32> {
     let e = env()?;
     let r = root(&app.name);
@@ -847,6 +882,9 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
         c.args(["--dev", "/dev"]);
         if a.gpu {
             c.args(["--dev-bind-try", "/dev/dri", "/dev/dri"]);
+            for v in std::fs::read_dir("/dev").into_iter().flatten().flatten().map(|d| d.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("nvidia"))) {
+                c.arg("--dev-bind").arg(&v).arg(&v);
+            }
         }
         if a.camera {
             for v in std::fs::read_dir("/dev").into_iter().flatten().flatten().map(|d| d.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("video") || n.to_string_lossy().starts_with("media"))) {
@@ -975,6 +1013,12 @@ pub fn run(app: &App, global: &App, exec: Option<&[String]>, args: &[String]) ->
     if app.no_flatpak_info {
         vars.remove("FLATPAK_ID");
     }
+    if let Some(gpu) = gpu_driver(app, global) {
+        c.arg("--ro-bind").arg(&gpu).arg("/run/host/gpu");
+        for (k, v) in gpu_driver_env(&gpu, vars.get("LD_LIBRARY_PATH").map(String::as_str)) {
+            vars.insert(k.into(), v);
+        }
+    }
     for (k, v) in &vars {
         c.arg("--setenv").arg(k).arg(v);
     }
@@ -1066,6 +1110,25 @@ mod tests {
         std::fs::remove_file(&a).unwrap();
         std::fs::remove_file(&b).unwrap();
         assert_eq!(prune_store_in(&store).0, 1);
+    }
+
+    #[test]
+    fn the_gpu_driver_goes_to_apps_allowed_the_gpu_and_ahead_of_the_roots_libraries() {
+        let dir = std::env::temp_dir().join(format!("native-gpu-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib")).unwrap();
+        let global = App { gpu_driver: dir.display().to_string(), ..App::default() };
+        let mut app = App::default();
+        assert_eq!(gpu_driver(&app, &global), None);
+        app.allow.gpu = true;
+        assert_eq!(gpu_driver(&app, &global), Some(dir.clone()));
+        let env = gpu_driver_env(&dir, Some("/opt/app/lib"));
+        assert!(env.contains(&("LD_LIBRARY_PATH", "/run/host/gpu/lib:/run/host/gpu/lib32:/opt/app/lib".into())));
+        assert!(!env.iter().any(|(k, _)| *k == "__GLX_VENDOR_LIBRARY_NAME"));
+        std::fs::write(dir.join("lib/libGLX_nvidia.so.0"), "").unwrap();
+        assert!(gpu_driver_env(&dir, None).contains(&("__GLX_VENDOR_LIBRARY_NAME", "nvidia".into())));
+        let gone = App { gpu_driver: dir.join("missing").display().to_string(), ..App::default() };
+        assert_eq!(gpu_driver(&app, &gone), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
