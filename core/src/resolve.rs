@@ -86,10 +86,10 @@ pub fn relax(r: Relax) {
     let _ = RELAX.set(r);
 }
 
-static PREFER: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+static PREFER: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Names to choose when several packages provide a dependency and none is
-/// installed: an app's root takes the system's choices.
+/// installed, earlier names first: an app's root takes the system's choices.
 pub fn prefer(names: impl IntoIterator<Item = String>) {
     *PREFER.lock().unwrap() = names.into_iter().collect();
 }
@@ -155,7 +155,8 @@ impl<'a> Ctx<'a> {
         if let Some(sp) = found.iter().find(|sp| self.installed.contains_key(sp.pkg.name.as_str())) {
             return Ok(Some(sp));
         }
-        if let Some(sp) = found.iter().find(|sp| PREFER.lock().unwrap().contains(sp.pkg.name.as_str())) {
+        let rank = |sp: &&&SyncPkg| PREFER.lock().unwrap().iter().position(|n| *n == sp.pkg.name);
+        if let Some(sp) = found.iter().filter(|sp| rank(sp).is_some()).min_by_key(|sp| rank(sp)) {
             return Ok(Some(sp));
         }
         if let Some(first) = found.first().map(|f| f.repo.clone()) {

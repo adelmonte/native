@@ -430,7 +430,10 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     let mut argv: Vec<String> = vec![
         "/usr/bin/bash".into(),
         "-c".into(),
-        format!(r#"{}. "$1"; shift; f=$1; shift; if declare -F "$f" >/dev/null; then "$f" "$@"; fi"#, hooks::SYSTEMD_SHIMS),
+        // Like pacman, source the script with no positional parameters: some
+        // scripts end in `op=$1; shift; $op "$@"` (sgml-common, docbook-sgml),
+        // which would otherwise run the script's own path.
+        format!(r#"{}__native_s=$1; __native_f=$2; shift 2; __native_a=("$@"); set --; . "$__native_s"; if declare -F "$__native_f" >/dev/null; then "$__native_f" "${{__native_a[@]}}"; fi"#, hooks::SYSTEMD_SHIMS),
         "native".into(),
         format!("/{rel}"),
         func.into(),
