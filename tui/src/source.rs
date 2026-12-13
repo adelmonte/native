@@ -254,6 +254,9 @@ impl Source {
         if o["prereleases"] == Value::Bool(true) {
             facts.push(("takes pre-releases".into(), SNOW));
         }
+        if let Some(d) = o["update_days"].as_u64() {
+            facts.push((format!("updates at most every {d} days"), SNOW));
+        }
         for c in o["local_changes"].as_array().into_iter().flatten() {
             facts.push((change_words(&s(c)), PURPLE));
         }
