@@ -311,16 +311,24 @@ pub fn remove(installed: &[Package], targets: &[String], how: RemoveHow, protect
         }
         set.insert(&p.name);
     }
+    // Needs something only packages of `set` provide: with another
+    // installed provider (a second portal backend) it loses nothing.
+    let breaks = |u: &str, set: &BTreeSet<&str>| {
+        g.get(u).is_some_and(|p| p.depends.iter().any(|d| {
+            let by = g.resolve(d);
+            !by.is_empty() && by.iter().all(|q| set.contains(q))
+        }))
+    };
     if cascade {
         let mut more = true;
         while more {
-            let add: Vec<&str> = set.iter().flat_map(|n| g.needed_by(n)).filter(|n| !set.contains(n)).collect();
+            let add: Vec<&str> = set.iter().flat_map(|n| g.needed_by(n)).filter(|n| !set.contains(n) && breaks(n, &set)).collect();
             more = !add.is_empty();
             set.extend(add);
         }
     } else if !how.nodeps {
         for t in &set {
-            let users: Vec<&str> = g.needed_by(t).into_iter().filter(|u| !set.contains(u)).collect();
+            let users: Vec<&str> = g.needed_by(t).into_iter().filter(|u| !set.contains(u) && breaks(u, &set)).collect();
             if !users.is_empty() {
                 bail!("{t} is needed by {}; remove those too, or use --cascade", users.join(", "));
             }
@@ -748,6 +756,19 @@ mod tests {
         let plan = remove(&installed, &["shared".into()], RemoveHow { cascade: true, ..Default::default() }, &prot()).unwrap();
         assert_eq!(plan.remove.len(), 4);
         assert!(remove(&installed, &["glibc".into()], RemoveHow::default(), &prot()).is_err());
+    }
+
+    #[test]
+    fn remove_leaves_what_another_package_still_provides() {
+        let mut gtk = pkg("portal-gtk", "1-1", &[]);
+        gtk.provides = vec!["portal-impl".into()];
+        let mut plain = pkg("portal-plain", "1-1", &[]);
+        plain.provides = vec!["portal-impl".into()];
+        let installed = vec![pkg("niri", "1-1", &["portal-impl"]), gtk, plain];
+        let gone = |t: &[&str], how: RemoveHow| remove(&installed, &t.iter().map(|s| s.to_string()).collect::<Vec<_>>(), how, &[]).map(|p| p.remove.iter().map(|r| r.name.clone()).collect::<Vec<_>>());
+        assert_eq!(gone(&["portal-gtk"], RemoveHow::default()).unwrap(), ["portal-gtk"]);
+        assert_eq!(gone(&["portal-gtk"], RemoveHow { cascade: true, ..Default::default() }).unwrap(), ["portal-gtk"]);
+        assert!(gone(&["portal-gtk", "portal-plain"], RemoveHow::default()).unwrap_err().to_string().contains("needed by niri"));
     }
 
     #[test]
