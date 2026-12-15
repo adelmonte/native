@@ -41,6 +41,11 @@ changes as decisions are made.
   xwayland-satellite and Xwayland and starts them inside the sandbox (`wrap`
   in its settings): its windows are ordinary Wayland windows and nothing X11
   is installed on the system. Upscayl is dropped (Electron).
+- **Off the distro, app by app.** An app named in `apps_from_forge`
+  (native.toml) gets a root made of forge's packages alone: the app as the
+  vendor's binary or forge's build, its libraries forge's. Nothing of the
+  distro's is in such a root, so there is nothing to mix. Once every app is
+  listed the distro's repos go. What follows describes the apps not listed yet.
 - **Apps are prebuilt.** An app root takes the distro's binaries first, and
   forge's only for a name no distro repo has. Nothing is compiled for an app:
   a tuned build doesn't make it smaller, and mixing forge's libraries with

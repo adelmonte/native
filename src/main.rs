@@ -1344,11 +1344,11 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
             // needn't wait for the system's next update. A repo midway through
             // a rebuild can make them inconsistent: then the system's lists.
             let newest = fetch::newest(cfg, &cli.root).map(|(r, _)| r).or_else(|_| fetch::refresh(cfg, &cli.root));
-            let mut plan = match newest.and_then(|r| resolve::install(installed, &resolve::app_repo(cfg, &r), &wanted)) {
+            let mut plan = match newest.and_then(|r| resolve::install(installed, &resolve::app_repo(cfg, name, &r), &wanted)) {
                 Ok(p) => p,
                 Err(e) => {
                     let repo = fetch::cached(cfg, &cli.root)?;
-                    resolve::install(installed, &resolve::app_repo(cfg, &repo), &wanted).map_err(|_| e)?
+                    resolve::install(installed, &resolve::app_repo(cfg, name, &repo), &wanted).map_err(|_| e)?
                 }
             };
             plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
@@ -1446,7 +1446,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     let cfg = Config::load_in(&cli.root, &cli.config)?;
-    let repo = resolve::app_repo(&cfg, &fetch::cached(&cfg, &cli.root)?);
+    let lists = fetch::cached(&cfg, &cli.root)?;
     let prefer = |app: &apps::App| resolve::prefer(host.iter().chain(&global.prefer).chain(&app.prefer).cloned());
     // A look at every app first: apps taking the same packages share a line.
     let mut current = vec![];
@@ -1456,7 +1456,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         prefer(&app);
         let db = Db::open(&apps::db_path(name))?;
         let hold: Vec<String> = db.holds()?.into_keys().collect();
-        let plan = resolve::update(&db.packages()?, &repo, &hold)?;
+        let plan = resolve::update(&db.packages()?, &resolve::app_repo(&cfg, name, &lists), &hold)?;
         let ahead = plan.notes.iter().filter(|n| n.contains("(`update --downgrade` reverts)")).count();
         if plan.is_empty() {
             if ahead > 0 {
@@ -1502,7 +1502,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             }
             let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
                 let repo = fetch::cached(cfg, &cli.root)?;
-                let repo = resolve::app_repo(cfg, &repo);
+                let repo = resolve::app_repo(cfg, name, &repo);
                 let hold: Vec<String> = db.holds()?.into_keys().collect();
                 let mut plan = resolve::update(installed, &repo, &hold)?;
                 plan.notes.retain(|n| !n.contains("(`update --downgrade` reverts)"));

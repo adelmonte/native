@@ -550,7 +550,16 @@ pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[S
 /// are built against each other, and forge only for what neither has. Mixing
 /// forge's own libraries with the distro's programs breaks when their
 /// versions part (forge's icu ahead of what the distro's Qt links).
-pub fn app_repo(cfg: &crate::config::Config, repo: &[SyncPkg]) -> Vec<SyncPkg> {
+/// An app in `apps_from_forge` gets forge's lists alone: a root with nothing
+/// of the distro's in it has nothing to mix.
+pub fn app_repo(cfg: &crate::config::Config, app: &str, repo: &[SyncPkg]) -> Vec<SyncPkg> {
+    if cfg.app_from_forge(app) {
+        let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo) && !cfg.is_apps(&sp.repo)).cloned().collect();
+        for sp in &mut v {
+            sp.pkg.replaces.clear();
+        }
+        return v;
+    }
     let rank = |sp: &SyncPkg| if cfg.is_apps(&sp.repo) { 0 } else if cfg.is_upstream(&sp.repo) { 1 } else { 2 };
     let covered: std::collections::HashSet<&str> = repo.iter().filter(|sp| rank(sp) < 2).map(|sp| sp.pkg.name.as_str()).collect();
     let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| rank(sp) < 2 || !covered.contains(sp.pkg.name.as_str())).cloned().collect();
@@ -571,9 +580,20 @@ mod app_repo_tests {
         let cfg: crate::config::Config = toml::from_str("[[repos]]\nname = \"forge\"\nserver = \"x\"\n[[repos]]\nname = \"sandboxed\"\nserver = \"y\"\napps = true\n[[upstream]]\nname = \"world\"\nmirrorlist = \"/m\"\n").unwrap();
         let sp = |repo: &str, name: &str| SyncPkg { repo: repo.into(), filename: String::new(), csize: 0, sha256: String::new(), pkg: Package { name: name.into(), version: "1".into(), ..Default::default() } };
         let list = vec![sp("forge", "icu"), sp("forge", "zoom"), sp("sandboxed", "inkscape"), sp("world", "icu"), sp("world", "inkscape")];
-        let got: Vec<(String, String)> = app_repo(&cfg, &list).into_iter().map(|s| (s.repo, s.pkg.name)).collect();
+        let got: Vec<(String, String)> = app_repo(&cfg, "app", &list).into_iter().map(|s| (s.repo, s.pkg.name)).collect();
         let want: Vec<(String, String)> = [("sandboxed", "inkscape"), ("world", "icu"), ("world", "inkscape"), ("forge", "zoom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn an_app_from_forge_gets_forges_lists_alone() {
+        let cfg: crate::config::Config =
+            toml::from_str("apps_from_forge = [\"zoom\"]\n[[repos]]\nname = \"forge\"\nserver = \"x\"\n[[upstream]]\nname = \"world\"\nmirrorlist = \"/m\"\n").unwrap();
+        let sp = |repo: &str, name: &str| SyncPkg { repo: repo.into(), filename: String::new(), csize: 0, sha256: String::new(), pkg: Package { name: name.into(), version: "1".into(), ..Default::default() } };
+        let list = vec![sp("forge", "icu"), sp("forge", "zoom"), sp("world", "icu"), sp("world", "gtk3")];
+        let names = |app: &str| app_repo(&cfg, app, &list).into_iter().map(|s| format!("{}/{}", s.repo, s.pkg.name)).collect::<Vec<_>>();
+        assert_eq!(names("zoom"), ["forge/icu", "forge/zoom"]);
+        assert_eq!(names("blender"), ["world/icu", "world/gtk3", "forge/zoom"]);
     }
 }
 

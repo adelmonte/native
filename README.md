@@ -81,6 +81,7 @@ skip = []            # paths never written (NoExtract)
 keep = []            # paths never replaced once present (NoUpgrade)
 downloads = 8
 prefer = []          # taken when several packages provide a dependency
+apps_from_forge = [] # sandboxed apps whose roots take forge's builds only ("*": all)
 
 services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 

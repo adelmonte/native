@@ -143,6 +143,10 @@ pub struct Config {
     /// upstream repo's copy wins over forge's, and forge is never told you
     /// have them, so it doesn't adopt or build them.
     pub prebuilt: Vec<String>,
+    /// Sandboxed apps (patterns, as in `skip`; `"*"` is all of them) whose
+    /// roots install from forge alone, nothing from the distro's repos. One
+    /// already sandboxed changes over when its root is made again.
+    pub apps_from_forge: Vec<String>,
     /// Packages native acts as if no repo has (patterns, as in `skip`): never
     /// installed, on the system or in an app's root, even as a dependency.
     pub never: Vec<String>,
@@ -187,6 +191,7 @@ impl Default for Config {
             skip: vec![],
             keep: vec![],
             prebuilt: vec![],
+            apps_from_forge: vec![],
             never: vec![],
             stand_in: BTreeMap::new(),
             services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),
@@ -217,6 +222,11 @@ impl Config {
             return false;
         }
         o.0.iter().any(|n| n == name) || (!self.prebuilt.is_empty() && crate::hooks::patterns_match(&self.prebuilt, name))
+    }
+
+    /// Does this sandboxed app's root take forge's builds only?
+    pub fn app_from_forge(&self, app: &str) -> bool {
+        !self.apps_from_forge.is_empty() && crate::hooks::patterns_match(&self.apps_from_forge, app)
     }
 
     pub fn is_never(&self, name: &str) -> bool {
