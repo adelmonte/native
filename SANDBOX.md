@@ -41,18 +41,20 @@ changes as decisions are made.
   xwayland-satellite and Xwayland and starts them inside the sandbox (`wrap`
   in its settings): its windows are ordinary Wayland windows and nothing X11
   is installed on the system. Upscayl is dropped (Electron).
-- **Off the distro, app by app.** An app named in `apps_from_forge`
-  (native.toml) gets a root made of forge's packages alone: the app as the
-  vendor's binary or forge's build, its libraries forge's. Nothing of the
-  distro's is in such a root, so there is nothing to mix. Once every app is
-  listed the distro's repos go. What follows describes the apps not listed yet.
-- **Apps are prebuilt.** An app root takes the distro's binaries first, and
-  forge's only for a name no distro repo has. Nothing is compiled for an app:
-  a tuned build doesn't make it smaller, and mixing forge's libraries with
-  the distro's programs broke Anki and OBS (icu). What no distro repo has
-  comes as the vendor's own binary: a `-bin` PKGBUILD in forge's tree that
-  packages it without compiling (Blender, xemu, Ladybird, Audacity 4, Zoom).
-  forge never adds an app's dependencies to its tree.
+- **Every root is forge's packages alone.** `apps_from_forge = ["*"]`
+  (native.toml): the app is the vendor's own binary packaged by a PKGBUILD in
+  forge's tree (Blender, xemu, Ladybird, Audacity 4, Zoom, Inkscape, Steam) or
+  forge's build (OBS, Dolphin), and its libraries are forge's. No distro repo
+  is configured any more. A root made before an app was listed is made again
+  to change over (`native unsandbox --delete`, then `native sandbox`); its
+  data stays. What a root needs that no system has (an app's `with`) is kept
+  in forge's repo with `forge set <pkg> keep on`.
+- **Steam is 64-bit only.** Its client runs in Valve's own runtime; nothing
+  32-bit is installed, so 32-bit games don't start. A new install can't start
+  on its own (Valve's bootstrap is 32-bit): copy the client's program files
+  from a machine that has them.
+- **Dolphin needs X11 too**, the same way as Steam, plus Qt's X11 plugin
+  (`qt6-xcb`), a package only its root installs.
 - **A root is the package's whole dependency closure**, so the package
   decides its size: the distro's blender made a 4.8 GiB root (compilers,
   Intel oneAPI), blender.org's binary a 2.1 GiB one. Roots leave out headers,
