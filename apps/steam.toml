@@ -6,8 +6,9 @@ no_flatpak_info = true
 # (a private one, started here): xwayland-satellite gives it an X server of its own
 # inside the sandbox, each window a normal Wayland window. Nothing X11 is on the system.
 wrap = ["sh", "-c", "xwayland-satellite :1 & i=0; while [ ! -S /tmp/.X11-unix/X1 ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; DISPLAY=:1 exec dbus-run-session -- \"$@\"", "sh"]
-# The X server, and the 32-bit GPU and sound drivers Steam and older games load.
-with = ["xwayland-satellite", "xorg-xwayland", "lib32-mesa", "lib32-vulkan-intel", "lib32-libpulse", "ttf-liberation", "pciutils"]
+# The X server, and the GPU and sound drivers Steam's own runtime borrows. The client is
+# 64-bit; nothing 32-bit is installed, so 32-bit games don't run.
+with = ["xwayland-satellite", "xorg-xwayland", "mesa", "vulkan-intel", "libpulse", "ttf-liberation", "pciutils"]
 
 [allow]
 wayland = true
