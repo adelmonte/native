@@ -223,9 +223,7 @@ pub fn update_with(installed: &[Package], repo: &[SyncPkg], hold: &[String], dow
             std::cmp::Ordering::Greater => Why::Upgrade,
             // forge rebuilt it at the same version: take the new build.
             std::cmp::Ordering::Equal if sp.pkg.build_date != 0 && sp.pkg.build_date != p.build_date => Why::Rebuild,
-            // Imported from pacman: the repo's build takes over, whatever its version.
-            std::cmp::Ordering::Less if downgrade || p.repo == crate::pacman::IMPORTED => Why::Upgrade,
-            std::cmp::Ordering::Equal if p.repo == crate::pacman::IMPORTED => Why::Rebuild,
+            std::cmp::Ordering::Less if downgrade => Why::Upgrade,
             std::cmp::Ordering::Less => {
                 plan.notes.push(format!("{}: installed {} > {} {} (`update --downgrade` reverts)", p.name, p.version, sp.repo, sp.pkg.version));
                 continue;
@@ -655,18 +653,6 @@ mod tests {
         let mut local = sp(pkg("zstd", "1.5.7-3", &[]));
         local.repo = "local".into();
         assert_eq!(install(&installed, &[local], &["zstd".into()]).unwrap().install.len(), 1);
-    }
-
-    #[test]
-    fn update_swaps_imported_packages_for_the_repos_builds() {
-        let mut older = pkg("a", "2-1", &[]);
-        older.repo = crate::pacman::IMPORTED.into();
-        let mut same = pkg("b", "1-1", &[]);
-        same.repo = crate::pacman::IMPORTED.into();
-        let plain = pkg("c", "2-1", &[]);
-        let repo = vec![sp(pkg("a", "1-1", &[])), sp(pkg("b", "1-1", &[])), sp(pkg("c", "1-1", &[]))];
-        let plan = update(&[older, same, plain], &repo, &[]).unwrap();
-        assert_eq!(names(&plan), ["a", "b"], "imported ones move to the repo's build; others never go back without --downgrade");
     }
 
     #[test]

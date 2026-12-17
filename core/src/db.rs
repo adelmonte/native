@@ -285,28 +285,6 @@ impl Db {
         Ok(())
     }
 
-    /// Take over packages another package manager installed (`import-pacman`):
-    /// each one not recorded yet, dated when it was installed. Returns how
-    /// many were added.
-    pub fn import(&mut self, pkgs: &[Package]) -> Result<usize> {
-        let tx = self.conn.transaction()?;
-        let mut added = 0;
-        for p in pkgs {
-            let known: bool = tx.query_row("SELECT count(*) > 0 FROM packages WHERE name = ?1", [&p.name], |r| r.get(0))?;
-            if known {
-                continue;
-            }
-            insert_package(&tx, p)?;
-            tx.execute(
-                "INSERT INTO history (time, action, package, old_version, new_version, source, explicit) VALUES (?1, 'imported', ?2, NULL, ?3, 'pacman', ?4)",
-                params![if p.install_date > 0 { p.install_date } else { now() }, p.name, p.version, p.explicit],
-            )?;
-            added += 1;
-        }
-        tx.commit()?;
-        Ok(added)
-    }
-
     /// Change why a package is installed, and say so in the history.
     pub fn set_explicit(&mut self, name: &str, explicit: bool) -> Result<()> {
         let tx = self.conn.transaction()?;

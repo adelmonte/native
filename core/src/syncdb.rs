@@ -1,6 +1,6 @@
 //! Repo databases: what a repo offers (name.db, a gzipped tar of `desc` files).
 
-use crate::pacman::parse_desc;
+use crate::desc::parse_desc;
 use crate::pkginfo::Package;
 use anyhow::{Context, Result};
 use std::io::Read;
@@ -213,7 +213,7 @@ pub fn from_desc(repo: &str, text: &str) -> SyncPkg {
     pkg.explicit = false;
     pkg.repo = repo.to_string();
     let (mut filename, mut csize, mut sha256, mut isize) = ("", 0, "", 0);
-    crate::pacman::desc_lines(text, |k, v, first| match k {
+    crate::desc::desc_lines(text, |k, v, first| match k {
         "FILENAME" if first => filename = v,
         "CSIZE" if first => csize = v.parse().unwrap_or(0),
         "SHA256SUM" if first => sha256 = v,
