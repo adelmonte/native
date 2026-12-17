@@ -1233,6 +1233,9 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
             overwrite: args.overwrite.iter().map(|g| g.trim_start_matches('/').to_string()).collect(),
             store: app.map(|_| apps::store()),
         })?;
+    for c in &out.merged_configs {
+        ui::ok(format!("{c}: the new default's changes are in your copy; yours before is {c}.bak"));
+    }
     for c in &out.kept_configs {
         ui::warn(format!("kept your {c}; the new default is /{}{c}  {}", tx::DEFAULTS, ui::d("(native diff)")));
     }

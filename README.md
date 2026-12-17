@@ -79,6 +79,7 @@ protect = ["glibc", "bash", "native", "init-sv"]  # never removed without --forc
 hold = []            # never upgraded
 skip = []            # paths never written (NoExtract)
 keep = []            # paths never replaced once present (NoUpgrade)
+merge_configs = true # a config you and its package both changed: merge when no lines collide
 downloads = 8
 prefer = []          # taken when several packages provide a dependency
 apps_from_forge = [] # sandboxed apps whose roots take forge's builds only ("*": all)

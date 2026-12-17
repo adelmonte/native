@@ -43,6 +43,8 @@ pub struct Options {
 pub struct Outcome {
     /// Config files you changed whose package default changed too.
     pub kept_configs: Vec<String>,
+    /// Config files you changed that took their package's changes too.
+    pub merged_configs: Vec<String>,
     /// Config files of removed packages that you'd changed, kept as .saved.
     pub saved_configs: Vec<String>,
 }
@@ -678,6 +680,8 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 // Config and keep files: the package's version goes to the
                 // defaults, and the live copy is decided from there.
                 let target = if is_config || is_kept { def.clone() } else { root.join(rel) };
+                // The default as it was, for merging its changes into your copy.
+                let old_default = if is_config && cfg.merge_configs { std::fs::read(&def).ok() } else { None };
                 if h.entry_type() == tar::EntryType::Link {
                     let to = e.link_name()?.context("hard link without target")?.to_string_lossy().to_string();
                     safe(&to)?;
@@ -707,7 +711,7 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 if is_config {
                     extra_files.push(def_rel);
                     let hash = md5_file(&def)?;
-                    place_config(root, rel, &def, &hash, old, removed_backups, outcome)?;
+                    place_config(root, rel, &def, &hash, old, removed_backups, old_default.as_deref(), outcome)?;
                     new_backup.push((rel.to_string(), hash));
                 } else if is_kept {
                     extra_files.push(def_rel);
@@ -865,7 +869,7 @@ fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, 
 }
 
 /// Put a config file's default in place under /etc unless you've changed yours.
-fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Option<&Package>, removed_backups: &HashMap<String, String>, outcome: &mut Outcome) -> Result<()> {
+fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Option<&Package>, removed_backups: &HashMap<String, String>, old_content: Option<&[u8]>, outcome: &mut Outcome) -> Result<()> {
     let dest = root.join(rel);
     if dest.symlink_metadata().is_err() {
         return copy_file(default, &dest);
@@ -882,11 +886,36 @@ fn place_config(root: &Path, rel: &str, default: &Path, new_hash: &str, old: Opt
         // You never changed it: take the new default.
         return copy_file(default, &dest);
     }
-    // Yours stays. Worth a mention only if the package's default moved on.
-    if old_default != Some(new_hash) {
-        outcome.kept_configs.push(format!("/{rel}"));
+    if old_default == Some(new_hash) {
+        return Ok(());
     }
+    // Both changed: the package's changes go into yours when they don't collide.
+    if let Some(merged) = old_content.filter(|c| old_default == Some(md5_hex(c).as_str())).and_then(|c| merge3(&dest, c, default)) {
+        let mut bak = dest.clone().into_os_string();
+        bak.push(".bak");
+        copy_file(&dest, Path::new(&bak))?;
+        std::fs::write(&dest, merged).with_context(|| format!("writing /{rel}"))?;
+        outcome.merged_configs.push(format!("/{rel}"));
+        return Ok(());
+    }
+    // Yours stays.
+    outcome.kept_configs.push(format!("/{rel}"));
     Ok(())
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    Md5::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `mine` with the changes from `old` to `new` put in (diff3); None when they
+/// touch the same lines, a file isn't text, or diff3 isn't there.
+fn merge3(mine: &Path, old: &[u8], new: &Path) -> Option<Vec<u8>> {
+    let base = tmp_name(new);
+    std::fs::write(&base, old).ok()?;
+    let out = std::process::Command::new("diff3").arg("-m").arg(mine).arg(&base).arg(new).stderr(std::process::Stdio::null()).output();
+    let _ = std::fs::remove_file(&base);
+    let out = out.ok()?;
+    out.status.success().then_some(out.stdout)
 }
 
 /// A config file that removing with `purge` deletes.
@@ -1069,6 +1098,7 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("usr/share/defaults/etc/hello.conf")).unwrap(), b"greeting=hello\n");
         assert_eq!(std::fs::read(e.root.join("etc/other.conf")).unwrap(), b"a=2\n", "unchanged config follows the package");
         assert_eq!(out.kept_configs, ["/etc/hello.conf"]);
+        assert!(out.merged_configs.is_empty(), "the same line changed on both sides: no merge");
         assert!(!e.root.join("usr/share/hello").exists(), "files dropped by the new version are gone");
 
         let installed = e.db.packages().unwrap();
@@ -1154,6 +1184,28 @@ mod tests {
         commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { db_only: true, ..Default::default() }).unwrap();
         assert!(!e.root.join("usr/bin/tool").exists());
         assert_eq!(e.db.packages().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_changed_config_takes_the_new_defaults_changes() {
+        let mut e = env("merge");
+        let files = |conf: &'static [u8]| vec![("etc/", None), ("etc/m.conf", Some(conf))];
+        let v1 = make_pkg(&e.dir, "pkgname = m\npkgver = 1-1\nbackup = etc/m.conf\n", None, &files(b"a=1\nb=1\nc=1\nd=1\ne=1\n"));
+        let plan = resolve::install(&[], &[sp(&v1)], &["m".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        std::fs::write(e.root.join("etc/m.conf"), b"a=mine\nb=1\nc=1\nd=1\ne=1\n").unwrap();
+        let v2 = make_pkg(&e.dir, "pkgname = m\npkgver = 2-1\nbackup = etc/m.conf\n", None, &files(b"a=1\nb=1\nc=1\nd=1\ne=2\n"));
+        let plan = resolve::update(&e.db.packages().unwrap(), &[sp(&v2)], &[]).unwrap();
+        let out = apply(&mut e, &plan, &[&v2]);
+        if std::process::Command::new("diff3").arg("--version").output().is_err() {
+            assert_eq!(out.kept_configs, ["/etc/m.conf"]);
+            return;
+        }
+        assert_eq!(out.merged_configs, ["/etc/m.conf"]);
+        assert!(out.kept_configs.is_empty());
+        assert_eq!(std::fs::read(e.root.join("etc/m.conf")).unwrap(), b"a=mine\nb=1\nc=1\nd=1\ne=2\n");
+        assert_eq!(std::fs::read(e.root.join("etc/m.conf.bak")).unwrap(), b"a=mine\nb=1\nc=1\nd=1\ne=1\n");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

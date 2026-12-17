@@ -139,6 +139,10 @@ pub struct Config {
     /// Paths that stay yours once they exist: never replaced by an upgrade.
     /// The package's version goes to /usr/share/defaults.
     pub keep: Vec<String>,
+    /// A config file both you and its package changed: put the package's
+    /// changes into yours when they don't touch the same lines (yours before
+    /// that stays as <file>.bak). Off, or on a conflict, yours stays as it is.
+    pub merge_configs: bool,
     /// Packages that stay the distro's binaries (patterns, as in `skip`): an
     /// upstream repo's copy wins over forge's, and forge is never told you
     /// have them, so it doesn't adopt or build them.
@@ -190,6 +194,7 @@ impl Default for Config {
             protect: ["glibc", "bash", "native", "init-sv"].map(String::from).to_vec(),
             skip: vec![],
             keep: vec![],
+            merge_configs: true,
             prebuilt: vec![],
             apps_from_forge: vec![],
             never: vec![],
