@@ -113,7 +113,7 @@ fn run() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Info { path, arch } => {
             let file = if path.is_dir() { path.join("PKGBUILD") } else { path };
-            let b = buildfile::read(&file, &arch)?;
+            let b = buildfile::read(&file, &arch, true)?;
             println!("pkgbase = {}", b.base);
             for (k, v) in &b.fields {
                 println!("\t{k} = {v}");
@@ -128,7 +128,7 @@ fn run() -> Result<()> {
         }
         Cmd::Fetch { path, sources, offline, arch } => {
             let file = if path.is_dir() { path.join("PKGBUILD") } else { path };
-            let b = buildfile::read(&file, &arch)?;
+            let b = buildfile::read(&file, &arch, true)?;
             let dir = file.canonicalize()?.parent().unwrap().to_path_buf();
             let cache = sources.unwrap_or_else(|| dir.clone());
             let place = source::Place { dir: &dir, cache: &cache };
@@ -141,7 +141,7 @@ fn run() -> Result<()> {
         }
         Cmd::Build { path, sources, work, config, offline, no_check, no_sandbox, list, out, only, as_root, arch } => {
             let file = if path.is_dir() { path.join("PKGBUILD") } else { path }.canonicalize()?;
-            let b = buildfile::read(&file, &arch)?;
+            let b = buildfile::read(&file, &arch, !no_sandbox)?;
             let dir = file.parent().unwrap().to_path_buf();
             let cache = sources.unwrap_or_else(|| dir.clone());
             let place = source::Place { dir: &dir, cache: &cache };

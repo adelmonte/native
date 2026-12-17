@@ -29,13 +29,21 @@ impl BuildFile {
 
 /// Read `file`. Its top level runs as bash, so it runs where it can change
 /// nothing: the system read-only, no network, an empty /tmp.
-pub fn read(file: &Path, arch: &str) -> Result<BuildFile> {
+pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {
     let file = file.canonicalize().with_context(|| format!("no build file at {}", file.display()))?;
     let dir = file.parent().context("a build file is in a directory")?;
-    let out = Command::new("bwrap")
-        .args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--unshare-all", "--die-with-parent", "--chdir"])
-        .arg(dir)
-        .args(["bash", "-c", READ, "read"])
+    // No sandbox of its own where the caller already confines the build.
+    let mut c = if sandbox {
+        let mut c = Command::new("bwrap");
+        c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--unshare-all", "--die-with-parent", "--chdir"]).arg(dir).arg("bash");
+        c
+    } else {
+        let mut c = Command::new("bash");
+        c.current_dir(dir);
+        c
+    };
+    let out = c
+        .args(["-c", READ, "read"])
         .arg(&file)
         .env_clear()
         .env("PATH", "/usr/bin")
@@ -46,7 +54,7 @@ pub fn read(file: &Path, arch: &str) -> Result<BuildFile> {
         .env("srcdir", dir.join("src"))
         .env("pkgdir", dir.join("pkg"))
         .output()
-        .context("running bwrap")?;
+        .context("running bash")?;
     if !out.status.success() {
         bail!("{} can't be read: {}", file.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
