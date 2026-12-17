@@ -179,6 +179,12 @@ pub fn verify(b: &BuildFile, arch: &str, place: &Place) -> Result<()> {
     let all = sources(b, arch)?;
     let keys: Vec<String> = b.fields.iter().filter(|(k, _)| k == "validpgpkeys").map(|(_, v)| v.to_uppercase()).collect();
     let mut bad = vec![];
+    // Keys kept beside the build file (keys/pgp/*.asc) are the ones to check with.
+    if let Ok(dir) = std::fs::read_dir(place.dir.join("keys/pgp")) {
+        for file in dir.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "asc")) {
+            let _ = Command::new("gpg").args(["--quiet", "--batch", "--import"]).arg(&file).stderr(Stdio::null()).status();
+        }
+    }
     if !all.is_empty() && all.iter().all(|(_, sums)| sums.is_empty()) {
         bail!("the build file has no checksums for its sources");
     }
