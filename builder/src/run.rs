@@ -44,7 +44,11 @@ impl Build<'_> {
     /// files linked into src/, archives unpacked there, git sources checked
     /// out at what the build file names.
     pub fn lay_out(&self, place: &Place) -> Result<()> {
-        self.as_root(&["rm", "-rf", "--"], &[self.work.join("pkg")])?;
+        // What an earlier build packed belongs to ids of the private range: only root over it removes that.
+        let old = self.work.join("pkg");
+        if old.symlink_metadata().is_ok() && std::fs::remove_dir_all(&old).is_err() {
+            self.as_root(&["rm", "-rf", "--"], &[old])?;
+        }
         let _ = std::fs::remove_dir_all(self.src());
         let _ = std::fs::remove_dir_all(self.work.join("meta"));
         for d in [self.src(), self.work.join("pkg"), self.work.join("home"), self.work.join("meta")] {
