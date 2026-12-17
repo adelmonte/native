@@ -10,12 +10,11 @@ use crate::ui::{self, BLUE, DIM, FROST, GREEN, ORANGE, PURPLE, RED, SNOW, TEAL, 
 use native_core::out;
 use std::collections::{BTreeMap, HashMap};
 
-pub fn repo_tag(repo: &str, upstream: bool) -> String {
+pub fn repo_tag(repo: &str) -> String {
     match repo {
         "" => d("unknown"),
         "forge" => c(FROST, repo),
         "local" => c(PURPLE, repo),
-        _ if upstream => c(YELLOW, repo),
         _ => c(BLUE, repo),
     }
 }
@@ -65,7 +64,7 @@ pub fn list(pkgs: &[Package], notes: &BTreeMap<String, String>, keep: impl Fn(&P
     for p in &shown {
         let mark = if p.explicit { cb(FROST, "●") } else { d("○") };
         let note = notes.get(&p.name).map(|n| c(GREEN, format!("  {n}"))).unwrap_or_default();
-        out!("{mark} {} {} {}{note}", pad(&b(&p.name), nw), pad(&d(&p.version), vw), repo_tag(&p.repo, false));
+        out!("{mark} {} {} {}{note}", pad(&b(&p.name), nw), pad(&d(&p.version), vw), repo_tag(&p.repo));
     }
     let explicit = shown.iter().filter(|p| p.explicit).count();
     out!("");
@@ -73,7 +72,7 @@ pub fn list(pkgs: &[Package], notes: &BTreeMap<String, String>, keep: impl Fn(&P
 }
 
 pub fn info(p: &Package, g: &Graph, note: Option<String>) {
-    out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&p.repo, false));
+    out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&p.repo));
     if !p.description.is_empty() {
         out!("{}", c(SNOW, &p.description));
     }
@@ -100,9 +99,9 @@ pub fn info(p: &Package, g: &Graph, note: Option<String>) {
 }
 
 /// A package the repos have that isn't installed.
-pub fn repo_info(sp: &SyncPkg, g: &Graph, upstream: bool) {
+pub fn repo_info(sp: &SyncPkg, g: &Graph) {
     let p = &sp.pkg;
-    out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&sp.repo, upstream));
+    out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&sp.repo));
     if !p.description.is_empty() {
         out!("{}", c(SNOW, &p.description));
     }
@@ -115,9 +114,6 @@ pub fn repo_info(sp: &SyncPkg, g: &Graph, upstream: bool) {
     };
     let list = |items: Vec<String>| wrapped(&items, k);
     row("installed", c(YELLOW, "no"));
-    if upstream {
-        row("source", format!("{} {}", c(YELLOW, "upstream"), d("(forge adopts it once installed)")));
-    }
     row("download", ui::human(sp.csize));
     row("size", ui::human(p.size.max(0) as u64));
     row("url", c(BLUE, &p.url));
@@ -206,7 +202,7 @@ fn versions(h: &HistoryRow, color: bool) -> String {
     }
 }
 
-pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: impl Fn(&str) -> bool) {
+pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>) {
     for sp in hits {
         let mark = match installed.get(&sp.pkg.name) {
             Some(v) if v == &sp.pkg.version => cb(GREEN, " ✓ installed"),
@@ -214,7 +210,7 @@ pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: 
             None => String::new(),
         };
         if ui::on() {
-            out!("{}{}{} {}{mark}", repo_tag(&sp.repo, upstream(&sp.repo)), d("/"), b(&sp.pkg.name), c(GREEN, &sp.pkg.version));
+            out!("{}{}{} {}{mark}", repo_tag(&sp.repo), d("/"), b(&sp.pkg.name), c(GREEN, &sp.pkg.version));
             out!("    {}", d(&sp.pkg.description));
         } else {
             out!("{}/{} {}{}\n    {}", sp.repo, sp.pkg.name, sp.pkg.version, if mark.is_empty() { "" } else { " [installed]" }, sp.pkg.description);
@@ -227,7 +223,7 @@ pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: 
 }
 
 /// One line each: name, version, repo, installed mark, description.
-pub fn search_lines(hits: &[&SyncPkg], installed: &HashMap<String, String>, upstream: impl Fn(&str) -> bool) {
+pub fn search_lines(hits: &[&SyncPkg], installed: &HashMap<String, String>) {
     let nw = hits.iter().map(|sp| sp.pkg.name.len()).max().unwrap_or(0).min(36);
     let vw = hits.iter().map(|sp| sp.pkg.version.len()).max().unwrap_or(0).min(20);
     let rw = hits.iter().map(|sp| sp.repo.len()).max().unwrap_or(0);
@@ -237,7 +233,7 @@ pub fn search_lines(hits: &[&SyncPkg], installed: &HashMap<String, String>, upst
             "{} {} {} {} {}",
             pad(&b(&sp.pkg.name), nw),
             pad(&d(&sp.pkg.version), vw),
-            pad(&repo_tag(&sp.repo, upstream(&sp.repo)), rw),
+            pad(&repo_tag(&sp.repo), rw),
             mark,
             d(&sp.pkg.description)
         );
@@ -245,14 +241,14 @@ pub fn search_lines(hits: &[&SyncPkg], installed: &HashMap<String, String>, upst
 }
 
 /// The plan, grouped: what's removed, upgraded, installed, rebuilt.
-pub fn plan(plan: &Plan, to_download: u64, upstream: impl Fn(&str) -> bool) {
+pub fn plan(plan: &Plan, to_download: u64) {
     let mut groups: BTreeMap<u8, (&str, Vec<[String; 4]>)> = BTreeMap::new();
     for r in &plan.remove {
         groups.entry(0).or_insert(("Remove", vec![])).1.push([c(RED, &r.name), d(&r.version), String::new(), d(r.why.to_string())]);
     }
     for i in &plan.install {
         let p = &i.sp.pkg;
-        let src = if i.sp.repo == "forge" { String::new() } else { format!("  {}", repo_tag(&i.sp.repo, upstream(&i.sp.repo))) };
+        let src = if i.sp.repo == "forge" { String::new() } else { format!("  {}", repo_tag(&i.sp.repo)) };
         let row = match (&i.old, &i.why) {
             (_, Why::Rebuild) => (3, "Rebuild", [b(&p.name), d(&p.version), String::new(), format!("{}{src}", d("same version, new build"))]),
             (Some(o), _) if o != &p.version && crate::version::vercmp(&p.version, o).is_lt() => {

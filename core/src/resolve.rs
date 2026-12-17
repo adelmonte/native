@@ -71,7 +71,7 @@ impl Plan {
     }
 }
 
-/// pacman's escape hatches for dependencies, set once by the command before
+/// Escape hatches for dependencies, set once by the command before
 /// planning: `nodeps` 1 ignores version limits (-d), 2 ignores dependencies
 /// altogether (-dd); `assume` are packages taken as installed (--assume-installed).
 #[derive(Debug, Default)]
@@ -209,7 +209,7 @@ pub fn update(installed: &[Package], repo: &[SyncPkg], hold: &[String]) -> Resul
     update_with(installed, repo, hold, false)
 }
 
-/// `update`; with `downgrade`, also go back to a repo's older version (pacman -Suu),
+/// `update`; with `downgrade`, also go back to a repo's older version,
 /// as when forge rolls a package back. Without it, those are only reported.
 pub fn update_with(installed: &[Package], repo: &[SyncPkg], hold: &[String], downgrade: bool) -> Result<Plan> {
     let ctx = Ctx::new(installed, repo);
@@ -241,7 +241,7 @@ pub fn update_with(installed: &[Package], repo: &[SyncPkg], hold: &[String], dow
             .replaces
             .iter()
             .flat_map(|r| {
-                // By name only, as in pacman: replacing whatever merely
+                // By name only: replacing whatever merely
                 // provides the name would take out unrelated packages.
                 let d = parse_dep(r);
                 ctx.installed.values().filter(move |p| p.name == d.name && d.allows(&p.version)).copied()
@@ -522,77 +522,14 @@ fn order(install: Vec<Install>) -> Vec<Install> {
     out.into_iter().map(|i| slots[i].take().unwrap()).collect()
 }
 
-
-/// What `update` may take: everything from forge; from upstream only
-/// upgrades of what came from upstream and forge doesn't have yet, and
-/// never an upstream package's replaces, nor forge's of a prebuilt name.
-pub fn update_repo(cfg: &crate::config::Config, installed: &[Package], repo: &[SyncPkg]) -> Vec<SyncPkg> {
-    let forge: std::collections::HashSet<&str> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo)).map(|sp| sp.pkg.name.as_str()).collect();
-    let have: std::collections::HashSet<&str> = installed.iter().map(|p| p.name.as_str()).collect();
-    repo.iter()
-        .filter(|sp| !cfg.is_upstream(&sp.repo) || (have.contains(sp.pkg.name.as_str()) && !forge.contains(sp.pkg.name.as_str())))
-        .map(|sp| {
-            let mut sp = sp.clone();
-            if cfg.is_upstream(&sp.repo) {
-                sp.pkg.replaces.clear();
-            } else {
-                sp.pkg.replaces.retain(|r| !cfg.is_prebuilt(parse_dep(r).name));
-            }
-            sp
-        })
-        .collect()
-}
-
-/// The lists an app's root installs and updates from: forge's builds for
-/// apps first (made against the distro's libraries), then the distro's, which
-/// are built against each other, and forge only for what neither has. Mixing
-/// forge's own libraries with the distro's programs breaks when their
-/// versions part (forge's icu ahead of what the distro's Qt links).
-/// An app in `apps_from_forge` gets forge's lists alone: a root with nothing
-/// of the distro's in it has nothing to mix.
-pub fn app_repo(cfg: &crate::config::Config, app: &str, repo: &[SyncPkg]) -> Vec<SyncPkg> {
-    if cfg.app_from_forge(app) {
-        let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| !cfg.is_upstream(&sp.repo) && !cfg.is_apps(&sp.repo)).cloned().collect();
-        for sp in &mut v {
-            sp.pkg.replaces.clear();
-        }
-        return v;
-    }
-    let rank = |sp: &SyncPkg| if cfg.is_apps(&sp.repo) { 0 } else if cfg.is_upstream(&sp.repo) { 1 } else { 2 };
-    let covered: std::collections::HashSet<&str> = repo.iter().filter(|sp| rank(sp) < 2).map(|sp| sp.pkg.name.as_str()).collect();
-    let mut v: Vec<SyncPkg> = repo.iter().filter(|sp| rank(sp) < 2 || !covered.contains(sp.pkg.name.as_str())).cloned().collect();
-    // forge's replacements (makepkg for pacman) are for the system, not an app.
-    for sp in v.iter_mut().filter(|sp| !cfg.is_upstream(&sp.repo)) {
+/// The lists an app's root installs and updates from: the repos' packages
+/// without their replacements, which are for the system, not an app.
+pub fn app_repo(repo: &[SyncPkg]) -> Vec<SyncPkg> {
+    let mut v = repo.to_vec();
+    for sp in &mut v {
         sp.pkg.replaces.clear();
     }
-    v.sort_by_key(|sp| rank(sp));
     v
-}
-
-#[cfg(test)]
-mod app_repo_tests {
-    use super::*;
-
-    #[test]
-    fn apps_repo_then_distro_then_forge() {
-        let cfg: crate::config::Config = toml::from_str("[[repos]]\nname = \"forge\"\nserver = \"x\"\n[[repos]]\nname = \"sandboxed\"\nserver = \"y\"\napps = true\n[[upstream]]\nname = \"world\"\nmirrorlist = \"/m\"\n").unwrap();
-        let sp = |repo: &str, name: &str| SyncPkg { repo: repo.into(), filename: String::new(), csize: 0, sha256: String::new(), pkg: Package { name: name.into(), version: "1".into(), ..Default::default() } };
-        let list = vec![sp("forge", "icu"), sp("forge", "zoom"), sp("sandboxed", "inkscape"), sp("world", "icu"), sp("world", "inkscape")];
-        let got: Vec<(String, String)> = app_repo(&cfg, "app", &list).into_iter().map(|s| (s.repo, s.pkg.name)).collect();
-        let want: Vec<(String, String)> = [("sandboxed", "inkscape"), ("world", "icu"), ("world", "inkscape"), ("forge", "zoom")].iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn an_app_from_forge_gets_forges_lists_alone() {
-        let cfg: crate::config::Config =
-            toml::from_str("apps_from_forge = [\"zoom\"]\n[[repos]]\nname = \"forge\"\nserver = \"x\"\n[[upstream]]\nname = \"world\"\nmirrorlist = \"/m\"\n").unwrap();
-        let sp = |repo: &str, name: &str| SyncPkg { repo: repo.into(), filename: String::new(), csize: 0, sha256: String::new(), pkg: Package { name: name.into(), version: "1".into(), ..Default::default() } };
-        let list = vec![sp("forge", "icu"), sp("forge", "zoom"), sp("world", "icu"), sp("world", "gtk3")];
-        let names = |app: &str| app_repo(&cfg, app, &list).into_iter().map(|s| format!("{}/{}", s.repo, s.pkg.name)).collect::<Vec<_>>();
-        assert_eq!(names("zoom"), ["forge/icu", "forge/zoom"]);
-        assert_eq!(names("blender"), ["world/icu", "world/gtk3", "forge/zoom"]);
-    }
 }
 
 #[cfg(test)]
@@ -705,18 +642,6 @@ mod tests {
     }
 
     #[test]
-    fn update_skips_forge_replacing_a_prebuilt_name() {
-        let cfg = crate::config::Config { prebuilt: vec!["*".into()], upstream: vec![crate::config::Upstream { name: "core".into(), mirrorlist: "/m".into(), distro: None, build_only: false, apps: false }], ..Default::default() };
-        let installed = vec![pkg("base-devel", "1-2", &[])];
-        let mut ours = pkg("native-base-devel", "1-2", &["native-base"]);
-        ours.replaces = vec!["base-devel".into()];
-        let mut theirs = sp(pkg("base-devel", "1-2", &[]));
-        theirs.repo = "core".into();
-        let repo = update_repo(&cfg, &installed, &[sp(ours), theirs]);
-        assert!(update(&installed, &repo, &[]).unwrap().install.is_empty());
-    }
-
-    #[test]
     fn update_never_moves_a_held_package_for_a_dependent() {
         let installed = vec![pkg("lib", "1-1", &[]), pkg("app", "1-1", &["lib"])];
         let repo = vec![sp(pkg("lib", "2-1", &[])), sp(pkg("app", "2-1", &["lib>=2"]))];
@@ -778,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_flags_work_like_pacmans() {
+    fn remove_flags_work() {
         let mut lib = pkg("libfoo", "1-1", &[]);
         lib.explicit = false;
         let installed = vec![pkg("app", "1-1", &["libfoo"]), lib, pkg("tool", "1-1", &["app"])];

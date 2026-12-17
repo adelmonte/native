@@ -472,7 +472,7 @@ fn exports_file(name: &str) -> PathBuf {
     root(name).join("var/lib/native/exports")
 }
 
-/// Artix's stand-in for systemd's library, as the system has it.
+/// elogind standing in for systemd's library, as the system has it.
 fn elogind_as_libsystemd(name: &str) {
     crate::tx::libsystemd_links(&root(name));
 }

@@ -44,9 +44,6 @@ enum Cmd {
         /// Mark them as installed on purpose, even ones already there as dependencies
         #[arg(long)]
         asexplicit: bool,
-        /// Install the distro's binaries and keep them (added to prebuilt): forge never builds them
-        #[arg(long)]
-        prebuilt: bool,
         #[command(flatten)]
         tx: TxArgs,
     },
@@ -122,9 +119,6 @@ enum Cmd {
         /// Only packages no repo has (nothing will update them)
         #[arg(long)]
         foreign: bool,
-        /// Only packages `prebuilt` in native.toml keeps as the distro's binaries
-        #[arg(long)]
-        prebuilt: bool,
         /// What `update` would change, as `name old new` (from the latest refresh, no root needed)
         #[arg(short, long)]
         upgradable: bool,
@@ -212,19 +206,6 @@ enum Cmd {
         #[arg(long)]
         explicit: bool,
     },
-    /// Keep packages as the distro's binaries, never forge's builds (no names: list them)
-    Prebuilt {
-        packages: Vec<String>,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
-    /// Let forge's builds of packages back in
-    Unprebuilt {
-        #[arg(required = true)]
-        packages: Vec<String>,
-        #[command(flatten)]
-        tx: TxArgs,
-    },
     /// Install packages sandboxed, each in its own root (one already installed moves there)
     Sandbox {
         packages: Vec<String>,
@@ -260,7 +241,7 @@ enum Cmd {
     /// List what's sandboxed: version, size, and the size it shares with nothing else
     #[command(name = "sandboxed", alias = "apps")]
     Apps {
-        /// Every package forge built in a sandbox's root, one per line
+        /// Every package in a sandbox's root, one per line
         #[arg(long)]
         packages: bool,
     },
@@ -303,8 +284,8 @@ function __native_takes
     set -l cmd (commandline -opc)
     contains -- $argv[1] $cmd[2..]
 end
-set -l installed remove info why note files hold unhold check downgrade mark unprebuilt
-set -l in_repos install sandbox prebuilt
+set -l installed remove info why note files hold unhold check downgrade mark
+set -l in_repos install sandbox
 set -l apps run unsandbox allow deny reset
 for c in $installed
     complete -c native -n "__native_takes $c" -f -a '(native search --tab -i 2>/dev/null)'
@@ -362,7 +343,7 @@ fn main() {
     // `native list | head` ends quietly; a commit holds SIGPIPE itself.
     // SAFETY: restoring the default disposition.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
-    // As pacman: files and directories native creates aren't shaped by the caller's umask.
+    // Files and directories native creates aren't shaped by the caller's umask.
     // SAFETY: umask has no failure mode.
     unsafe { libc::umask(0o022) };
     let mut cmd = Cli::command();
@@ -382,7 +363,7 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     ("Looking into them", &["why", "note", "files", "owns", "history", "check", "diff"]),
     ("Going back", &["undo", "downgrade", "hold", "unhold"]),
     ("Sandboxed", &["sandbox", "unsandbox", "run", "sandboxed", "allow", "deny", "reset"]),
-    ("Upkeep", &["refresh", "clean", "mark", "prebuilt", "unprebuilt"]),
+    ("Upkeep", &["refresh", "clean", "mark"]),
     ("Making packages", &["build"]),
 ];
 
@@ -469,7 +450,7 @@ fn man() -> String {
     let mut out = format!(".TH NATIVE 1 \"\" \"native {}\"\n", env!("CARGO_PKG_VERSION"));
     out.push_str(".SH NAME\nnative \\- package manager: install, remove, update, undo, and apps in sandboxes\n");
     out.push_str(".SH SYNOPSIS\n\\fBnative\\fR [\\fIoptions\\fR] \\fIcommand\\fR [\\fIarguments\\fR]\n.br\n\\fBnative\\fR\n");
-    out.push_str(".SH DESCRIPTION\nnative installs packages from the forge repo and the distro's repos, keeps a note and a history for each, and can reverse what it did.\nWithout a command it opens the browser (native\\-tui).\nCommands that change the system need root.\n");
+    out.push_str(".SH DESCRIPTION\nnative installs packages from its repos, keeps a note and a history for each, and can reverse what it did.\nWithout a command it opens the browser (native\\-tui).\nCommands that change the system need root.\n");
     out.push_str(".SH COMMANDS\n");
     for sub in cmd.get_subcommands().filter(|c| !c.is_hide_set()) {
         let mut line = format!("\\fBnative {}\\fR", esc(sub.get_name()));
@@ -491,7 +472,7 @@ fn man() -> String {
     options(&mut out, cmd.get_arguments(), false);
     out.push_str(".SH FILES\n");
     for (f, what) in [
-        ("/etc/native.toml", "Configuration: the repos, and packages to hold, protect or keep prebuilt."),
+        ("/etc/native.toml", "Configuration: the repos, and packages to hold or protect."),
         ("/etc/native/hooks", "Your own hooks, run with the ones packages install."),
         ("/etc/native/apps", "Permissions you changed for sandboxed apps."),
         ("/var/lib/native/native.db", "The database: installed packages, notes and history."),
@@ -528,21 +509,6 @@ fn run(mut cli: Cli) -> Result<()> {
         Cmd::Completions => {
             clap_complete::generate(clap_complete::Shell::Fish, &mut Cli::command(), "native", &mut std::io::stdout());
             print!("{FISH_NAMES}");
-            Ok(())
-        }
-        Cmd::Install { ref packages, prebuilt: true, ref tx, .. } if !tx.dry_run && !packages.iter().any(|p| p.contains(".pkg.tar") || p.contains('/')) => {
-            // The install runs with them treated as prebuilt (forge's copy left
-            // out of its lists); they're written to native.toml only once in.
-            let mut again = std::env::args().filter(|a| a != "--prebuilt").collect::<Vec<_>>();
-            again.remove(0);
-            let status = std::process::Command::new(std::env::current_exe()?).args(&again).env("NATIVE_PREBUILT", packages.join(" ")).status()?;
-            let have: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| packages.contains(n)).collect();
-            if status.success() && !have.is_empty() {
-                set_prebuilt(&cli, &have, true, None)?;
-            }
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
             Ok(())
         }
         Cmd::Install { ref packages, needed, asdeps, asexplicit, ref tx, .. } => transact(&cli, tx, false, |cfg, _db, installed| {
@@ -627,8 +593,8 @@ fn run(mut cli: Cli) -> Result<()> {
                 out!("");
                 repo
             };
-            // Packages pacman installed have no repo on record: the repo with
-            // that very version is where they came from.
+            // A package with no repo on record came from the repo with that
+            // very version.
             let mut first = std::collections::HashMap::new();
             for sp in &repo {
                 first.entry(sp.pkg.name.as_str()).or_insert(sp);
@@ -638,10 +604,9 @@ fn run(mut cli: Cli) -> Result<()> {
                     let _ = db.set_repo(&p.name, &sp.repo);
                 }
             }
-            // As yay did: one line naming what no repo has, so nothing updates.
+            // One line naming what no repo has, so nothing updates.
             let foreign: Vec<&str> = installed.iter().filter(|p| !first.contains_key(p.name.as_str())).map(|p| p.name.as_str()).collect();
             let foreign = (!foreign.is_empty()).then(|| format!("{} {}", ui::d("not in any repo, so nothing updates them:"), foreign.iter().map(|n| ui::b(n)).collect::<Vec<_>>().join(&ui::d(", "))));
-            let repo = resolve::update_repo(cfg, installed, &repo);
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             hold.extend(ignore.iter().cloned());
@@ -667,13 +632,11 @@ fn run(mut cli: Cli) -> Result<()> {
             std::process::exit(code);
         }
         Cmd::Apps { packages } => {
-            let cfg = Config::load_in(&cli.root, &cli.config)?;
             for name in apps::list() {
                 let db = Db::open(&apps::db_path(&name))?;
                 let pkgs = db.packages()?;
                 if packages {
-                    // What forge builds for the apps: what came from its repo.
-                    for p in pkgs.iter().filter(|p| !cfg.is_upstream(&p.repo) && !cfg.is_prebuilt(&p.name)) {
+                    for p in &pkgs {
                         println!("{}", p.name);
                     }
                     continue;
@@ -817,9 +780,9 @@ fn run(mut cli: Cli) -> Result<()> {
                     println!("{}", sp.pkg.name);
                 }
             } else if lines {
-                show::search_lines(&hits, &installed, |r| cfg.is_upstream(r));
+                show::search_lines(&hits, &installed);
             } else {
-                show::search(&hits, &installed, |r| cfg.is_upstream(r));
+                show::search(&hits, &installed);
             }
             Ok(())
         }
@@ -844,15 +807,6 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Prebuilt { ref packages, .. } if packages.is_empty() => {
-            let cfg = Config::load_in(&cli.root, &cli.config)?;
-            for p in &cfg.prebuilt {
-                println!("{}", ui::b(p));
-            }
-            Ok(())
-        }
-        Cmd::Prebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, true, Some(tx)),
-        Cmd::Unprebuilt { ref packages, ref tx } => set_prebuilt(&cli, packages, false, Some(tx)),
         Cmd::Clean { keep, dry_run } => clean(&cli, keep, dry_run),
         Cmd::Refresh { quiet } => {
             let cfg = Config::load_in(&cli.root, &cli.config)?;
@@ -860,11 +814,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 bail!("refresh writes the repo cache; run it with sudo");
             }
             if quiet {
-                for st in fetch::refresh_preview(&cfg, &cli.root, &mut |_| {})?.1 {
-                    if let Some(e) = st.stale {
-                        err!("native: {}: {e}; using the last copy", st.name);
-                    }
-                }
+                fetch::refresh_preview(&cfg, &cli.root, &mut |_| {})?;
                 return Ok(());
             }
             refresh_shown(&cfg, &cli.root, true)?;
@@ -873,7 +823,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             let (newest, _) = fetch::newest(&cfg, &cli.root)?;
-            let n = resolve::update(&installed, &resolve::update_repo(&cfg, &installed, &newest), &hold).map(|p| p.install.len() + p.remove.len()).unwrap_or(0);
+            let n = resolve::update(&installed, &newest, &hold).map(|p| p.install.len() + p.remove.len()).unwrap_or(0);
             out!("");
             if n == 0 {
                 ui::section("Up to date", "");
@@ -889,7 +839,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let mut hold = cfg.hold.clone();
             hold.extend(db.holds()?.into_keys());
             let (newest, _) = fetch::newest(&cfg, &cli.root)?;
-            let plan = resolve::update(&installed, &resolve::update_repo(&cfg, &installed, &newest), &hold)?;
+            let plan = resolve::update(&installed, &newest, &hold)?;
             for i in &plan.install {
                 println!("{} {} {}", ui::b(&i.sp.pkg.name), ui::d(i.old.as_deref().unwrap_or("-")), ui::c(ui::GREEN, &i.sp.pkg.version));
             }
@@ -915,7 +865,7 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, prebuilt, .. } => {
+        Cmd::List { explicit, deps, orphans, noted, unnoted, foreign, .. } => {
             let db = Db::open(&cli.db)?;
             let pkgs = db.packages()?;
             let in_repos: std::collections::HashSet<String> = if foreign {
@@ -924,7 +874,6 @@ fn run(mut cli: Cli) -> Result<()> {
             } else {
                 Default::default()
             };
-            let cfg = if prebuilt { Some(Config::load_in(&cli.root, &cli.config)?) } else { None };
             let notes = db.notes()?;
             let g = Graph::new(&pkgs);
             let orphan_set: Vec<&str> = if orphans { g.orphans() } else { vec![] };
@@ -936,7 +885,6 @@ fn run(mut cli: Cli) -> Result<()> {
                     && (!noted || note.is_some())
                     && (!unnoted || note.is_none())
                     && (!foreign || !in_repos.contains(&p.name))
-                    && cfg.as_ref().is_none_or(|c| c.is_prebuilt(&p.name))
             });
             Ok(())
         }
@@ -971,7 +919,7 @@ fn run(mut cli: Cli) -> Result<()> {
                     let cfg = Config::load_in(&cli.root, &cli.config)?;
                     let repo = fetch::cached(&cfg, &cli.root)?;
                     let Some(sp) = repo.iter().find(|sp| sp.pkg.name == package) else { bail!("{package} is not installed, and no repo has it") };
-                    show::repo_info(sp, &g, cfg.is_upstream(&sp.repo));
+                    show::repo_info(sp, &g);
                 }
             }
             Ok(())
@@ -1055,31 +1003,14 @@ fn run(mut cli: Cli) -> Result<()> {
 /// Refresh every repo, showing each as it's done.
 fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb::SyncPkg>> {
     use std::io::Write;
-    // Apps-only repos are shown apart: the system never installs from them.
-    let system = cfg.upstream.iter().filter(|u| !u.apps).count();
-    let label = if system == 0 { String::new() } else { format!("{} + {} upstream", cfg.repos.iter().filter(|r| !r.apps).count(), system) };
-    ui::section("Refreshing", &label);
+    ui::section("Refreshing", "");
     let cell = 24;
     let per_row = (ui::width().saturating_sub(3) / cell).max(1);
     let mut col = 0;
-    let mut stale = vec![];
-    let mut apps = vec![];
     let refresh = if preview { fetch::refresh_preview } else { fetch::refresh_report };
     let (pkgs, _) = refresh(cfg, root, &mut |st| {
-        let mark = match (&st.stale, st.updated) {
-            (Some(_), _) => ui::cb(ui::YELLOW, "!"),
-            (None, true) => ui::cb(ui::GREEN, "✓"),
-            (None, false) => ui::d("·"),
-        };
-        if let Some(e) = &st.stale {
-            stale.push(format!("{}: {e}; using the last copy", st.name));
-        }
-        if st.apps {
-            apps.push(format!("{mark} {} {}", ui::c(ui::SNOW, &st.name), ui::d(st.packages)));
-            return;
-        }
-        let name = if st.upstream { ui::c(ui::SNOW, &st.name) } else { ui::cb(ui::FROST, &st.name) };
-        let text = format!("{mark} {name} {}", ui::d(st.packages));
+        let mark = if st.updated { ui::cb(ui::GREEN, "✓") } else { ui::d("·") };
+        let text = format!("{mark} {} {}", ui::cb(ui::FROST, &st.name), ui::d(st.packages));
         if col == 0 {
             print!("   ");
         }
@@ -1093,12 +1024,6 @@ fn refresh_shown(cfg: &Config, root: &Path, preview: bool) -> Result<Vec<syncdb:
     })?;
     if col != 0 {
         println!();
-    }
-    if !apps.is_empty() {
-        println!("   {} {}", ui::d("sandboxed only:"), apps.join("  "));
-    }
-    for s in stale {
-        ui::warn(s);
     }
     Ok(pkgs)
 }
@@ -1155,9 +1080,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
         let text = format!("{e:#}");
         let words: Vec<&str> = text.split_whitespace().map(|w| pkginfo::dep_name(w.trim_end_matches([',', ':', ';']))).collect();
         if let Some(w) = words.iter().find(|w| fetch::hidden(w)) {
-            e.context(format!("{w} is in `never` (native.toml or {}), so native won't install it", config::COMPAT))
-        } else if let Some(w) = words.iter().find(|w| matches!(**w, "pacman" | "libalpm.so")) {
-            e.context(format!("{w}: native replaces pacman, so programs built on it (yay, paru, pacman-contrib, pkgfile) don't work here"))
+            e.context(format!("{w} is in `never` in native.toml, so native won't install it"))
         } else {
             e
         }
@@ -1197,7 +1120,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
         .filter(|i| i.sp.repo != LOCAL && !in_root(&cli.root, &cfg.cache_dir).join(&i.sp.filename).exists())
         .map(|i| i.sp.csize)
         .sum();
-    show::plan(&plan, to_download, |r| cfg.is_upstream(r));
+    show::plan(&plan, to_download);
     if args.dry_run {
         return Ok(false);
     }
@@ -1274,7 +1197,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
     }
     let parts: Vec<String> = counts.iter().map(|(k, n)| format!("{n} {k}")).collect();
     out!("");
-    // Like pacman: a new package's optional dependencies, an upgrade's new ones.
+    // A new package's optional dependencies, an upgrade's new ones.
     let have: std::collections::HashSet<String> = db.packages().map(|v| v.into_iter().map(|p| p.name).collect()).unwrap_or_default();
     for i in &plan.install {
         let before: Vec<&String> = installed.iter().find(|p| p.name == i.sp.pkg.name).map(|p| p.optdepends.iter().collect()).unwrap_or_default();
@@ -1305,7 +1228,6 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
 
 /// `native sandbox`: each package into its own root, then off the system if it was there.
 fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
-    let _lists = AppLists::on();
     if !tx.dry_run && running_as_root() {
         // One stopped partway before (Ctrl+C mid-download): start clean.
         let _lock = tx::Lock::take(&Config::load_in(&cli.root, &cli.config)?, &cli.root)?;
@@ -1330,11 +1252,11 @@ fn sandbox(cli: &Cli, packages: &[String], tx: &TxArgs) -> Result<()> {
             // needn't wait for the system's next update. A repo midway through
             // a rebuild can make them inconsistent: then the system's lists.
             let newest = fetch::newest(cfg, &cli.root).map(|(r, _)| r).or_else(|_| fetch::refresh(cfg, &cli.root));
-            let mut plan = match newest.and_then(|r| resolve::install(installed, &resolve::app_repo(cfg, name, &r), &wanted)) {
+            let mut plan = match newest.and_then(|r| resolve::install(installed, &resolve::app_repo(&r), &wanted)) {
                 Ok(p) => p,
                 Err(e) => {
                     let repo = fetch::cached(cfg, &cli.root)?;
-                    resolve::install(installed, &resolve::app_repo(cfg, name, &repo), &wanted).map_err(|_| e)?
+                    resolve::install(installed, &resolve::app_repo(&repo), &wanted).map_err(|_| e)?
                 }
             };
             plan.install.retain(|i| i.old.as_deref() != Some(i.sp.pkg.version.as_str()));
@@ -1428,7 +1350,6 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     if names.is_empty() || cli.root != Path::new("/") {
         return Ok(());
     }
-    let _lists = AppLists::on();
     let global = apps::global()?;
     let host: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).collect();
     let cfg = Config::load_in(&cli.root, &cli.config)?;
@@ -1442,7 +1363,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         prefer(&app);
         let db = Db::open(&apps::db_path(name))?;
         let hold: Vec<String> = db.holds()?.into_keys().collect();
-        let plan = resolve::update(&db.packages()?, &resolve::app_repo(&cfg, name, &lists), &hold)?;
+        let plan = resolve::update(&db.packages()?, &resolve::app_repo(&lists), &hold)?;
         let ahead = plan.notes.iter().filter(|n| n.contains("(`update --downgrade` reverts)")).count();
         if plan.is_empty() {
             if ahead > 0 {
@@ -1488,7 +1409,7 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
             }
             let changed = transact_in(cli, tx, false, Some(name), |cfg, db, installed| {
                 let repo = fetch::cached(cfg, &cli.root)?;
-                let repo = resolve::app_repo(cfg, name, &repo);
+                let repo = resolve::app_repo(&repo);
                 let hold: Vec<String> = db.holds()?.into_keys().collect();
                 let mut plan = resolve::update(installed, &repo, &hold)?;
                 plan.notes.retain(|n| !n.contains("(`update --downgrade` reverts)"));
@@ -1519,100 +1440,6 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
         let _lock = tx::Lock::take(&Config::load_in(&cli.root, &cli.config)?, &cli.root)?;
         apps::remove_empty();
         apps::prune_store();
-    }
-    Ok(())
-}
-
-/// The repos only apps install from, in the lists while this lives.
-struct AppLists;
-
-impl AppLists {
-    fn on() -> AppLists {
-        fetch::for_apps(true);
-        AppLists
-    }
-}
-
-impl Drop for AppLists {
-    fn drop(&mut self) {
-        fetch::for_apps(false);
-    }
-}
-
-/// Add names to, or take them from, `prebuilt` in native.toml: only that
-/// line changes (or is added above the first table), the rest stays as written.
-/// With `swap`, installed ones change build now (the distro's, or forge's back).
-fn set_prebuilt(cli: &Cli, names: &[String], on: bool, swap: Option<&TxArgs>) -> Result<()> {
-    if !running_as_root() {
-        bail!("changing native.toml needs root");
-    }
-    let path = in_root(&cli.root, &cli.config);
-    let text = std::fs::read_to_string(&path)?;
-    let mut list = Config::load(&path)?.prebuilt;
-    for n in names {
-        if on && !list.contains(n) {
-            list.push(n.clone());
-        } else if !on {
-            if !list.contains(n) {
-                println!("{} wasn't prebuilt {}", ui::b(n), ui::d("(a pattern that covers it stays: edit native.toml)"));
-            }
-            list.retain(|p| p != n);
-        }
-    }
-    // The swap first, with the change only tried: answering no (or a failure)
-    // leaves native.toml as it was.
-    if let Some(tx) = swap {
-        let installed: Vec<String> = Db::open(&cli.db)?.packages()?.into_iter().map(|p| p.name).filter(|n| names.contains(n)).collect();
-        if !installed.is_empty() {
-            if on {
-                native_core::config::prebuilt_try(names, &[]);
-            } else {
-                native_core::config::prebuilt_try(&[], names);
-            }
-            transact(cli, tx, false, |cfg, db, have| {
-                let repo = fetch::cached(cfg, &cli.root)?;
-                let hold: Vec<String> = db.holds()?.into_keys().collect();
-                let mut plan = resolve::update_with(have, &repo, &hold, on)?;
-                plan.install.retain(|i| installed.contains(&i.sp.pkg.name));
-                plan.remove.retain(|r| installed.contains(&r.name));
-                plan.notes.retain(|n| installed.iter().any(|i| n.starts_with(&format!("{i}:"))));
-                Ok(plan)
-            })?;
-            if tx.dry_run {
-                return Ok(());
-            }
-        }
-    }
-    let line = Config::prebuilt_line(&list);
-    let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    if let Some(i) = lines.iter().position(|l| l.trim_start().starts_with("prebuilt") && l.contains('=')) {
-        lines[i] = line;
-    } else {
-        let at = lines.iter().position(|l| l.trim_start().starts_with('[')).unwrap_or(lines.len());
-        lines.insert(at, line);
-        lines.insert(at + 1, String::new());
-    }
-    let new = lines.join("\n") + "\n";
-    anyhow::Context::context(Config::parse(&new), "the edited native.toml doesn't read back")?;
-    let tmp = path.with_extension("toml.new");
-    std::fs::write(&tmp, &new)?;
-    std::fs::rename(&tmp, &path)?;
-    if on {
-        ui::ok(format!("prebuilt: {}: the distro's binaries, and forge won't build them", names.join(" ")));
-    } else {
-        ui::ok(format!("not prebuilt: {}: forge builds them again", names.join(" ")));
-    }
-    // Tell forge now, as the forge-track hook does after a transaction: as
-    // the user whose SSH key reaches the server, in the background.
-    if let Ok(user) = std::env::var("SUDO_USER")
-        && (Path::new("/usr/local/bin/forge").exists() || Path::new("/usr/bin/forge").exists())
-    {
-        let _ = std::process::Command::new("setsid")
-            .args(["-f", "runuser", "-u", &user, "--", "forge", "track"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
     }
     Ok(())
 }
@@ -1720,7 +1547,7 @@ fn diff(cli: &Cli, path: Option<&Path>) -> Result<()> {
     if !no_default.is_empty() {
         println!("{}", ui::d(format!("({} config files have no default to compare yet; reinstalling their packages adds them)", no_default.len())));
     }
-    // Leftovers from pacman's .pacnew/.pacsave days.
+    // Copies an upgrade once left beside a config file.
     let mut stray = vec![];
     let etc = in_root(&cli.root, Path::new("/etc"));
     let mut stack = vec![etc];

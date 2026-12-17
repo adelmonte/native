@@ -22,13 +22,8 @@ pub struct Info {
     pub flatpak: bool,
     /// Your changes to its permissions are in /etc/native/apps.
     pub changed: bool,
-    /// The repo its main package came from, and whether it's a binary made
-    /// elsewhere: a distro's, or the vendor's own that forge only packaged.
-    pub repo: String,
-    pub prebuilt: bool,
+    /// Its main package is the vendor's own binary, which forge only packaged.
     pub vendor: bool,
-    /// How many of its packages are the distro's binaries.
-    pub distro: usize,
 }
 
 impl Info {
@@ -46,7 +41,7 @@ fn flatpak_has(id: &str) -> bool {
 }
 
 /// The installed apps, then the ones native has defaults for that Flatpak still has, by name.
-pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
+pub fn load() -> Vec<Info> {
     let installed = apps::list();
     let mut names = installed.clone();
     for e in std::fs::read_dir(apps::DEFAULTS).into_iter().flatten().flatten() {
@@ -69,16 +64,15 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                     if !on && !flatpak {
                         return None;
                     }
-                    let (version, packages, size, repo, distro) = if on {
+                    let (version, packages, size) = if on {
                         let pkgs = native_core::db::Db::open(&apps::db_path(name)).and_then(|db| db.packages()).unwrap_or_default();
                         let main = pkgs.iter().find(|p| p.name == app.package);
                         let v = main.map(|p| p.version.clone()).unwrap_or_else(|| "?".into());
-                        let distro = pkgs.iter().filter(|p| cfg.is_upstream(&p.repo)).count();
-                        (Some(v), pkgs.len(), apps::size(name), main.map(|p| p.repo.clone()).unwrap_or_default(), distro)
+                        (Some(v), pkgs.len(), apps::size(name))
                     } else {
-                        (None, 0, (0, 0), String::new(), 0)
+                        (None, 0, (0, 0))
                     };
-                    let vendor = !cfg.is_upstream(&repo) && (app.vendor || app.package.ends_with("-bin"));
+                    let vendor = app.vendor || app.package.ends_with("-bin");
                     Some(Info {
                         flatpak,
                         changed: Path::new(apps::SETTINGS).join(format!("{name}.toml")).exists(),
@@ -88,9 +82,6 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
                         packages,
                         size,
                         vendor,
-                        prebuilt: vendor || cfg.is_upstream(&repo),
-                        repo,
-                        distro,
                     })
                 })
             })
@@ -104,7 +95,7 @@ pub fn load(cfg: &native_core::config::Config) -> Vec<Info> {
 /// The list's row for an app: what to show after its version.
 pub fn extra(i: &Info) -> (String, Color) {
     match (i.installed(), i.flatpak) {
-        (true, _) if i.prebuilt => ("prebuilt".into(), YELLOW),
+        (true, _) if i.vendor => ("prebuilt".into(), YELLOW),
         (true, _) => ("forge".into(), FROST),
         (false, true) => ("flatpak".into(), YELLOW),
         (false, false) => ("available".into(), DIM),
@@ -170,13 +161,13 @@ pub fn preview(i: &Info, width: usize) -> Text<'static> {
         lines.push(kv_line("size", vec![Span::raw(native_core::ui::human(i.size.0)), Span::styled(format!("  {} its own, the rest shared with other apps", native_core::ui::human(i.size.1)), Style::new().fg(DIM))]));
         lines.push(kv_line(
             "from",
-            if i.prebuilt {
-                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled(if i.vendor { "  the vendor's own binary, packaged by forge".to_string() } else { format!("  the distro's binary ({})", i.repo) }, Style::new().fg(DIM))]
+            if i.vendor {
+                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled("  the vendor's own binary, packaged by forge", Style::new().fg(DIM))]
             } else {
                 vec![Span::styled("forge", Style::new().fg(FROST)), Span::styled("  compiled on your build server", Style::new().fg(DIM))]
             },
         ));
-        lines.push(kv_line("packages", vec![Span::raw(i.packages.to_string()), Span::styled(format!("  {} from forge, {} prebuilt", i.packages - i.distro, i.distro), Style::new().fg(DIM))]));
+        lines.push(kv_line("packages", vec![Span::raw(i.packages.to_string())]));
     } else {
         lines.push(kv_line("status", vec![Span::styled("○ not sandboxed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD)), Span::styled("  Enter sandboxes it", Style::new().fg(DIM))]));
     }

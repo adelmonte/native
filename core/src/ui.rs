@@ -94,7 +94,7 @@ pub fn captured() -> String {
     HELD.lock().unwrap().take().unwrap_or_default()
 }
 
-/// `:: Title` and an optional dim note, the way pacman writes them: a count
+/// `:: Title` and an optional dim note: a count
 /// in parentheses, `Packages (3)`, anything else after a colon.
 pub fn section(title: &str, note: &str) {
     let left = format!("{} {}", cb(FROST, "::"), b(title));

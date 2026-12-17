@@ -220,7 +220,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
 
     let changes = changes(db, plan, &pkgs)?;
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
-    // That hook mirrors pacman's transactions; native records its own.
+    // That hook records transactions made outside native; native records its own.
     hook_list.retain(|h| h.name != "native-sync.hook");
     hooks::run(&hook_list, true, &changes, root)?;
     let planned: Vec<String> = plan.remove.iter().map(|r| r.name.clone()).chain(plan.install.iter().map(|i| i.sp.pkg.name.clone())).collect();
@@ -257,7 +257,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
         let Some(old) = db.package(&r.name)? else { continue };
         step += 1;
         crate::ui::step(step, steps, "removing", &old.name, &old.version);
-        // Read now: pacman's copy of it goes with its database entry.
+        // Read now: the script goes with the package's database entry.
         let script = db_install_script(root, &old.name, &old.version);
         if scriptlets {
             scriptlet(root, &old.name, script.as_deref(), "pre_remove", &[&old.version])?;
@@ -340,7 +340,7 @@ pub fn commit(cfg: &Config, root: &Path, db: &mut Db, plan: &Plan, files: &HashM
     }
 
     db.finish_tx()?;
-    // Read again, like pacman: a hook this transaction installed or changed
+    // Read again: a hook this transaction installed or changed
     // (dkms, an initramfs generator, a cache hook) acts on this transaction.
     let mut hook_list = if run_scripts { hooks::load(root, &cfg.hook_dirs)? } else { vec![] };
     hook_list.retain(|h| h.name != "native-sync.hook");
@@ -423,7 +423,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     let mut argv: Vec<String> = vec![
         "/usr/bin/bash".into(),
         "-c".into(),
-        // Like pacman, source the script with no positional parameters: some
+        // The script is sourced with no positional parameters: some
         // scripts end in `op=$1; shift; $op "$@"` (sgml-common, docbook-sgml),
         // which would otherwise run the script's own path.
         format!(r#"{}__native_s=$1; __native_f=$2; shift 2; __native_a=("$@"); set --; . "$__native_s"; if declare -F "$__native_f" >/dev/null; then "$__native_f" "${{__native_a[@]}}"; fi"#, hooks::SYSTEMD_SHIMS),
@@ -444,7 +444,7 @@ fn scriptlet(root: &Path, name: &str, script: Option<&str>, func: &str, args: &[
     match status {
         Ok(true) => Ok(()),
         _ => {
-            // Like pacman: a failing scriptlet is reported, not fatal.
+            // A failing scriptlet is reported, not fatal.
             crate::ui::warn(format!("{name}: {func} failed"));
             Ok(())
         }
@@ -1467,7 +1467,7 @@ mod tests {
         let v1 = make_pkg(&e.dir, "pkgname = u\npkgver = 1-1\nbackup = etc/u.toml\n", None, &files(b"1"));
         let plan = resolve::install(&[], &[sp(&v1)], &["u".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
-        // As pacman leaves it with NoExtract: the record lists the file, yours is on disk.
+        // The record lists the file, yours is on disk.
         std::fs::write(e.root.join("etc/u.toml"), b"mine").unwrap();
         e.cfg.skip = vec!["etc/u.toml".into()];
         let v2 = make_pkg(&e.dir, "pkgname = u\npkgver = 2-1\nbackup = etc/u.toml\n", None, &files(b"2"));

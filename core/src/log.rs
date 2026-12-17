@@ -1,5 +1,5 @@
 //! /var/log/native.log: what every transaction did, with the output of
-//! install scripts and hooks and every warning, the way pacman.log kept it.
+//! install scripts and hooks and every warning.
 //! Nothing is written until a transaction opens the log.
 
 use std::io::Write;
@@ -48,7 +48,7 @@ fn strip(s: &str) -> String {
     out
 }
 
-/// Local time as 2026-11-28T13:05:09-0500, as pacman writes it.
+/// Local time as 2026-11-28T13:05:09-0500.
 fn timestamp() -> String {
     // SAFETY: time() with a null pointer; localtime_r fills `tm`; strftime
     // writes at most buf.len() bytes and returns how many.

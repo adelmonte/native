@@ -12,7 +12,7 @@ pub struct PkgFile {
     /// The .INSTALL script, if the package has one.
     pub install: Option<String>,
     pub install_mtime: Option<u64>,
-    /// The .MTREE (gzipped), which pacman keeps to check files against.
+    /// The .MTREE (gzipped), kept to check files against.
     pub mtree: Option<Vec<u8>>,
     pub entries: Vec<Entry>,
 }

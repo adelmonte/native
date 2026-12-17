@@ -12,7 +12,7 @@ changes as decisions are made.
   (Blender, Inkscape, Anki, Chromium, OBS, Steam) and they break when a host
   library moves.
 - Flathub isn't needed: the packages come from the repos the host already
-  uses (the distro's, and forge for what the distro lacks).
+  uses.
 
 ## Decisions so far
 
@@ -41,14 +41,11 @@ changes as decisions are made.
   xwayland-satellite and Xwayland and starts them inside the sandbox (`wrap`
   in its settings): its windows are ordinary Wayland windows and nothing X11
   is installed on the system. Upscayl is dropped (Electron).
-- **Every root is forge's packages alone.** `apps_from_forge = ["*"]`
-  (native.toml): the app is the vendor's own binary packaged by a PKGBUILD in
-  forge's tree (Blender, xemu, Ladybird, Audacity 4, Zoom, Inkscape, Steam) or
-  forge's build (OBS, Dolphin), and its libraries are forge's. No distro repo
-  is configured any more. A root made before an app was listed is made again
-  to change over (`native unsandbox --delete`, then `native sandbox`); its
-  data stays. What a root needs that no system has (an app's `with`) is kept
-  in forge's repo with `forge set <pkg> keep on`.
+- **Every root is forge's packages alone.** The app is the vendor's own
+  binary packaged by a PKGBUILD in forge's tree (Blender, xemu, Ladybird,
+  Audacity 4, Zoom, Inkscape, Steam) or forge's build (OBS, Dolphin), and its
+  libraries are forge's. What a root needs that no system has (an app's
+  `with`) is kept in forge's repo with `forge set <pkg> keep on`.
 - **Steam is 64-bit only.** Its client runs in Valve's own runtime; nothing
   32-bit is installed, so 32-bit games don't start. A new install can't start
   on its own (Valve's bootstrap is 32-bit): copy the client's program files
@@ -56,11 +53,10 @@ changes as decisions are made.
 - **Dolphin needs X11 too**, the same way as Steam, plus Qt's X11 plugin
   (`qt6-xcb`), a package only its root installs.
 - **A root is the package's whole dependency closure**, so the package
-  decides its size: the distro's blender made a 4.8 GiB root (compilers,
-  Intel oneAPI), blender.org's binary a 2.1 GiB one. Roots leave out headers,
+  decides its size: blender.org's binary makes a 2.1 GiB one. Roots leave out headers,
   docs, man pages and pkg-config files (`apps::SKIP`).
 - **`never` in native.toml** (here `["*systemd*"]`) hides packages from every
-  list, roots included. Programs built for Arch that load libsystemd.so.0 get
+  list, roots included. Programs built for systemd that load libsystemd.so.0 get
   elogind's: each root has the same link the host does.
 
 ## CLI
@@ -173,7 +169,7 @@ Other settings, beside `[allow]`:
 ## native-tui: the Sandboxed tab (done)
 
 - The seventh tab, "Sandboxed": sandboxed apps, then the ones native has
-  settings for. Each row says `prebuilt` (a distro's or the vendor's binary)
+  settings for. Each row says `prebuilt` (the vendor's binary)
   or `forge` (compiled on the build server).
 - Ctrl+S on a package in Install or Remove sandboxes it, after a box with
   warnings drawn from what the package is.
@@ -208,12 +204,10 @@ Other settings, beside `[allow]`:
 2. Done: every Flatpak app moved (Zoom, Anki, Inkscape, Audacity 4,
    Blender, OBS, Chromium, xemu, Ladybird, then Steam); Flatpak removed, ~/.var/app kept,
    overrides backed up in ~/.local/share/native/flatpak-overrides-backup.
-3. Tried and dropped: tuned builds of the apps (a second forge repo,
-   `sandboxed`, built against the distro's libraries; then builds against
-   forge's own). They cost days of build time and saved no space. The repo,
+3. Tried and dropped: tuned builds of the apps in a second forge repo,
+   `sandboxed`. They cost days of build time and saved no space. The repo,
    its chroot and the compiled app packages are gone; apps are prebuilt.
-   `apps = true` on a `[[repos]]` entry and `forge add --sandboxed` remain in
-   the code, unused.
+   `forge add --sandboxed` remains in forge, unused.
 4. Later, optionally: seccomp, an own D-Bus proxy.
 
 ## Open questions

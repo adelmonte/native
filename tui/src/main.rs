@@ -121,8 +121,8 @@ impl View {
 
     fn hint(self) -> &'static str {
         match self {
-            View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+N note",
-            View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+B prebuilt · Ctrl+E explicit/dependency · Ctrl+N note",
+            View::Install => "Tab mark · Enter install · Ctrl+S sandbox · Ctrl+N note",
+            View::Remove => "Tab mark · Enter remove · Ctrl+S sandbox · Ctrl+E explicit/dependency · Ctrl+N note",
             View::Updates => "Tab skip this time · Enter update (all but the skipped)",
             View::Downgrade => "Enter pick a version",
             View::Orphans => "Tab mark · Enter remove",
@@ -180,7 +180,7 @@ impl Data {
             });
             let index = s.spawn(|| native_core::fetch::cache_index(&cfg, &cli.root));
             let cache = s.spawn(|| std::fs::read_dir(in_root(&cli.root, &cfg.cache_dir)).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0u64));
-            let apps = s.spawn(|| apps::load(&cfg));
+            let apps = s.spawn(apps::load);
             (repos.join().unwrap_or_default(), index.join().unwrap_or_default(), cache.join().unwrap_or(0), apps.join().unwrap_or_default())
         });
         let mut winner = HashMap::new();
@@ -189,7 +189,7 @@ impl Data {
         }
         let mut hold = cfg.hold.clone();
         hold.extend(db.holds()?.into_keys());
-        let updates = native_core::resolve::update(&installed, &native_core::resolve::update_repo(&cfg, &installed, &repo), &hold)
+        let updates = native_core::resolve::update(&installed, &repo, &hold)
             .map(|plan| plan.install.iter().map(|i| (i.sp.pkg.name.clone(), i.old.clone().unwrap_or_default(), i.sp.pkg.version.clone())).collect())
             .unwrap_or_default();
         let mut older: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -241,8 +241,6 @@ struct App {
     shown: Vec<usize>,
     state: ListState,
     marked: BTreeSet<String>,
-    /// Not installed yet, flagged with Ctrl+B: Enter installs them as the distro's binaries.
-    prebuilt: BTreeSet<String>,
     preview_pct: u16,
     preview_scroll: u16,
     /// Rows the list showed last frame: a page for PgUp/PgDn.
@@ -487,14 +485,13 @@ impl App {
         let repo_color = |r: &str| match r {
             "forge" => FROST,
             "local" | "" => PURPLE,
-            _ if data.cfg.is_upstream(r) => YELLOW,
             _ => BLUE,
         };
         match view {
             View::Install => {
-                // Installed first, then repo priority (forge, then upstream in
-                // the order native.toml gives them), then name. Matches keep it.
-                let rank: HashMap<&str, usize> = data.cfg.repos.iter().map(|r| r.name.as_str()).chain(data.cfg.upstream.iter().map(|u| u.name.as_str())).enumerate().map(|(i, n)| (n, i)).collect();
+                // Installed first, then repo priority (the order native.toml
+                // gives them), then name. Matches keep it.
+                let rank: HashMap<&str, usize> = data.cfg.repos.iter().map(|r| r.name.as_str()).enumerate().map(|(i, n)| (n, i)).collect();
                 let mut seen = BTreeSet::new();
                 let mut pkgs: Vec<&SyncPkg> = data.repo.iter().filter(|sp| seen.insert(sp.pkg.name.as_str())).collect();
                 pkgs.sort_by_cached_key(|&sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.as_str()));
@@ -533,7 +530,7 @@ impl App {
                     installed: true,
                     desc: have.get(n.as_str()).map(|p| p.description.clone()).unwrap_or_default(),
                 })
-                // As yay listed them: what no repo has, so nothing here updates.
+                // What no repo has, so nothing here updates.
                 .chain(data.foreign.iter().filter_map(|n| have.get(n.as_str())).map(|p| Row {
                     name: p.name.clone(),
                     version: p.version.clone(),
@@ -666,7 +663,6 @@ impl App {
     fn open_source(&mut self, data: &Data) {
         let Some(name) = self.current().map(|r| r.name.clone()) else { return };
         let missing = match data.winner.get(&name).map(|&i| data.repo[i].repo.as_str()) {
-            Some(r) if data.cfg.is_upstream(r) => format!("{name} isn't in forge's tree: it comes from {r}, upstream. Add a PKGBUILD with forge add to build it."),
             Some(r) => format!("{name} is in {r} but not in forge's tree"),
             None => format!("{name} isn't in forge's tree, and no repo has it"),
         };
@@ -890,7 +886,7 @@ fn plain(items: &[String], color: Color) -> Vec<(String, Color)> {
 /// What forge built a package with, recorded at build time: the target,
 /// optimization, LTO and tests in a line, then the flags themselves.
 fn built_with(lines: &mut Vec<Line<'static>>, data: &Data, name: &str, repo: &str, version: &str, width: usize) {
-    if repo.is_empty() || data.cfg.is_upstream(repo) || data.cfg.is_apps(repo) {
+    if repo.is_empty() {
         return;
     }
     let Some(f) = data.flags.get(name) else {
@@ -938,16 +934,11 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
         Span::raw(" "),
         Span::styled(version, Style::new().fg(SNOW).add_modifier(Modifier::BOLD)),
         Span::raw(" "),
-        Span::styled(title_repo.clone(), Style::new().fg(if data.cfg.is_upstream(&title_repo) { YELLOW } else { FROST })),
+        Span::styled(title_repo.clone(), Style::new().fg(FROST)),
     ]));
     let desc = installed.map(|p| p.description.clone()).or_else(|| sp.map(|s| s.pkg.description.clone())).unwrap_or_default();
     lines.push(Line::styled(desc, Style::new().fg(SNOW)));
     lines.push(Line::raw(""));
-    if data.cfg.is_prebuilt(&row.name) {
-        lines.push(kv_line("prebuilt", vec![Span::styled("the distro's binary", Style::new().fg(YELLOW)), Span::styled("  forge doesn't build it (Ctrl+B)", Style::new().fg(DIM))]));
-    } else if app.prebuilt.contains(&row.name) {
-        lines.push(kv_line("prebuilt", vec![Span::styled("installs as the distro's binary", Style::new().fg(YELLOW)), Span::styled("  forge won't build it (Ctrl+B)", Style::new().fg(DIM))]));
-    }
     let g = Graph::new(&data.installed);
     match installed {
         Some(p) => {
@@ -990,9 +981,6 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 lines.push(kv_line("status", vec![Span::styled("○ not installed", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
                 if data.is_new(&row.name) {
                     lines.push(kv_line("new", vec![Span::styled("since your last update: installing updates the system first", Style::new().fg(YELLOW))]));
-                }
-                if data.cfg.is_upstream(&s.repo) {
-                    lines.push(kv_line("source", vec![Span::styled("upstream", Style::new().fg(YELLOW)), Span::styled("  forge adopts it once installed", Style::new().fg(DIM))]));
                 }
                 lines.push(kv_line("download", vec![Span::raw(native_core::ui::human(s.csize))]));
                 lines.push(kv_line("size", vec![Span::raw(native_core::ui::human(s.pkg.size.max(0) as u64))]));
@@ -1077,7 +1065,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
     app.page = (la.height as usize).max(1);
     app.hit.list = la;
     app.hit.preview = right;
-    // Only the rows on screen are built (the AUR alone is 100k+).
+    // Only the rows on screen are built.
     let h = la.height as usize;
     let sel = app.state.selected().unwrap_or(0);
     if sel < app.top {
@@ -1125,11 +1113,7 @@ fn draw(f: &mut ratatui::Frame, app: &mut App, data: &Data) {
                 Span::raw(" "),
                 Span::styled(fit(&r.version, vw), Style::new().fg(DIM)),
                 Span::raw(" "),
-                if app.prebuilt.contains(&r.name) || data.cfg.is_prebuilt(&r.name) {
-                    Span::styled(fit("prebuilt", ew), Style::new().fg(YELLOW))
-                } else {
-                    Span::styled(fit(&r.extra, ew), Style::new().fg(r.extra_color))
-                },
+                Span::styled(fit(&r.extra, ew), Style::new().fg(r.extra_color)),
                 Span::raw(" "),
                 Span::styled(desc, Style::new().fg(DIM)),
             ]))
@@ -1545,7 +1529,6 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
         shown: vec![],
         state: ListState::default(),
         marked: BTreeSet::new(),
-        prebuilt: BTreeSet::new(),
         mark: None,
         preview_pct: load_width(),
         preview_scroll: 0,
@@ -1770,34 +1753,6 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                         action = Some((vec![vec!["unsandbox".into(), "--delete".into(), r.name.clone()]], true));
                     }
                 }
-                // Keep the distro's binary (forge never builds it), or let forge build it
-                // again. Not installed yet: only flagged here, Enter installs it so.
-                KeyCode::Char('b') if ctrl && matches!(app.view, View::Install | View::Remove) => {
-                    let (mut on, mut off) = (vec![], vec![]);
-                    for n in app.targets() {
-                        let installed = data.installed.iter().any(|p| p.name == n);
-                        if !installed && !data.cfg.is_prebuilt(&n) {
-                            // Only a distro has binaries to keep (the AUR has none).
-                            if data.repo.iter().any(|sp| sp.pkg.name == n && data.cfg.is_upstream(&sp.repo)) && !app.prebuilt.remove(&n) {
-                                app.prebuilt.insert(n);
-                            }
-                        } else if data.cfg.is_prebuilt(&n) {
-                            off.push(n)
-                        } else {
-                            on.push(n)
-                        }
-                    }
-                    let mut cmds = vec![];
-                    if !on.is_empty() {
-                        cmds.push([vec!["prebuilt".to_string()], on].concat());
-                    }
-                    if !off.is_empty() {
-                        cmds.push([vec!["unprebuilt".to_string()], off].concat());
-                    }
-                    if !cmds.is_empty() {
-                        action = Some((cmds, false));
-                    }
-                }
                 KeyCode::Char('z') if ctrl && app.view == View::History => action = Some((vec![vec!["undo".into()]], true)),
                 KeyCode::Char('r') if ctrl => action = Some((vec![vec!["refresh".into(), "--quiet".into()]], false)),
                 // As SPM's package menu: flip why it's installed (explicit ↔ dependency).
@@ -1849,17 +1804,8 @@ fn run(cli: &Cli, start: Option<View>, query: &str) -> Result<()> {
                         // Something newer than the last update: update first, so it
                         // goes in against the libraries it was built with.
                         View::Install if !t.is_empty() => {
-                            // Flagged with Ctrl+B: the distro's binaries, kept that way.
-                            let (pre, t): (Vec<String>, Vec<String>) = t.into_iter().partition(|n| app.prebuilt.contains(n));
-                            let pre_install = (!pre.is_empty()).then(|| [vec!["install".to_string(), "--prebuilt".into()], pre].concat());
                             let install = [vec!["install".to_string()], t.clone()].concat();
-                            let mut cmds: Vec<Vec<String>> = pre_install.into_iter().collect();
-                            if t.iter().any(|n| data.is_new(n)) {
-                                cmds.extend([vec!["update".into()], install]);
-                            } else if !t.is_empty() {
-                                cmds.push(install);
-                            }
-                            app.prebuilt.clear();
+                            let cmds = if t.iter().any(|n| data.is_new(n)) { vec![vec!["update".into()], install] } else { vec![install] };
                             Some((cmds, true))
                         }
                         View::Remove | View::Orphans if !t.is_empty() => {

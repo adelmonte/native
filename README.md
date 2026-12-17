@@ -6,11 +6,10 @@ updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and config files that
 merge instead of piling up beside yours.
 
-It takes pacman's place: it installs the same `.pkg.tar.zst` packages and
-runs the same ALPM hooks and install scripts, from forge's repo. Its own
-database is `/var/lib/native/native.db`; nothing of pacman's is kept or
-needed. `makepkg` keeps working: the `makepkg` package asks native wherever
-it used to ask pacman.
+It installs `.pkg.tar.zst` packages and runs their hooks and install
+scripts, from forge's repo. Its database is `/var/lib/native/native.db`.
+`makepkg` keeps working: the `makepkg` package asks native what is installed
+and has it install what a build needs.
 
 ## Commands
 
@@ -26,7 +25,7 @@ native unhold <pkg>
 native clean [--keep N]         cached packages, keeping installed and N older versions
 native search [words] [-q]
 
-native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--prebuilt|--upgradable]
+native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--upgradable]
 native mark <pkg>... --dep|--explicit
 native check [<pkg>] [--full]   installed files against the packages
 native info <pkg>               details, note, who needs it
@@ -37,8 +36,6 @@ native owns <path|command>
 native history [<pkg>] [-n N]
 
 native diff [<path>]            your config files against the package defaults
-native prebuilt [<pkg>...]      keep packages as the distro's binaries; no args lists them
-native unprebuilt <pkg>...
 
 native sandbox <pkg>...         install as apps, each in its own sandbox
 native unsandbox <app>...       back onto the system; `--delete` removes them
@@ -72,8 +69,8 @@ shows your files against the defaults at any time.
   under a temporary name, then renamed into place.
 - Ctrl-C and a closed terminal don't interrupt a commit. A transaction cut
   short by a crash or power loss is finished by the next one.
-- Repo databases and packages are checked against forge's signing key, and
-  upstream packages against the distros' (`native-keyring` installs both).
+- Repo databases and packages are checked against forge's signing key
+  (`native-keyring` installs it).
 - Installing by name never goes backwards; `downgrade` does that on purpose.
 
 ## Configuration
@@ -83,12 +80,12 @@ shows your files against the defaults at any time.
 ```toml
 protect = ["glibc", "bash", "native", "init-sv"]  # never removed without --force
 hold = []            # never upgraded
-skip = []            # paths never written (NoExtract)
-keep = []            # paths never replaced once present (NoUpgrade)
+skip = []            # paths never written
+keep = []            # paths never replaced once present
 merge_configs = true # a config you and its package both changed: merge when no lines collide
 downloads = 8
 prefer = []          # taken when several packages provide a dependency
-apps_from_forge = [] # sandboxed apps whose roots take forge's builds only ("*": all)
+never = []           # packages native acts as if no repo has, even as a dependency
 
 services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 
@@ -96,44 +93,24 @@ services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 name = "forge"
 server = "http://forge.lan:8081/forge"
 
-# The distro repos: the ones forge builds against (its upstream.toml, fetched
-# on every refresh), each through this machine's mirrorlist for its distro.
-upstream_from = "forge"
-
-[mirrorlists]
-arch = "/etc/pacman.d/mirrorlist"
-artix = "/etc/pacman.d/mirrorlist-artix"
-
 # The forge command's settings when builds run on another machine.
 [forge]
 server = "user@forge.lan"
 remote_command = "sudo forge"
 ```
 
-The distro repos are for what forge doesn't build yet and for sandboxed
-apps. Without `upstream_from`, list them yourself, in order:
+Repos are read in the order given: the first that has a package is where it
+installs from. Sandboxed apps install from the same repos.
 
-```toml
-[[upstream]]
-name = "extra"
-distro = "arch"      # or mirrorlist = "/etc/pacman.d/mirrorlist"
-```
+## Without systemd
 
-A repo marked `sandboxed = true` (in forge's list or yours) is fetched, but
-only sandboxed apps install from it; the system never sees its packages.
+native keeps systemd off the system and fits packages made for it:
 
-## Arch and Artix packages
-
-Packages from the distro repos are made for systemd and the usual inits.
-native fits them to this system:
-
-- **Rules** ship in `/usr/share/native/compat.toml`. `never` lists packages
-  native acts as if no repo has, even as a dependency: systemd, other inits
-  and their per-service packages. `stand_in` maps dependencies onto the
-  packages that meet them here (`systemd-libs` → `libudev` + `libelogind`).
-  A package that needs systemd itself is refused, and native says why.
-  `/etc/native.toml` adds to both lists: `"!name"` in its `never` takes a name
-  back out, and its stand-ins replace the shipped ones.
+- **`never`** lists packages native acts as if no repo has, even as a
+  dependency (patterns; a later `"!name"` takes a name back out).
+  **`[stand_in]`** maps dependencies onto the packages that meet them here
+  (`"systemd-libs" = ["libudev", "libelogind"]`). A package that needs a
+  `never` package with no stand-in is refused, and native says why.
 - **Install scripts and hooks** that call `systemctl`, `systemd-sysusers`,
   `systemd-tmpfiles`, `systemd-hwdb` or `systemd-detect-virt` get stand-ins
   while they run: the sysusers and tmpfiles calls go to esysusers and

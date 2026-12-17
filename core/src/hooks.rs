@@ -1,4 +1,4 @@
-//! Package hooks, in pacman's format (alpm-hooks(5)), so the hooks packages
+//! Package hooks, in the alpm-hooks(5) format, so the hooks packages
 //! already ship keep working: ldconfig, depmod, icon caches, schemas, ...
 
 use anyhow::{Context, Result, bail};
@@ -183,7 +183,7 @@ pub fn run(hooks: &[Hook], pre: bool, changes: &Changes, root: &Path) -> Result<
 }
 
 /// Bash functions standing in for systemd's commands where they're missing,
-/// put ahead of install scripts and of hooks that call them: Arch's scripts
+/// put ahead of install scripts and of hooks that call them: such scripts
 /// enable units and create users and directories through these.
 /// systemd-sysusers and systemd-tmpfiles hand over to esysusers and
 /// etmpfiles; systemctl does nothing, and says nothing is running.
@@ -239,9 +239,9 @@ pub fn chrooted(root: &Path, argv: &[String]) -> Command {
     if Path::new("/usr/bin/bwrap").exists() {
         let mut c = Command::new("bwrap");
         c.arg("--bind").arg(root).arg("/").args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--chdir", "/"]);
-        // Install scripts call vercmp, which comes with pacman; an app root
-        // has none. The host's (libc only) goes in through the tmpfs, last on
-        // PATH, so nothing is left in the root.
+        // Install scripts call vercmp; an app root has none. The host's
+        // (libc only) goes in through the tmpfs, last on PATH, so nothing is
+        // left in the root.
         if Path::new("/usr/bin/vercmp").exists() {
             c.args(["--ro-bind", "/usr/bin/vercmp", "/tmp/.native/vercmp", "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/tmp/.native"]);
         }
@@ -253,7 +253,7 @@ pub fn chrooted(root: &Path, argv: &[String]) -> Command {
     c
 }
 
-/// pacman's matching: the last pattern that matches decides; a leading '!'
+/// The last pattern that matches decides; a leading '!'
 /// makes a match exclude the item.
 pub fn patterns_match(patterns: &[String], item: &str) -> bool {
     for p in patterns.iter().rev() {

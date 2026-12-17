@@ -1,7 +1,7 @@
 //! Downloading repo databases and packages, and checking them: the sha256
 //! the repo lists, and forge's signature.
 
-use crate::config::{Config, Repo, Upstream, in_root};
+use crate::config::{Config, Repo, in_root};
 use crate::syncdb::{self, SyncPkg};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -139,37 +139,15 @@ pub fn sha256(path: &Path) -> Result<String> {
 pub struct RepoStatus {
     pub name: String,
     pub packages: usize,
-    pub upstream: bool,
-    /// Only sandboxed apps install from it.
-    pub apps: bool,
-    /// Downloaded a newer database (false: unchanged, or the old copy kept).
+    /// Downloaded a newer database (false: unchanged).
     pub updated: bool,
-    /// Why the old copy is in use, when a refresh failed.
-    pub stale: Option<String>,
-}
-
-static APPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether the lists include the repos only sandboxed apps install from:
-/// `native sandbox` and an app's update turn it on, nothing else.
-pub fn for_apps(on: bool) {
-    APPS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-fn wanted(r: &crate::config::Repo) -> bool {
-    !r.apps || APPS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-fn wanted_upstream(u: &Upstream) -> bool {
-    !u.apps || APPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn refresh(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
     Ok(refresh_report(cfg, root, &mut |_| {})?.0)
 }
 
-/// Refresh every repo: forge's must work; an upstream repo that can't be
-/// reached keeps its last copy. `each` hears about each repo as it's done.
+/// Refresh every repo. `each` hears about each repo as it's done.
 pub fn refresh_report(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStatus)) -> Result<(Vec<SyncPkg>, Vec<RepoStatus>)> {
     refresh_into(cfg, root, &in_root(root, &cfg.repo_dir), each)
 }
@@ -188,7 +166,7 @@ pub fn refresh_preview(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStat
     let main = in_root(root, &cfg.repo_dir);
     let dir = preview_dir(cfg, root);
     std::fs::create_dir_all(&dir)?;
-    for name in cfg.repos.iter().map(|r| &r.name).chain(cfg.upstream.iter().map(|u| &u.name)) {
+    for name in cfg.repos.iter().map(|r| &r.name) {
         for f in [format!("{name}.db"), format!("{name}.db.sig")] {
             let (from, to) = (main.join(&f), dir.join(&f));
             if mtime(&from) > mtime(&to) {
@@ -215,29 +193,25 @@ pub fn last_checked(cfg: &Config, root: &Path) -> Option<std::time::SystemTime> 
 /// whether any preview copy was newer: what's out there now, for looking.
 pub fn newest(cfg: &Config, root: &Path) -> Result<(Vec<SyncPkg>, bool)> {
     let (dbs, newer) = newest_dbs(cfg, root)?;
-    Ok((prebuilt_first(cfg, read_dbs(&dbs)?), newer))
+    Ok((ruled(cfg, read_dbs(&dbs)?), newer))
 }
 
-type Dbs<'a> = Vec<(&'a str, PathBuf, bool)>;
+type Dbs<'a> = Vec<(&'a str, PathBuf)>;
 
 fn newest_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<(Dbs<'a>, bool)> {
     let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
     let mut dbs = vec![];
     let mut newer = false;
-    let names = cfg.repos.iter().filter(|r| wanted(r)).map(|r| (&r.name, !r.apps)).chain(cfg.upstream.iter().filter(|u| wanted_upstream(u)).map(|u| (&u.name, false)));
-    for (name, required) in names {
+    for name in cfg.repos.iter().map(|r| &r.name) {
         let f = format!("{name}.db");
         let (a, b) = (main.join(&f), preview.join(&f));
         let use_preview = mtime(&b) > mtime(&a);
         newer |= use_preview;
         let db = if use_preview { b } else { a };
         if !db.exists() {
-            if required {
-                bail!("no {name} database yet; run `native update` first");
-            }
-            continue;
+            bail!("no {name} database yet; run `native update` first");
         }
-        dbs.push((name.as_str(), db, required));
+        dbs.push((name.as_str(), db));
     }
     Ok((dbs, newer))
 }
@@ -247,37 +221,28 @@ fn cached_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<Dbs<'a>> {
     let mut dbs = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
-        if !wanted(r) || (r.apps && !db.exists()) {
-            continue;
-        }
         if !db.exists() {
             bail!("no {} database yet; run `native update` first", r.name);
         }
-        dbs.push((r.name.as_str(), db, true));
-    }
-    for u in cfg.upstream.iter().filter(|u| wanted_upstream(u)) {
-        let db = dir.join(format!("{}.db", u.name));
-        if db.exists() {
-            dbs.push((u.name.as_str(), db, false));
-        }
+        dbs.push((r.name.as_str(), db));
     }
     Ok(dbs)
 }
 
 /// Read repo databases side by side, each file once, giving each one's
-/// packages by path. One that isn't required reads as empty when it can't be read.
-fn read_each(dbs: &[&(&str, PathBuf, bool)]) -> std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>> {
+/// packages by path.
+fn read_each(dbs: &[&(&str, PathBuf)]) -> std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>> {
     let mut seen = std::collections::HashSet::new();
-    let dbs: Vec<_> = dbs.iter().filter(|(_, db, _)| seen.insert(db.clone())).collect();
+    let dbs: Vec<_> = dbs.iter().filter(|(_, db)| seen.insert(db.clone())).collect();
     std::thread::scope(|s| {
-        let hs: Vec<_> = dbs.iter().map(|(name, db, required)| (db, s.spawn(move || if *required { syncdb::read(name, db) } else { Ok(syncdb::read(name, db).unwrap_or_default()) }))).collect();
+        let hs: Vec<_> = dbs.iter().map(|(name, db)| (db, s.spawn(move || syncdb::read(name, db)))).collect();
         hs.into_iter().map(|(db, h)| (db.clone(), h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading a repo database panicked"))))).collect()
     })
 }
 
 fn gather(dbs: &Dbs, read: &mut std::collections::HashMap<PathBuf, Result<Vec<SyncPkg>>>) -> Result<Vec<SyncPkg>> {
     let mut all = vec![];
-    for (_, db, _) in dbs {
+    for (_, db) in dbs {
         all.extend(read.remove(db).context("a repo database went unread")??);
     }
     Ok(all)
@@ -296,28 +261,19 @@ pub fn newest_and_installable(cfg: &Config, root: &Path) -> (Result<(Vec<SyncPkg
     let mut read = read_each(&both);
     let installable = cached.and_then(|dbs| {
         let mut versions = std::collections::HashMap::new();
-        // A prebuilt name's forge build counts only where no distro has it.
-        let mut later = vec![];
-        for (_, db, _) in &dbs {
+        for (_, db) in &dbs {
             match read.get(db).context("a repo database went unread")? {
                 Ok(pkgs) => {
                     for sp in pkgs {
-                        if cfg.is_prebuilt(&sp.pkg.name) && !cfg.is_upstream(&sp.repo) {
-                            later.push(sp);
-                            continue;
-                        }
                         versions.entry(sp.pkg.name.clone()).or_insert_with(|| sp.pkg.version.clone());
                     }
                 }
                 Err(e) => bail!("{e:#}"),
             }
         }
-        for sp in later {
-            versions.entry(sp.pkg.name.clone()).or_insert_with(|| sp.pkg.version.clone());
-        }
         Ok(versions)
     });
-    let newest = newest.and_then(|(dbs, newer)| Ok((prebuilt_first(cfg, gather(&dbs, &mut read)?), newer)));
+    let newest = newest.and_then(|(dbs, newer)| Ok((ruled(cfg, gather(&dbs, &mut read)?), newer)));
     (newest, installable)
 }
 
@@ -333,31 +289,6 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     let mut report = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
-        // An apps-only repo is fetched for the apps, softly: it never holds up the system.
-        if r.apps {
-            let mut fresh = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db);
-            if cfg.verify && db.exists() {
-                let sig = dir.join(format!("{}.db.sig", r.name));
-                let checked = (|| {
-                    if matches!(fresh, Ok(true)) || !sig.exists() {
-                        download(&format!("{}/{}.db.sig", r.server, r.name), &sig)?;
-                    }
-                    verify_sig(cfg, root, &db, &sig)
-                })();
-                if let Err(e) = checked {
-                    let _ = std::fs::remove_file(&db);
-                    fresh = Err(e);
-                }
-            }
-            let pkgs = if db.exists() { syncdb::read(&r.name, &db).unwrap_or_default() } else { vec![] };
-            let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, apps: true, updated: matches!(fresh, Ok(true)), stale: fresh.err().map(|e| format!("{e:#}")) };
-            each(&st);
-            report.push(st);
-            if wanted(r) {
-                all.extend(pkgs);
-            }
-            continue;
-        }
         let updated = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db)?;
         if cfg.verify {
             let sig = dir.join(format!("{}.db.sig", r.name));
@@ -368,49 +299,13 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         }
         let pkgs = syncdb::read(&r.name, &db)?;
         fetch_flags(cfg, root, &dir, r);
-        let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), upstream: false, apps: false, updated, stale: None };
+        let st = RepoStatus { name: r.name.clone(), packages: pkgs.len(), updated };
         each(&st);
         report.push(st);
         all.extend(pkgs);
     }
-    let fetched = fetch_upstream_list(cfg, root);
-    let upstream = match &fetched {
-        Ok(Some(list)) => list.clone(),
-        _ => cfg.upstream.clone(),
-    };
-    if let Err(e) = fetched {
-        let st = RepoStatus { name: format!("{}'s repo list", cfg.upstream_from), packages: 0, upstream: true, apps: false, updated: false, stale: Some(format!("{e:#}")) };
-        each(&st);
-        report.push(st);
-    }
-    for u in &upstream {
-        let db = dir.join(format!("{}.db", u.name));
-        let mut last_err = None;
-        let mut updated = false;
-        let servers = mirrors(root, u);
-        for server in servers.iter().take(3) {
-            match download_if_newer(&format!("{server}/{}.db", u.name), &db) {
-                Ok(fresh) => {
-                    updated = fresh;
-                    last_err = None;
-                    break;
-                }
-                Err(e) => last_err = Some(format!("{e:#}")),
-            }
-        }
-        if servers.is_empty() {
-            last_err = Some(format!("no servers in {}", u.mirrorlist.display()));
-        }
-        let pkgs = if db.exists() { syncdb::read(&u.name, &db).unwrap_or_default() } else { vec![] };
-        let st = RepoStatus { name: u.name.clone(), packages: pkgs.len(), upstream: true, apps: u.apps, updated, stale: last_err };
-        each(&st);
-        report.push(st);
-        if wanted_upstream(u) {
-            all.extend(pkgs);
-        }
-    }
     std::fs::write(dir.join(".checked"), b"")?;
-    Ok((prebuilt_first(cfg, all), report))
+    Ok((ruled(cfg, all), report))
 }
 
 /// A repo's flags.toml (what forge built each package with), signed like
@@ -448,7 +343,7 @@ pub struct BuildFlags {
 pub fn build_flags(cfg: &Config, root: &Path) -> std::collections::HashMap<String, BuildFlags> {
     let (main, preview) = (in_root(root, &cfg.repo_dir), preview_dir(cfg, root));
     let mut all = std::collections::HashMap::new();
-    for r in cfg.repos.iter().filter(|r| !r.apps) {
+    for r in &cfg.repos {
         let name = format!("{}.flags.toml", r.name);
         let file = if mtime(&preview.join(&name)) > mtime(&main.join(&name)) { preview.join(&name) } else { main.join(&name) };
         let Ok(text) = std::fs::read_to_string(file) else { continue };
@@ -463,43 +358,8 @@ pub fn build_flags(cfg: &Config, root: &Path) -> std::collections::HashMap<Strin
     all
 }
 
-/// Fetch the upstream list `upstream_from` names (upstream.toml beside its
-/// database, signed like it) and read it. None: not set.
-fn fetch_upstream_list(cfg: &Config, root: &Path) -> Result<Option<Vec<Upstream>>> {
-    if cfg.upstream_from.is_empty() {
-        return Ok(None);
-    }
-    let r = cfg.repos.iter().find(|r| r.name == cfg.upstream_from).with_context(|| format!("upstream_from = \"{}\": no such repo", cfg.upstream_from))?;
-    let path = cfg.upstream_file(root);
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    let new = PathBuf::from(format!("{}.new", path.display()));
-    download(&format!("{}/upstream.toml", r.server), &new)?;
-    if cfg.verify {
-        let sig = PathBuf::from(format!("{}.sig", new.display()));
-        download(&format!("{}/upstream.toml.sig", r.server), &sig)?;
-        let ok = verify_sig(cfg, root, &new, &sig);
-        let _ = std::fs::remove_file(&sig);
-        if let Err(e) = ok {
-            let _ = std::fs::remove_file(&new);
-            return Err(e);
-        }
-    }
-    std::fs::rename(&new, &path)?;
-    cfg.published_upstream(root)
-}
-
-/// An upstream repo's servers from its mirrorlist, in order.
-pub fn mirrors(root: &Path, u: &Upstream) -> Vec<String> {
-    let text = std::fs::read_to_string(in_root(root, &u.mirrorlist)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| l.split('#').next()?.trim().strip_prefix("Server"))
-        .filter_map(|l| l.trim_start().strip_prefix('='))
-        .map(|l| l.trim().replace("$repo", &u.name).replace("$arch_v3", "x86_64_v3").replace("$arch", "x86_64").trim_end_matches('/').to_string())
-        .collect()
-}
-
 pub fn cached(cfg: &Config, root: &Path) -> Result<Vec<SyncPkg>> {
-    Ok(prebuilt_first(cfg, read_dbs(&cached_dbs(cfg, root)?)?))
+    Ok(ruled(cfg, read_dbs(&cached_dbs(cfg, root)?)?))
 }
 
 /// Names, and what they provide, that `never` took out of the lists read so far.
@@ -510,9 +370,8 @@ pub fn hidden(name: &str) -> bool {
     HIDDEN.lock().unwrap().contains(name)
 }
 
-/// Names in `prebuilt` install from the distro: other repos' builds of them
-/// are left out wherever an upstream repo has the name.
-fn prebuilt_first(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
+/// The lists as `never` and `stand_in` leave them.
+fn ruled(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
     // `never`: gone from every list, so nothing can pick them, a dependency included.
     let mut hidden = HIDDEN.lock().unwrap();
     all.retain(|sp| {
@@ -527,43 +386,17 @@ fn prebuilt_first(cfg: &Config, mut all: Vec<SyncPkg>) -> Vec<SyncPkg> {
     for sp in &mut all {
         cfg.adapt(&mut sp.pkg);
     }
-    if cfg.prebuilt.is_empty() {
-        return all;
-    }
-    let distro: std::collections::HashSet<String> =
-        all.iter().filter(|sp| cfg.is_upstream(&sp.repo) && cfg.is_prebuilt(&sp.pkg.name)).map(|sp| sp.pkg.name.clone()).collect();
-    all.retain(|sp| cfg.is_upstream(&sp.repo) || !distro.contains(&sp.pkg.name));
     all
 }
 
 pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
-    let (servers, keyring): (Vec<String>, PathBuf) = match cfg.repos.iter().find(|r| r.name == p.repo) {
-        Some(Repo { server, .. }) => (vec![server.clone()], cfg.keyring.clone()),
-        None => {
-            let u = cfg.upstream.iter().find(|u| u.name == p.repo).context("package from an unknown repo")?;
-            (mirrors(root, u).into_iter().take(3).collect(), cfg.upstream_keyring.clone())
-        }
-    };
+    let server = cfg.repos.iter().find(|r| r.name == p.repo).map(|r| r.server.clone()).context("package from an unknown repo")?;
     let dir = in_root(root, &cfg.cache_dir);
     std::fs::create_dir_all(&dir)?;
     let file = dir.join(&p.filename);
     let fresh = !file.exists() || (!p.sha256.is_empty() && sha256(&file)? != p.sha256);
-    let mut server = servers.first().cloned().context("no servers for this repo")?;
     if fresh {
-        let mut last = None;
-        for s in &servers {
-            match download(&format!("{s}/{}", p.filename), &file) {
-                Ok(()) => {
-                    server = s.clone();
-                    last = None;
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        if let Some(e) = last {
-            return Err(e);
-        }
+        download(&format!("{server}/{}", p.filename), &file)?;
     }
     if !p.sha256.is_empty() && sha256(&file)? != p.sha256 {
         let _ = std::fs::remove_file(&file);
@@ -574,7 +407,7 @@ pub fn package(cfg: &Config, root: &Path, p: &SyncPkg) -> Result<PathBuf> {
         if fresh || !sig.exists() {
             download(&format!("{server}/{}.sig", p.filename), &sig)?;
         }
-        verify_with(root, &keyring, &file, &sig)?;
+        verify_with(root, &cfg.keyring, &file, &sig)?;
     }
     Ok(file)
 }

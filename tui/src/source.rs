@@ -1,7 +1,6 @@
 //! The source viewer (Ctrl+P): a package's PKGBUILD, patches and other
 //! files from forge's tree, how forge builds it, its newest build log and
-//! what its origin changed since. For an AUR package forge doesn't have
-//! yet, the files from the AUR: what forge would build.
+//! what its origin changed since.
 
 use crate::{BLUE, BORDER, DIM, FROST, GREEN, PURPLE, RED, SELECT, SNOW, YELLOW};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -64,7 +63,7 @@ pub struct Source {
     pkg: String,
     /// The tree's name for it, once forge answered.
     base: String,
-    /// Where the PKGBUILD comes from: artix, arch, the AUR…
+    /// Where the PKGBUILD comes from.
     origin: String,
     head: Vec<Line<'static>>,
     /// In the order shown.
@@ -107,7 +106,7 @@ fn kind_of(name: &str) -> Kind {
 /// The origin's bookkeeping, not part of the PKGBUILD: .SRCINFO (which only
 /// repeats the PKGBUILD), licences of the packaging, CI files, signing keys.
 fn bookkeeping(name: &str) -> bool {
-    matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md") || ["LICENSES/", ".artixlinux/", "keys/"].iter().any(|p| name.starts_with(p))
+    matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md") || ["LICENSES/", "keys/"].iter().any(|p| name.starts_with(p))
 }
 
 /// A tree file as the list shows it: its section, place in it, name and what it is.
@@ -246,7 +245,7 @@ impl Source {
             facts.push(("no Rust target-cpu".into(), YELLOW));
         }
         if o["stock_flags"] == Value::Bool(true) {
-            facts.push(("distro's own flags".into(), YELLOW));
+            facts.push(("stock flags".into(), YELLOW));
         }
         if let Some(j) = o["jobs"].as_u64() {
             facts.push((format!("{j} jobs"), SNOW));

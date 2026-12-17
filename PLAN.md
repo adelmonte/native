@@ -8,22 +8,21 @@ are made; what's built is described in README.md and SANDBOX.md.
 
 - **Name:** `native`, after Native Linux: the command, `/etc/native.toml`,
   `/var/lib/native`.
-- **Language:** Rust. A new program, not a fork of pacman's C code.
+- **Language:** Rust.
 - **Formats kept:** `.pkg.tar.zst` packages, PKGBUILDs and makepkg.
 - **Local database:** SQLite, one file, `/var/lib/native/native.db`.
 - **The tree is ours.** Every PKGBUILD in forge is written and kept by us.
   No origins are followed or merged; new upstream versions come from
   forge's release checks.
-- **No `.pacnew` files.** Package defaults live in `/usr/share/defaults/`, and
+- **No copies beside config files.** Package defaults live in `/usr/share/defaults/`, and
   `/etc` holds only what you changed. `native diff` shows what you changed.
 
 ## The tree: building from its own packages only
 
 The aim is one tree, built entirely from source, with no hidden dependency on
 Arch or Artix binaries. Today forge's build chroot still takes build
-dependencies the tree lacks from Arch's `core` and `extra`, and sandboxed
-apps take distro binaries. A `native tree check` (run by the daemon every
-cycle) would prove the system part:
+dependencies the tree lacks from Arch's `core` and `extra`. A `native tree
+check` (run by the daemon every cycle) would prove the system part:
 
 1. **Closure:** every `depends`, `makedepends` and `checkdepends` resolves to a
    package in the tree (or a `provides` of one).
@@ -44,10 +43,6 @@ the remaining build tools to the tree, worst-offender first, until
 
 Later: a scheduled full rebuild in dependency order, to catch packages that
 only build because of something stale in the chroot.
-
-Once that holds, native's Arch and Artix handling (`compat.toml`, the
-systemd stand-ins for install scripts, `[mirrorlists]` and upstream repos)
-has nothing left to do for the system, only for sandboxed apps.
 
 ## Writing PKGBUILDs (`native add <url>`)
 
@@ -74,9 +69,7 @@ server over SSH as `forge` does today: `native drop`, `native status`,
 
 ## TUI
 
-The Install tab lists forge's repo and the distro repos; the AUR is gone.
-Something only a distro has installs as its binary until a PKGBUILD for it
-goes into the tree with `forge add`. Open: a shared repo of generic builds
+The Install tab lists forge's repos. Open: a shared repo of generic builds
 that others contribute to would give the tab more to browse.
 
 ## Open questions

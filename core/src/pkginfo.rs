@@ -69,7 +69,7 @@ impl Dep<'_> {
 
     /// Does this package (by its name, version and provides) satisfy the
     /// dependency? A provide without a version never satisfies a versioned
-    /// dependency, as in pacman.
+    /// dependency.
     pub fn satisfied_by(&self, p: &Package) -> bool {
         if p.name == self.name && self.allows(&p.version) {
             return true;

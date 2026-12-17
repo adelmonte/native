@@ -1,4 +1,4 @@
-//! Package version comparison, the same rules as pacman's `alpm_pkg_vercmp`.
+//! Package version comparison, by the rules of `vercmp`.
 
 use std::cmp::Ordering;
 
@@ -93,8 +93,8 @@ mod tests {
     use Ordering::*;
 
     #[test]
-    fn matches_pacman() {
-        // Cases from pacman's test/util/vercmptest.sh.
+    fn matches_vercmp() {
+        // Cases from vercmp's own tests.
         let cases = [
             ("1.5.0", "1.5.0", Equal),
             ("1.5.1", "1.5.0", Greater),
