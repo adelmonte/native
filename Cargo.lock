@@ -1037,6 +1037,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-build"
+version = "0.2.4"
+dependencies = [
+ "anyhow",
+ "clap",
+]
+
+[[package]]
 name = "native-core"
 version = "0.2.4"
 dependencies = [

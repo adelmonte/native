@@ -1,0 +1,10 @@
+[package]
+name = "native-build"
+version.workspace = true
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Builds a package from its build file"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
