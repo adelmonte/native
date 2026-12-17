@@ -155,12 +155,14 @@ own in this repository (`builder/`). It reads the same build files
 native-build info [dir]     what a build file says: its fields, then each package's own
 native-build fetch [dir]    fetch the sources and check them against the checksums and keys
 native-build build [dir]    fetch and check, lay the sources out, run prepare(), build(),
-                            check() and each package function
+                            check() and each package function, tidy what they installed
+                            and pack each package into <name>-<version>-<arch>.pkg.tar.zst
 ```
 
 `--sources DIR` is where fetched sources are kept, `--work DIR` where the
-build happens, `--offline` downloads nothing, `--no-check` leaves check()
-out, `--list` prints every file of each built package.
+build happens, `--out DIR` where the package files go, `--offline` downloads
+nothing, `--no-check` leaves check() out, `--list` prints every file of each
+built package.
 
 A build file is bash, so reading it runs it: in a sandbox with the system
 read-only, no network and an empty /tmp. Its functions run in a sandbox too:
@@ -183,8 +185,13 @@ makeflags = "-j16"
 options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
 ```
 
-Stripping, compressing man pages and packing the result are still makepkg's
-job until the builder does them.
+What `options` control once the package functions have run: `strip`
+(programs and libraries lose their symbols), `zipman` (man and info pages are
+gzipped), `purge` (the files named in `purge` go), `docs`, `libtool`,
+`staticlibs` and `emptydirs` (off: documentation, `.la` files, a static
+library beside its shared one, and empty directories go). `lto` and `debug`
+add their flags to the build. Not done yet: the separate `-debug` package a
+build file's `debug` option asks for, and running `pkgver()`.
 
 ## Building native
 

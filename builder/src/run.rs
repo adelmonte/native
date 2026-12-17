@@ -29,6 +29,8 @@ pub struct Build<'a> {
 impl Build<'_> {
     fn src(&self) -> PathBuf { self.work.join("src") }
     pub fn pkg(&self, name: &str) -> PathBuf { self.work.join("pkg").join(name) }
+    /// What a package says about itself once its function has run.
+    pub fn meta(&self, name: &str) -> PathBuf { self.work.join("meta").join(name) }
 
     fn options(&self) -> Vec<&str> {
         self.b.fields.iter().filter(|(k, _)| k == "options").map(|(_, v)| v.as_str()).collect()
@@ -40,7 +42,8 @@ impl Build<'_> {
     pub fn lay_out(&self, place: &Place) -> Result<()> {
         self.as_root(&["rm", "-rf", "--"], &[self.work.join("pkg")])?;
         let _ = std::fs::remove_dir_all(self.src());
-        for d in [self.src(), self.work.join("pkg"), self.work.join("home")] {
+        let _ = std::fs::remove_dir_all(self.work.join("meta"));
+        for d in [self.src(), self.work.join("pkg"), self.work.join("home"), self.work.join("meta")] {
             std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
         }
         let keep: Vec<&str> = self.b.fields.iter().filter(|(k, _)| k == "noextract").map(|(_, v)| v.as_str()).collect();
@@ -64,7 +67,8 @@ impl Build<'_> {
         let is_archive = Command::new("bsdtar").args(["-tf"]).arg(file).args(["-q", "*"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
         if is_archive {
             println!("  unpacking {name}");
-            if !Command::new("bsdtar").arg("-xf").arg(file).current_dir(self.src()).status()?.success() {
+            // File names in archives are UTF-8 whatever the caller's locale is.
+            if !Command::new("bsdtar").arg("-xf").arg(file).current_dir(self.src()).env("LC_CTYPE", "C.UTF-8").status()?.success() {
                 bail!("{name} couldn't be unpacked");
             }
             return Ok(());
@@ -175,7 +179,7 @@ impl Build<'_> {
         }
         c.env("startdir", dir).env("srcdir", self.src()).env("pkgdir", self.pkg(package.unwrap_or(&self.b.base)));
         if let Some(p) = package {
-            c.env("NATIVE_PACKAGE", p);
+            c.env("NATIVE_PACKAGE", p).env("NATIVE_META", self.meta(p));
         }
         Ok(c)
     }

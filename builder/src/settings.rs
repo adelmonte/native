@@ -16,6 +16,16 @@ pub struct Settings {
     pub debug_rustflags: String,
     pub makeflags: String,
     pub packager: String,
+    /// strip's arguments for programs, shared libraries and static ones.
+    pub strip_binaries: String,
+    pub strip_shared: String,
+    pub strip_static: String,
+    /// Where man and info pages are (compressed with `zipman`), where
+    /// documentation is (removed with `!docs`), and what `purge` removes:
+    /// a path, or a file name with `*`.
+    pub man_dirs: Vec<String>,
+    pub doc_dirs: Vec<String>,
+    pub purge: Vec<String>,
     /// What holds unless a build file's `options` says otherwise.
     pub options: Vec<String>,
 }
@@ -34,6 +44,12 @@ impl Default for Settings {
             debug_rustflags: "-C debuginfo=2".into(),
             makeflags: format!("-j{jobs}"),
             packager: "Unknown Packager".into(),
+            strip_binaries: "--strip-all".into(),
+            strip_shared: "--strip-unneeded".into(),
+            strip_static: "--strip-debug".into(),
+            man_dirs: ["usr/man", "usr/info", "usr/share/man", "usr/share/info", "usr/local/man", "usr/local/info", "usr/local/share/man", "usr/local/share/info"].map(String::from).to_vec(),
+            doc_dirs: ["usr/doc", "usr/share/doc", "usr/share/gtk-doc", "usr/local/doc", "usr/local/share/doc", "usr/local/share/gtk-doc"].map(String::from).to_vec(),
+            purge: ["usr/info/dir", "usr/share/info/dir", ".packlist", "*.pod"].map(String::from).to_vec(),
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
         }
     }
@@ -56,13 +72,18 @@ impl Settings {
             (&mut s.debug_rustflags, "debug_rustflags"),
             (&mut s.makeflags, "makeflags"),
             (&mut s.packager, "packager"),
+            (&mut s.strip_binaries, "strip_binaries"),
+            (&mut s.strip_shared, "strip_shared"),
+            (&mut s.strip_static, "strip_static"),
         ] {
             if let Some(v) = build.get(key).and_then(|v| v.as_str()) {
                 *slot = v.to_string();
             }
         }
-        if let Some(list) = build.get("options").and_then(|v| v.as_array()) {
-            s.options = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        for (slot, key) in [(&mut s.options, "options"), (&mut s.man_dirs, "man_dirs"), (&mut s.doc_dirs, "doc_dirs"), (&mut s.purge, "purge")] {
+            if let Some(list) = build.get(key).and_then(|v| v.as_array()) {
+                *slot = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+            }
         }
         Ok(s)
     }

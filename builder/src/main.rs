@@ -1,4 +1,5 @@
 mod buildfile;
+mod pack;
 mod run;
 mod settings;
 mod source;
@@ -65,8 +66,31 @@ enum Cmd {
         /// Print every file of each built package
         #[arg(long)]
         list: bool,
+        /// Where the package files go
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
         #[arg(long, default_value = std::env::consts::ARCH)]
         arch: String,
+    },
+    /// Tidy and pack one built package (run by `build`, as root over the private id range)
+    #[command(hide = true)]
+    Finish {
+        path: PathBuf,
+        name: String,
+        #[arg(long)]
+        work: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        arch: String,
+        #[arg(long)]
+        epoch: u64,
+        #[arg(long)]
+        split: bool,
+        #[arg(long)]
+        base: String,
     },
 }
 
@@ -107,7 +131,7 @@ fn run() -> Result<()> {
             println!("{}: {} sources fetched and checked", b.base, source::sources(&b, &arch)?.len());
             Ok(())
         }
-        Cmd::Build { path, sources, work, config, offline, no_check, no_sandbox, list, arch } => {
+        Cmd::Build { path, sources, work, config, offline, no_check, no_sandbox, list, out, arch } => {
             let file = if path.is_dir() { path.join("PKGBUILD") } else { path }.canonicalize()?;
             let b = buildfile::read(&file, &arch)?;
             let dir = file.parent().unwrap().to_path_buf();
@@ -123,12 +147,31 @@ fn run() -> Result<()> {
             let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: !no_check, sandbox: !no_sandbox };
             build.lay_out(&place)?;
             build.run()?;
+            let out = out.unwrap_or_else(|| dir.clone());
+            let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|e| e.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
             for (name, _) in &b.packages {
-                println!("{name}: built in {}", build.pkg(name).display());
+                let mut finish = build.root();
+                finish.arg(std::env::current_exe()?).arg("finish").arg(&file).arg(name);
+                finish.arg("--work").arg(&build.work).arg("--out").arg(&out).arg("--config").arg(&config).args(["--arch", &arch, "--base", &b.base, "--epoch", &epoch.to_string()]);
+                if b.packages.len() > 1 {
+                    finish.arg("--split");
+                }
+                if !finish.status()?.success() {
+                    anyhow::bail!("{name} couldn't be packed");
+                }
                 if list {
                     println!("{}", build.listing(name)?);
                 }
             }
+            Ok(())
+        }
+        Cmd::Finish { path, name, work, out, config, arch, epoch, split, base } => {
+            let settings = settings::Settings::load(&config)?;
+            let meta = pack::Meta::read(&work.join("meta").join(&name))?;
+            let dir = work.join("pkg").join(&name);
+            pack::tidy(&dir, &settings, &meta.all("options"))?;
+            let p = pack::Pack { name: &name, base: &base, split, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, work: &work, out: &out, settings: &settings, epoch };
+            println!("{}", p.pack()?.display());
             Ok(())
         }
     }
