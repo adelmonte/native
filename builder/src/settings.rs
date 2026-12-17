@@ -26,6 +26,8 @@ pub struct Settings {
     pub man_dirs: Vec<String>,
     pub doc_dirs: Vec<String>,
     pub purge: Vec<String>,
+    /// More variables for the build steps (`[build.env]`).
+    pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
     pub options: Vec<String>,
 }
@@ -50,6 +52,7 @@ impl Default for Settings {
             man_dirs: ["usr/man", "usr/info", "usr/share/man", "usr/share/info", "usr/local/man", "usr/local/info", "usr/local/share/man", "usr/local/share/info"].map(String::from).to_vec(),
             doc_dirs: ["usr/doc", "usr/share/doc", "usr/share/gtk-doc", "usr/local/doc", "usr/local/share/doc", "usr/local/share/gtk-doc"].map(String::from).to_vec(),
             purge: ["usr/info/dir", "usr/share/info/dir", ".packlist", "*.pod"].map(String::from).to_vec(),
+            env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
         }
     }
@@ -85,6 +88,9 @@ impl Settings {
                 *slot = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }
         }
+        if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
+            s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
+        }
         Ok(s)
     }
 
@@ -95,8 +101,8 @@ impl Settings {
     }
 
     /// The environment the build steps run with.
-    pub fn env(&self, own: &[&str], arch: &str) -> Vec<(&'static str, String)> {
-        let mut out = vec![("CARCH", arch.to_string()), ("CHOST", format!("{arch}-pc-linux-gnu")), ("PACKAGER", self.packager.clone())];
+    pub fn env(&self, own: &[&str], arch: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(&str, String)> = vec![("CARCH", arch.to_string()), ("CHOST", format!("{arch}-pc-linux-gnu")), ("PACKAGER", self.packager.clone())];
         // buildflags and makeflags are on unless the build file turns them off.
         let off = |name: &str| own.iter().any(|o| o.strip_prefix('!') == Some(name));
         if !off("buildflags") {
@@ -116,6 +122,13 @@ impl Settings {
         if !off("makeflags") {
             out.push(("MAKEFLAGS", self.makeflags.clone()));
         }
+        let mut out: Vec<(String, String)> = out.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        out.extend(self.env.iter().cloned());
+        // ccache's compiler links come first in PATH.
+        if self.on(own, "ccache") {
+            let path = self.env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.clone()).or_else(|| std::env::var("PATH").ok()).unwrap_or_else(|| "/usr/bin".into());
+            out.push(("PATH".into(), format!("/usr/lib/ccache/bin:{path}")));
+        }
         out
     }
 }
@@ -130,9 +143,10 @@ mod tests {
         assert!(s.on(&[], "lto") && !s.on(&["!lto"], "lto"));
         assert!(!s.on(&[], "staticlibs") && s.on(&["staticlibs"], "staticlibs"));
         let env = |own: &[&str]| s.env(own, "x86_64");
-        assert!(env(&[]).iter().any(|(k, v)| *k == "CFLAGS" && v.ends_with("-flto=auto")));
-        assert!(env(&["!lto"]).iter().any(|(k, v)| *k == "LDFLAGS" && !v.contains("lto")));
-        assert!(!env(&["!buildflags"]).iter().any(|(k, _)| *k == "CFLAGS"));
-        assert!(env(&["debug"]).iter().any(|(k, v)| *k == "CFLAGS" && v.contains(" -g")));
+        assert!(env(&[]).iter().any(|(k, v)| k == "CFLAGS" && v.ends_with("-flto=auto")));
+        assert!(env(&["!lto"]).iter().any(|(k, v)| k == "LDFLAGS" && !v.contains("lto")));
+        assert!(!env(&["!buildflags"]).iter().any(|(k, _)| k == "CFLAGS"));
+        assert!(env(&["ccache"]).iter().any(|(k, v)| k == "PATH" && v.starts_with("/usr/lib/ccache/bin:")) && !env(&[]).iter().any(|(k, _)| k == "PATH"));
+        assert!(env(&["debug"]).iter().any(|(k, v)| k == "CFLAGS" && v.contains(" -g")));
     }
 }

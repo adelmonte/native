@@ -186,6 +186,9 @@ ldflags = "…"
 ltoflags = "-flto=auto"
 makeflags = "-j16"
 options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
+
+[build.env]            # more variables for the build steps
+GOFLAGS = "-buildmode=pie"
 ```
 
 What `options` control once the package functions have run: `strip`
@@ -193,7 +196,8 @@ What `options` control once the package functions have run: `strip`
 gzipped), `purge` (the files named in `purge` go), `docs`, `libtool`,
 `staticlibs` and `emptydirs` (off: documentation, `.la` files, a static
 library beside its shared one, and empty directories go). `lto` and `debug`
-add their flags to the build. Not done yet: the separate `-debug` package a
+add their flags to the build, and `ccache` puts ccache's compilers first in
+PATH. Not done yet: the separate `-debug` package a
 build file's `debug` option asks for, and running `pkgver()`.
 
 ## Building native
