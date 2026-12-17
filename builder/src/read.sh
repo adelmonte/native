@@ -36,6 +36,10 @@ for a in "${arch[@]}"; do
     done
 done
 
+while read -r _ _ fn; do
+    [[ $fn = @(prepare|build|check|package|package_*) ]] && put "" function "$fn"
+done < <(declare -F)
+
 for name in "${pkgname[@]}"; do
     put "$name" pkgname "$name"
     fn=package_$name

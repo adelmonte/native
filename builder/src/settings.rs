@@ -1,0 +1,117 @@
+//! How packages are built here: compiler flags and what a package gets by
+//! default. The `[build]` section of the config file; a build file's
+//! `options` turn single things on or off for itself.
+
+use anyhow::{Context, Result};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub cflags: String,
+    pub cxxflags: String,
+    pub ldflags: String,
+    pub ltoflags: String,
+    pub debug_cflags: String,
+    pub rustflags: String,
+    pub debug_rustflags: String,
+    pub makeflags: String,
+    pub packager: String,
+    /// What holds unless a build file's `options` says otherwise.
+    pub options: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let cflags = "-march=x86-64 -mtune=generic -O2 -pipe -fno-plt -fexceptions -Wp,-D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security -fstack-clash-protection -fcf-protection -fno-omit-frame-pointer -mno-omit-leaf-frame-pointer";
+        Settings {
+            cflags: cflags.into(),
+            cxxflags: format!("{cflags} -Wp,-D_GLIBCXX_ASSERTIONS"),
+            ldflags: "-Wl,-O1 -Wl,--sort-common -Wl,--as-needed -Wl,-z,relro -Wl,-z,now -Wl,-z,pack-relative-relocs".into(),
+            ltoflags: "-flto=auto".into(),
+            debug_cflags: "-g".into(),
+            rustflags: "-Cforce-frame-pointers=yes".into(),
+            debug_rustflags: "-C debuginfo=2".into(),
+            makeflags: format!("-j{jobs}"),
+            packager: "Unknown Packager".into(),
+            options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
+        }
+    }
+}
+
+impl Settings {
+    /// The `[build]` section of `file`; the defaults when there is none.
+    pub fn load(file: &Path) -> Result<Settings> {
+        let mut s = Settings::default();
+        let Ok(text) = std::fs::read_to_string(file) else { return Ok(s) };
+        let all: toml::Table = text.parse().with_context(|| format!("reading {}", file.display()))?;
+        let Some(build) = all.get("build").and_then(|b| b.as_table()) else { return Ok(s) };
+        for (slot, key) in [
+            (&mut s.cflags, "cflags"),
+            (&mut s.cxxflags, "cxxflags"),
+            (&mut s.ldflags, "ldflags"),
+            (&mut s.ltoflags, "ltoflags"),
+            (&mut s.debug_cflags, "debug_cflags"),
+            (&mut s.rustflags, "rustflags"),
+            (&mut s.debug_rustflags, "debug_rustflags"),
+            (&mut s.makeflags, "makeflags"),
+            (&mut s.packager, "packager"),
+        ] {
+            if let Some(v) = build.get(key).and_then(|v| v.as_str()) {
+                *slot = v.to_string();
+            }
+        }
+        if let Some(list) = build.get("options").and_then(|v| v.as_array()) {
+            s.options = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+        }
+        Ok(s)
+    }
+
+    /// Whether `name` is on: the build file's word (`name` or `!name`) over the default.
+    pub fn on(&self, own: &[&str], name: &str) -> bool {
+        let said = |list: &mut dyn Iterator<Item = &str>| list.filter_map(|o| if o == name { Some(true) } else if o.strip_prefix('!') == Some(name) { Some(false) } else { None }).last();
+        said(&mut own.iter().copied()).or_else(|| said(&mut self.options.iter().map(String::as_str))).unwrap_or(false)
+    }
+
+    /// The environment the build steps run with.
+    pub fn env(&self, own: &[&str], arch: &str) -> Vec<(&'static str, String)> {
+        let mut out = vec![("CARCH", arch.to_string()), ("CHOST", format!("{arch}-pc-linux-gnu")), ("PACKAGER", self.packager.clone())];
+        // buildflags and makeflags are on unless the build file turns them off.
+        let off = |name: &str| own.iter().any(|o| o.strip_prefix('!') == Some(name));
+        if !off("buildflags") {
+            let (mut c, mut cxx, mut ld, mut rust) = (self.cflags.clone(), self.cxxflags.clone(), self.ldflags.clone(), self.rustflags.clone());
+            if self.on(own, "debug") {
+                c = format!("{c} {}", self.debug_cflags);
+                cxx = format!("{cxx} {}", self.debug_cflags);
+                rust = format!("{rust} {}", self.debug_rustflags);
+            }
+            if self.on(own, "lto") {
+                c = format!("{c} {}", self.ltoflags);
+                cxx = format!("{cxx} {}", self.ltoflags);
+                ld = format!("{ld} {}", self.ltoflags);
+            }
+            out.extend([("CFLAGS", c), ("CXXFLAGS", cxx), ("LDFLAGS", ld), ("RUSTFLAGS", rust)]);
+        }
+        if !off("makeflags") {
+            out.push(("MAKEFLAGS", self.makeflags.clone()));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_build_files_options_win() {
+        let s = Settings::default();
+        assert!(s.on(&[], "lto") && !s.on(&["!lto"], "lto"));
+        assert!(!s.on(&[], "staticlibs") && s.on(&["staticlibs"], "staticlibs"));
+        let env = |own: &[&str]| s.env(own, "x86_64");
+        assert!(env(&[]).iter().any(|(k, v)| *k == "CFLAGS" && v.ends_with("-flto=auto")));
+        assert!(env(&["!lto"]).iter().any(|(k, v)| *k == "LDFLAGS" && !v.contains("lto")));
+        assert!(!env(&["!buildflags"]).iter().any(|(k, _)| *k == "CFLAGS"));
+        assert!(env(&["debug"]).iter().any(|(k, v)| *k == "CFLAGS" && v.contains(" -g")));
+    }
+}

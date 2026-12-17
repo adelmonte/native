@@ -154,12 +154,37 @@ own in this repository (`builder/`). It reads the same build files
 ```
 native-build info [dir]     what a build file says: its fields, then each package's own
 native-build fetch [dir]    fetch the sources and check them against the checksums and keys
-                            (--sources DIR: where they are kept; --offline: only check)
+native-build build [dir]    fetch and check, lay the sources out, run prepare(), build(),
+                            check() and each package function
 ```
 
+`--sources DIR` is where fetched sources are kept, `--work DIR` where the
+build happens, `--offline` downloads nothing, `--no-check` leaves check()
+out, `--list` prints every file of each built package.
+
 A build file is bash, so reading it runs it: in a sandbox with the system
-read-only, no network and an empty /tmp. Running the build steps and packing
-the result are still makepkg's job until the builder does them.
+read-only, no network and an empty /tmp. Its functions run in a sandbox too:
+the system read-only, only the work directory writable (`--no-sandbox` when
+whatever runs the builder already confines the build). The package functions
+run as root over a private range of user ids, so what they install can belong
+to any user or group without fakeroot; that takes a line for you in
+`/etc/subuid` and `/etc/subgid` (`name:100000:65536`).
+
+The compiler flags and the defaults a build file's `options` turn on or off
+are the `[build]` section of `/etc/native.toml`:
+
+```toml
+[build]
+cflags = "-march=x86-64 -mtune=generic -O2 -pipe …"
+cxxflags = "…"
+ldflags = "…"
+ltoflags = "-flto=auto"
+makeflags = "-j16"
+options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
+```
+
+Stripping, compressing man pages and packing the result are still makepkg's
+job until the builder does them.
 
 ## Building native
 

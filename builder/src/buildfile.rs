@@ -17,6 +17,8 @@ pub struct BuildFile {
     pub fields: Fields,
     /// Each package it makes, with the fields its package function changes.
     pub packages: Vec<(String, Fields)>,
+    /// The functions it defines: prepare, build, check, package, package_<name>.
+    pub functions: Vec<String>,
 }
 
 impl BuildFile {
@@ -60,6 +62,7 @@ fn parse(text: &str) -> Result<BuildFile> {
         };
         match (section, key) {
             ("", "pkgbase") => b.base = value.to_string(),
+            ("", "function") => b.functions.push(value.to_string()),
             ("", _) => b.fields.push((key.to_string(), value.to_string())),
             (_, "pkgname") => b.packages.push((value.to_string(), vec![])),
             _ => match b.packages.last_mut() {

@@ -1,0 +1,191 @@
+//! Running a build: the sources laid out in the work directory, then the
+//! build file's functions, each in a sandbox.
+
+use crate::buildfile::BuildFile;
+use crate::settings::Settings;
+use crate::source::{self, Kind, Place, Source};
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const STEP: &str = include_str!("step.sh");
+
+pub struct Build<'a> {
+    pub file: &'a Path,
+    pub b: &'a BuildFile,
+    pub arch: &'a str,
+    pub settings: &'a Settings,
+    /// Holds src/ (the sources, where the functions run), pkg/<name>/ (what
+    /// each package function installs) and home/.
+    pub work: PathBuf,
+    /// Run check() too.
+    pub check: bool,
+    /// The functions run in a sandbox of their own: the system read-only,
+    /// only the work directory writable. Off when the caller already
+    /// confines the whole build.
+    pub sandbox: bool,
+}
+
+impl Build<'_> {
+    fn src(&self) -> PathBuf { self.work.join("src") }
+    pub fn pkg(&self, name: &str) -> PathBuf { self.work.join("pkg").join(name) }
+
+    fn options(&self) -> Vec<&str> {
+        self.b.fields.iter().filter(|(k, _)| k == "options").map(|(_, v)| v.as_str()).collect()
+    }
+
+    /// Start clean, and put every source where the functions expect it:
+    /// files linked into src/, archives unpacked there, git sources checked
+    /// out at what the build file names.
+    pub fn lay_out(&self, place: &Place) -> Result<()> {
+        self.as_root(&["rm", "-rf", "--"], &[self.work.join("pkg")])?;
+        let _ = std::fs::remove_dir_all(self.src());
+        for d in [self.src(), self.work.join("pkg"), self.work.join("home")] {
+            std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+        }
+        let keep: Vec<&str> = self.b.fields.iter().filter(|(k, _)| k == "noextract").map(|(_, v)| v.as_str()).collect();
+        for (s, _) in source::sources(self.b, self.arch)? {
+            let from = place.path(&s);
+            match s.kind {
+                Kind::Git => self.check_out(&s, &from)?,
+                _ => {
+                    let link = self.src().join(&s.name);
+                    std::os::unix::fs::symlink(&from, &link).with_context(|| format!("linking {}", s.name))?;
+                    if !keep.contains(&s.name.as_str()) {
+                        self.unpack(&s.name, &from)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unpack(&self, name: &str, file: &Path) -> Result<()> {
+        let is_archive = Command::new("bsdtar").args(["-tf"]).arg(file).args(["-q", "*"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+        if is_archive {
+            println!("  unpacking {name}");
+            if !Command::new("bsdtar").arg("-xf").arg(file).current_dir(self.src()).status()?.success() {
+                bail!("{name} couldn't be unpacked");
+            }
+            return Ok(());
+        }
+        // A single compressed file, such as a patch: the file itself, uncompressed.
+        let tool = match name.rsplit('.').next() {
+            Some("gz" | "z" | "Z") => "gzip",
+            Some("bz2" | "bz") => "bzip2",
+            Some("xz") => "xz",
+            Some("zst") => "zstd",
+            _ => return Ok(()),
+        };
+        let to = self.src().join(name.rsplit_once('.').unwrap().0);
+        let out = std::fs::File::create(&to)?;
+        if !Command::new(tool).arg("-dcf").arg(file).stdout(out).status()?.success() {
+            bail!("{name} couldn't be uncompressed");
+        }
+        Ok(())
+    }
+
+    fn check_out(&self, s: &Source, mirror: &Path) -> Result<()> {
+        let dir = self.src().join(&s.name);
+        println!("  checking out {}", s.name);
+        let git = |args: &[&str], at: &Path| -> Result<bool> { Ok(Command::new("git").args(args).current_dir(at).status().context("running git")?.success()) };
+        if !Command::new("git").args(["clone", "--quiet", "--origin=origin", "-s"]).arg(mirror).arg(&dir).status()?.success() {
+            bail!("{} couldn't be checked out", s.name);
+        }
+        let Some((kind, value)) = &s.fragment else { return Ok(()) };
+        let at = if kind == "branch" { format!("origin/{value}") } else { value.clone() };
+        if kind == "tag" {
+            // An annotated tag says its own name; one that says another was moved.
+            let said = Command::new("git").args(["tag", "-l", "--format=%(tag)", value]).current_dir(&dir).output()?;
+            let said = String::from_utf8_lossy(&said.stdout).trim().to_string();
+            if !said.is_empty() && said != *value {
+                bail!("{}: the tag {value} is really {said}", s.name);
+            }
+        }
+        if !git(&["checkout", "--quiet", "--force", "--no-track", "-B", "makepkg", &at, "--"], &dir)? {
+            bail!("{}: {at} couldn't be checked out", s.name);
+        }
+        Ok(())
+    }
+
+    /// prepare(), build() and check() as yourself; then each package
+    /// function as root over a private range of user ids, so the files it
+    /// installs can belong to any user or group.
+    pub fn run(&self) -> Result<()> {
+        for step in ["prepare", "build", "check"] {
+            if step == "check" && !self.check {
+                continue;
+            }
+            if self.b.functions.iter().any(|f| f == step) {
+                println!("==> {step}()");
+                if !self.step(step, None, false)?.status()?.success() {
+                    bail!("{step}() failed");
+                }
+            }
+        }
+        for (name, _) in &self.b.packages {
+            let function = if self.b.functions.iter().any(|f| *f == format!("package_{name}")) { format!("package_{name}") } else { "package".to_string() };
+            if !self.b.functions.iter().any(|f| *f == function) {
+                bail!("the build file has no {function}()");
+            }
+            println!("==> {function}()");
+            self.as_root(&["mkdir", "-p", "--"], &[self.pkg(name)])?;
+            if !self.step(&function, Some(name), true)?.status()?.success() {
+                bail!("{function}() failed");
+            }
+        }
+        Ok(())
+    }
+
+    /// A command to run as root over a private id range (`unshare` with
+    /// the ranges /etc/subuid and /etc/subgid give you).
+    pub fn root(&self) -> Command {
+        let mut c = Command::new("unshare");
+        c.args(["--user", "--map-root-user", "--map-auto", "--"]);
+        c
+    }
+
+    fn as_root(&self, cmd: &[&str], paths: &[PathBuf]) -> Result<()> {
+        if !self.root().args(cmd).args(paths).status().context("running unshare")?.success() {
+            bail!("no private range of user ids: /etc/subuid and /etc/subgid need a line for you (name:100000:65536)");
+        }
+        Ok(())
+    }
+
+    fn step(&self, function: &str, package: Option<&str>, root: bool) -> Result<Command> {
+        let dir = self.file.parent().context("a build file is in a directory")?;
+        let mut c = if root { self.root() } else { Command::new("env") };
+        if self.sandbox {
+            c.args(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/var/tmp", "--bind"]).arg(&self.work).arg(&self.work).args(["--die-with-parent", "--chdir"]).arg(dir);
+        } else if !root {
+            c = Command::new("bash");
+        }
+        if self.sandbox || root {
+            c.arg("bash");
+        }
+        c.args(["-c", STEP, "step"]).arg(self.file).arg(function);
+        c.env_clear().env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())).env("LANG", "C.UTF-8").env("HOME", self.work.join("home"));
+        for k in ["GNUPGHOME", "TERM", "SOURCE_DATE_EPOCH", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER"] {
+            if let Ok(v) = std::env::var(k) {
+                c.env(k, v);
+            }
+        }
+        for (k, v) in self.settings.env(&self.options(), self.arch) {
+            c.env(k, v);
+        }
+        c.env("startdir", dir).env("srcdir", self.src()).env("pkgdir", self.pkg(package.unwrap_or(&self.b.base)));
+        if let Some(p) = package {
+            c.env("NATIVE_PACKAGE", p);
+        }
+        Ok(c)
+    }
+
+    /// Every file of a built package, as the package function left it:
+    /// path, mode, owner and group ids.
+    pub fn listing(&self, name: &str) -> Result<String> {
+        let out = self.root().args(["find", "."]).args(["-printf", "%P\\t%M\\t%U:%G\\t%l\\n"]).current_dir(self.pkg(name)).output()?;
+        let mut lines: Vec<&str> = std::str::from_utf8(&out.stdout)?.lines().filter(|l| !l.starts_with('\t')).collect();
+        lines.sort();
+        Ok(lines.join("\n"))
+    }
+}
