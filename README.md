@@ -3,7 +3,8 @@
 A package manager for systems whose packages are built by
 [forge](https://github.com/adelmonte/forge). One CLI for installing, removing,
 updating and asking questions about packages, with notes on why each package
-is there, a full history of every change, undo, and no `.pacnew` files.
+is there, a full history of every change, undo, and config files that
+merge instead of piling up beside yours.
 
 It takes pacman's place: it installs the same `.pkg.tar.zst` packages and
 runs the same ALPM hooks and install scripts, from forge's repo. Its own
@@ -52,13 +53,18 @@ native reset <app>              permissions back to native's defaults
 under another directory. `native <command> --help` and `man native` have
 every option; [SANDBOX.md](SANDBOX.md) covers sandboxed apps.
 
-## Config files without .pacnew
+## Config files
 
 A package's config files (its `backup` list) go to `/usr/share/defaults/`.
-The copy in `/etc` is yours: it's created from the default on first install,
-follows the default on upgrades as long as you haven't changed it, and is
-never overwritten once you have. `native diff` shows what you changed, and
-when a package's default moves on under your changes, native says so.
+The copy in `/etc` is yours: it's created from the default on first install
+and follows the default on upgrades as long as you haven't changed it.
+
+Once you have changed it, an upgrade whose default changed too merges the
+default's changes into your copy when they don't touch the same lines; your
+copy as it was stays beside it as `<file>.bak`. When they do touch the same
+lines, yours is left exactly as it is and native says so. `merge_configs =
+false` turns the merging off: yours is then never written to. `native diff`
+shows your files against the defaults at any time.
 
 ## Safety
 
@@ -139,7 +145,23 @@ native fits them to this system:
   refuses to build such a package too. Units the installed version already
   has are left alone.
 
-## Building
+## Building packages
+
+`native-build` is the builder that takes makepkg's place, a program of its
+own in this repository (`builder/`). It reads the same build files
+(`PKGBUILD`). What it does so far:
+
+```
+native-build info [dir]     what a build file says: its fields, then each package's own
+native-build fetch [dir]    fetch the sources and check them against the checksums and keys
+                            (--sources DIR: where they are kept; --offline: only check)
+```
+
+A build file is bash, so reading it runs it: in a sandbox with the system
+read-only, no network and an empty /tmp. Running the build steps and packing
+the result are still makepkg's job until the builder does them.
+
+## Building native
 
 ```sh
 cd packaging && makepkg
