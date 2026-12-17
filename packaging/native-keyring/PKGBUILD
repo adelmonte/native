@@ -1,17 +1,12 @@
 # Maintainer: adelmonte
-# The keys native checks packages with: forge's, and the Arch and Artix
-# packager keys (their keyring packages' keys, minus revoked ones)
-# for what comes from upstream. Rebuild when one of those keyrings updates.
+# The key native checks packages with: forge's.
 pkgname=native-keyring
 pkgver=20261128
-pkgrel=2
-pkgdesc="Signing keys for native: forge's and the upstream distros'"
+pkgrel=7
+pkgdesc="Signing key for native: forge's"
 arch=('any')
 license=('GPL-3.0-or-later')
-makedepends=('gnupg' 'archlinux-keyring' 'artix-keyring')
-provides=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
-conflicts=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
-replaces=('archlinux-keyring' 'artix-keyring' 'cachyos-keyring')
+makedepends=('gnupg')
 source=('forge-key.txt')
 sha256sums=('722df5ffbd92f4cbdbe070815223d3da6deaa316f0128d0dd1ab233b72c1e2d2')
 
@@ -19,19 +14,10 @@ build() {
     export GNUPGHOME="$srcdir/gnupg"
     rm -rf "$GNUPGHOME"
     install -dm700 "$GNUPGHOME"
-    local k fpr
-    for k in archlinux artix; do
-        gpg --batch --quiet --import "/usr/share/pacman/keyrings/$k.gpg"
-        while read -r fpr; do
-            [[ -n $fpr ]] && gpg --batch --yes --quiet --delete-keys "$fpr" 2>/dev/null || true
-        done < "/usr/share/pacman/keyrings/$k-revoked"
-    done
-    gpg --batch --export > "$srcdir/upstream.gpg"
     gpg --dearmor < "$srcdir/forge-key.txt" > "$srcdir/forge.gpg"
-    [[ -s $srcdir/upstream.gpg && -s $srcdir/forge.gpg ]]
+    [[ -s $srcdir/forge.gpg ]]
 }
 
 package() {
     install -Dm644 "$srcdir/forge.gpg" "$pkgdir/etc/native/keys/forge.gpg"
-    install -Dm644 "$srcdir/upstream.gpg" "$pkgdir/etc/native/keys/upstream.gpg"
 }

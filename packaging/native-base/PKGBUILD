@@ -5,7 +5,7 @@
 pkgbase=native-base
 pkgname=('native-base' 'native-base-devel')
 pkgver=1
-pkgrel=2
+pkgrel=3
 pkgdesc="Minimal package set for a system run by native"
 arch=('any')
 license=('GPL-3.0-or-later')
@@ -14,7 +14,7 @@ package_native-base() {
     depends=(filesystem gcc-libs glibc bash coreutils file findutils gawk grep
              procps-ng sed tar gettext pciutils psmisc shadow util-linux bzip2
              gzip xz licenses init-logind esysusers etmpfiles iputils iproute2
-             artix-mirrorlist native native-keyring)
+             native native-keyring)
     provides=('base')
     conflicts=('base')
     replaces=('base')
