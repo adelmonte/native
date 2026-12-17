@@ -162,7 +162,10 @@ native-build build [dir]    fetch and check, lay the sources out, run prepare(),
 `--sources DIR` is where fetched sources are kept, `--work DIR` where the
 build happens, `--out DIR` where the package files go, `--offline` downloads
 nothing, `--no-check` leaves check() out, `--list` prints every file of each
-built package.
+built package. `--only build` stops after check() and `--only package` does
+the rest on what that left; with `--as-root` the package functions run as the
+caller is. The two are for a build server that runs the first half as its
+build user and the second as root over a range of ids it set up itself.
 
 A build file is bash, so reading it runs it: in a sandbox with the system
 read-only, no network and an empty /tmp. Its functions run in a sandbox too:

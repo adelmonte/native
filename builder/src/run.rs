@@ -24,6 +24,10 @@ pub struct Build<'a> {
     /// only the work directory writable. Off when the caller already
     /// confines the whole build.
     pub sandbox: bool,
+    /// The caller already made this process root over a range of user ids
+    /// (a build server that confines the build itself): the package
+    /// functions run as they are.
+    pub is_root: bool,
 }
 
 impl Build<'_> {
@@ -115,7 +119,8 @@ impl Build<'_> {
     /// prepare(), build() and check() as yourself; then each package
     /// function as root over a private range of user ids, so the files it
     /// installs can belong to any user or group.
-    pub fn run(&self) -> Result<()> {
+    /// prepare(), build() and check().
+    pub fn build(&self) -> Result<()> {
         for step in ["prepare", "build", "check"] {
             if step == "check" && !self.check {
                 continue;
@@ -127,6 +132,11 @@ impl Build<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Each package function.
+    pub fn package(&self) -> Result<()> {
         for (name, _) in &self.b.packages {
             let function = if self.b.functions.iter().any(|f| *f == format!("package_{name}")) { format!("package_{name}") } else { "package".to_string() };
             if !self.b.functions.iter().any(|f| *f == function) {
@@ -144,6 +154,9 @@ impl Build<'_> {
     /// A command to run as root over a private id range (`unshare` with
     /// the ranges /etc/subuid and /etc/subgid give you).
     pub fn root(&self) -> Command {
+        if self.is_root {
+            return Command::new("env");
+        }
         let mut c = Command::new("unshare");
         c.args(["--user", "--map-root-user", "--map-auto", "--"]);
         c
