@@ -1,7 +1,7 @@
 # Maintainer: adelmonte
-# native and native-tui: builds from a source tarball made with `git archive`.
+# native, native-tui and native-build: builds from a source tarball made with `git archive`.
 pkgbase=native
-pkgname=('native' 'native-tui')
+pkgname=('native' 'native-tui' 'native-build')
 pkgver=0.2.4
 pkgrel=1
 pkgdesc="Package manager for packages built by forge: notes, history, undo, merging config files"
@@ -29,7 +29,8 @@ check() {
 }
 
 package_native() {
-    optdepends=('native-tui: the browser `native` opens with no command')
+    optdepends=('native-tui: the browser `native` opens with no command'
+                'native-build: `native build`, building packages from build files')
     cd "native-$pkgver"
     install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native" "$pkgdir/usr/bin/native"
     install -dm755 "$pkgdir/usr/share/man/man1"
@@ -49,4 +50,13 @@ package_native-tui() {
     cd "native-$pkgver"
     install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native-tui" "$pkgdir/usr/bin/native-tui"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native-tui/LICENSE"
+}
+
+package_native-build() {
+    pkgdesc="Builds packages from build files (PKGBUILD) without makepkg or fakeroot"
+    depends=('glibc' 'gcc-libs' 'bash' 'coreutils' 'findutils' 'bubblewrap' 'util-linux' 'libarchive'
+             'curl' 'git' 'gnupg' 'gzip' 'zstd' 'binutils')
+    cd "native-$pkgver"
+    install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native-build" "$pkgdir/usr/bin/native-build"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native-build/LICENSE"
 }

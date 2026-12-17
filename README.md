@@ -147,9 +147,9 @@ native fits them to this system:
 
 ## Building packages
 
-`native-build` is the builder that takes makepkg's place, a program of its
-own in this repository (`builder/`). It reads the same build files
-(`PKGBUILD`). What it does so far:
+`native-build` is the builder that takes makepkg's place, a program and
+package of its own (`builder/` in this repository). It reads the same build
+files (`PKGBUILD`). `native build` is `native-build build`. What it does:
 
 ```
 native-build info [dir]     what a build file says: its fields, then each package's own
