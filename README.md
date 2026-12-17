@@ -154,6 +154,7 @@ own in this repository (`builder/`). It reads the same build files
 ```
 native-build info [dir]     what a build file says: its fields, then each package's own
 native-build fetch [dir]    fetch the sources and check them against the checksums and keys
+native-build sums [dir]     fetch the sources and print the checksum arrays they give
 native-build build [dir]    fetch and check, lay the sources out, run prepare(), build(),
                             check() and each package function, tidy what they installed
                             and pack each package into <name>-<version>-<arch>.pkg.tar.zst

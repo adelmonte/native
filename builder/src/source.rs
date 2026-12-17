@@ -131,7 +131,7 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
                 if path.is_file() {
                     continue;
                 }
-                println!("  fetching {}", s.name);
+                eprintln!("  fetching {}", s.name);
                 let part = place.cache.join(format!("{}.part", s.name));
                 let ok = Command::new("curl").args(["-qgb", "", "-fLC", "-", "--retry", "3", "--retry-delay", "3", "-o"]).arg(&part).arg(&s.url).status().context("running curl")?;
                 if !ok.success() {
@@ -141,7 +141,7 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
             }
             Kind::Git => {
                 if !path.join("HEAD").is_file() {
-                    println!("  cloning {}", s.name);
+                    eprintln!("  cloning {}", s.name);
                     if !Command::new("git").args(["clone", "--quiet", "--origin=origin", "--mirror", &s.url]).arg(&path).status().context("running git")?.success() {
                         bail!("{} couldn't be cloned from {}", s.name, s.url);
                     }
@@ -151,7 +151,7 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
                     if had.trim_end_matches(".git") != s.url.trim_end_matches(".git") {
                         bail!("{} in the source cache is a clone of {had}, not of {}", s.name, s.url);
                     }
-                    println!("  updating {}", s.name);
+                    eprintln!("  updating {}", s.name);
                     // Without the network the mirror as it is may still hold what's asked for.
                     if !git(&path).args(["fetch", "--quiet", "--all", "-p"]).status()?.success() {
                         eprintln!("  {} couldn't be updated; going on with what's there", s.name);
@@ -278,6 +278,47 @@ fn signature(status: &str, keys: &[String]) -> std::result::Result<(), String> {
         return if trusted { Ok(()) } else { Err(format!("signed by {fpr}, which the build file doesn't list")) };
     }
     if keys.contains(&fpr) { Ok(()) } else { Err(format!("signed by {fpr}, which the build file doesn't list")) }
+}
+
+/// The checksum arrays the fetched sources give, as a build file writes
+/// them: one array per kind the build file uses (sha256 if it has none).
+/// Signature files and git sources without a tag or commit are SKIP.
+pub fn new_sums(b: &BuildFile, arch: &str, place: &Place) -> Result<String> {
+    let mut out = String::new();
+    for suffix in [String::new(), format!("_{arch}")] {
+        let entries: Vec<&str> = b.fields.iter().filter(|(k, _)| *k == format!("source{suffix}")).map(|(_, v)| v.as_str()).collect();
+        if entries.is_empty() {
+            continue;
+        }
+        let mut kinds: Vec<&str> = SUMS.into_iter().filter(|kind| b.fields.iter().any(|(k, _)| *k == format!("{kind}sums{suffix}"))).collect();
+        if kinds.is_empty() {
+            kinds.push("sha256");
+        }
+        for kind in kinds {
+            let head = format!("{kind}sums{suffix}=(");
+            let mut lines = vec![];
+            for e in &entries {
+                let s = Source::parse(e)?;
+                let path = place.path(&s);
+                let sum = match (&s.kind, &s.fragment) {
+                    (Kind::Git, Some((k, v))) if k != "branch" => {
+                        let mut child = git(&path).args(["archive", "--format", "tar", v]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("running git")?;
+                        let sum = hash(kind, child.stdout.take().unwrap())?;
+                        if !child.wait()?.success() {
+                            bail!("{}: {v} isn't in the repository", s.name);
+                        }
+                        sum
+                    }
+                    (Kind::Git, _) => "SKIP".into(),
+                    _ if [".sig", ".sign", ".asc"].iter().any(|x| s.name.ends_with(x)) => "SKIP".into(),
+                    _ => hash(kind, std::fs::File::open(&path).with_context(|| format!("{}: not fetched", s.name))?)?,
+                };
+                lines.push(format!("'{sum}'"));
+            }
+            out += &format!("{head}{})\n", lines.join(&format!("\n{}", " ".repeat(head.len()))));
+        }
+    }
+    Ok(out)
 }
 
 fn hash(kind: &str, mut data: impl Read) -> Result<String> {

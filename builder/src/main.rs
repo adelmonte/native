@@ -80,6 +80,16 @@ enum Cmd {
         #[arg(long, default_value = std::env::consts::ARCH)]
         arch: String,
     },
+    /// Fetch the sources and print the checksum arrays they give
+    Sums {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Where fetched sources are kept (default: beside the build file)
+        #[arg(long, value_name = "DIR")]
+        sources: Option<PathBuf>,
+        #[arg(long, default_value = std::env::consts::ARCH)]
+        arch: String,
+    },
     /// Tidy and pack one built package (run by `build`, as root over the private id range)
     #[command(hide = true)]
     Finish {
@@ -185,6 +195,16 @@ fn run() -> Result<()> {
                     println!("{}", build.listing(name)?);
                 }
             }
+            Ok(())
+        }
+        Cmd::Sums { path, sources, arch } => {
+            let file = if path.is_dir() { path.join("PKGBUILD") } else { path }.canonicalize()?;
+            let b = buildfile::read(&file, &arch, true)?;
+            let dir = file.parent().unwrap().to_path_buf();
+            let cache = sources.unwrap_or_else(|| dir.clone());
+            let place = source::Place { dir: &dir, cache: &cache };
+            source::fetch(&b, &arch, &place, true)?;
+            print!("{}", source::new_sums(&b, &arch, &place)?);
             Ok(())
         }
         Cmd::Finish { path, name, work, out, config, arch, epoch, split, base } => {
