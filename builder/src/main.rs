@@ -180,7 +180,7 @@ fn run() -> Result<()> {
             }
             build.package()?;
             let out = out.unwrap_or_else(|| dir.clone());
-            let epoch = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|e| e.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+            let epoch = build.epoch();
             for (name, _) in &b.packages {
                 let mut finish = build.root();
                 finish.arg(std::env::current_exe()?).arg("finish").arg(&file).arg(name);

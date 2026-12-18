@@ -34,6 +34,21 @@ impl Build<'_> {
     fn src(&self) -> PathBuf { self.work.join("src") }
     pub fn pkg(&self, name: &str) -> PathBuf { self.work.join("pkg").join(name) }
     /// What a package says about itself once its function has run.
+    /// The build's date: SOURCE_DATE_EPOCH, or the time the build began (kept
+    /// in the work directory, so both halves of a build agree).
+    pub fn epoch(&self) -> u64 {
+        if let Some(e) = std::env::var("SOURCE_DATE_EPOCH").ok().and_then(|e| e.parse().ok()) {
+            return e;
+        }
+        let kept = self.work.join("epoch");
+        if let Some(e) = std::fs::read_to_string(&kept).ok().and_then(|e| e.trim().parse().ok()) {
+            return e;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = std::fs::write(&kept, now.to_string());
+        now
+    }
+
     pub fn meta(&self, name: &str) -> PathBuf { self.work.join("meta").join(name) }
 
     fn options(&self) -> Vec<&str> {
@@ -51,6 +66,7 @@ impl Build<'_> {
         }
         let _ = std::fs::remove_dir_all(self.src());
         let _ = std::fs::remove_dir_all(self.work.join("meta"));
+        let _ = std::fs::remove_file(self.work.join("epoch"));
         for d in [self.src(), self.work.join("pkg"), self.work.join("home"), self.work.join("meta")] {
             std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
         }
@@ -186,7 +202,8 @@ impl Build<'_> {
         }
         c.args(["-c", STEP, "step"]).arg(self.file).arg(function);
         c.env_clear().env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())).env("LANG", "C.UTF-8").env("HOME", self.work.join("home"));
-        for k in ["GNUPGHOME", "TERM", "SOURCE_DATE_EPOCH", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER"] {
+        c.env("SOURCE_DATE_EPOCH", self.epoch().to_string());
+        for k in ["GNUPGHOME", "TERM", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER"] {
             if let Ok(v) = std::env::var(k) {
                 c.env(k, v);
             }
