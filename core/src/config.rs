@@ -80,8 +80,6 @@ pub struct Config {
     /// changes into yours when they don't touch the same lines (yours before
     /// that stays as <file>.bak). Off, or on a conflict, yours stays as it is.
     pub merge_configs: bool,
-    /// The builder's settings (`[build]`): native-build reads them, native doesn't.
-    pub build: toml::Table,
     /// Packages native acts as if no repo has (patterns, as in `skip`): never
     /// installed, on the system or in an app's root, even as a dependency.
     pub never: Vec<String>,
@@ -122,7 +120,6 @@ impl Default for Config {
             skip: vec![],
             keep: vec![],
             merge_configs: true,
-            build: toml::Table::new(),
             never: vec![],
             stand_in: BTreeMap::new(),
             services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),

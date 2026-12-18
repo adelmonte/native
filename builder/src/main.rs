@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "native-build", version, about = "Builds a package from its build file")]
+#[command(name = "package-build", version, about = "Builds a package from its build file")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -52,7 +52,7 @@ enum Cmd {
         #[arg(long, value_name = "DIR")]
         work: Option<PathBuf>,
         /// The config file whose [build] section has the flags
-        #[arg(long, value_name = "FILE", default_value = "/etc/native.toml")]
+        #[arg(long, value_name = "FILE", default_value = "/etc/package-build.toml")]
         config: PathBuf,
         /// Nothing is downloaded or updated
         #[arg(long)]
@@ -114,7 +114,7 @@ enum Cmd {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("native-build: {e:#}");
+        eprintln!("package-build: {e:#}");
         std::process::exit(1);
     }
 }

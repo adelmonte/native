@@ -124,15 +124,15 @@ native keeps systemd off the system and fits packages made for it:
 
 ## Building packages
 
-`native-build` is the builder that takes makepkg's place, a program and
-package of its own (`builder/` in this repository). It reads the same build
-files (`PKGBUILD`). `native build` is `native-build build`. What it does:
+`package-build` is the builder that takes makepkg's place: a program and
+package of its own (`builder/` in this repository), separate from `native`.
+It reads the same build files (`PKGBUILD`). What it does:
 
 ```
-native-build info [dir]     what a build file says: its fields, then each package's own
-native-build fetch [dir]    fetch the sources and check them against the checksums and keys
-native-build sums [dir]     fetch the sources and print the checksum arrays they give
-native-build build [dir]    fetch and check, lay the sources out, run prepare(), build(),
+package-build info [dir]    what a build file says: its fields, then each package's own
+package-build fetch [dir]   fetch the sources and check them against the checksums and keys
+package-build sums [dir]    fetch the sources and print the checksum arrays they give
+package-build build [dir]   fetch and check, lay the sources out, run prepare(), build(),
                             check() and each package function, tidy what they installed
                             and pack each package into <name>-<version>-<arch>.pkg.tar.zst
 ```
@@ -154,7 +154,7 @@ to any user or group without fakeroot; that takes a line for you in
 `/etc/subuid` and `/etc/subgid` (`name:100000:65536`).
 
 The compiler flags and the defaults a build file's `options` turn on or off
-are the `[build]` section of `/etc/native.toml`:
+are the `[build]` section of `/etc/package-build.toml`:
 
 ```toml
 [build]

@@ -1047,19 +1047,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "native-build"
-version = "0.4.0"
-dependencies = [
- "anyhow",
- "blake2",
- "clap",
- "md-5",
- "sha1",
- "sha2",
- "toml",
-]
-
-[[package]]
 name = "native-core"
 version = "0.4.0"
 dependencies = [
@@ -1186,6 +1173,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7bb71e1b3fa6ca1c61f383464aaf2bb0e2f8e772a1f01d486832464de363b951"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "package-build"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "blake2",
+ "clap",
+ "md-5",
+ "sha1",
+ "sha2",
+ "toml",
 ]
 
 [[package]]

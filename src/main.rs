@@ -232,12 +232,6 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Build the package of the build file here (native-build build; its options go along)
-    #[command(disable_help_flag = true)]
-    Build {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// List what's sandboxed: version, size, and the size it shares with nothing else
     #[command(name = "sandboxed", alias = "apps")]
     Apps {
@@ -364,7 +358,6 @@ const HELP_SECTIONS: &[(&str, &[&str])] = &[
     ("Going back", &["undo", "downgrade", "hold", "unhold"]),
     ("Sandboxed", &["sandbox", "unsandbox", "run", "sandboxed", "allow", "deny", "reset"]),
     ("Upkeep", &["refresh", "clean", "mark"]),
-    ("Making packages", &["build"]),
 ];
 
 /// `native --help` with the commands in sections; any a section misses goes last.
@@ -617,15 +610,6 @@ fn run(mut cli: Cli) -> Result<()> {
         .and_then(|_| update_apps(&cli, tx)),
         Cmd::Sandbox { ref packages, ref tx } => sandbox(&cli, packages, tx),
         Cmd::Unsandbox { ref apps, delete, ref tx } => unsandbox(&cli, apps, delete, tx),
-        Cmd::Build { ref args } => {
-            use std::os::unix::process::CommandExt;
-            // The builder is a program of its own (the native-build package).
-            let e = std::process::Command::new("native-build").arg("build").args(args).exec();
-            if e.kind() == std::io::ErrorKind::NotFound {
-                bail!("native-build isn't installed: `native install native-build`");
-            }
-            Err(e.into())
-        }
         Cmd::Run { ref app, exec, ref args } => {
             let a = apps::load(app)?;
             let code = if exec { apps::run(&a, &apps::global()?, Some(args), &[])? } else { apps::run(&a, &apps::global()?, None, args)? };
