@@ -164,6 +164,8 @@ ldflags = "…"
 ltoflags = "-flto=auto"
 makeflags = "-j16"
 options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
+compress_level = 19    # zstd, 1 to 22: higher packs smaller and slower; unpacking stays fast
+compress_threads = 0   # 0: every CPU
 
 [build.env]            # more variables for the build steps
 GOFLAGS = "-buildmode=pie"

@@ -416,7 +416,13 @@ impl Pack<'_> {
         let file = self.out.join(format!("{}-{}-{}.pkg.tar.zst", self.name, m.version(), m.arch(self.arch)));
         let _ = std::fs::remove_file(&file);
         piped(
-            &format!("set -o pipefail; bsdtar --no-fflags --no-read-sparse -cnf - --null --files-from - | zstd -c -T0 - > '{}'", file.display().to_string().replace('\'', "'\\''")),
+            &format!(
+                "set -o pipefail; bsdtar --no-fflags --no-read-sparse -cnf - --null --files-from - | zstd -q -c {}-{} -T{} - > '{}'",
+                if self.settings.compress_level > 19 { "--ultra " } else { "" },
+                self.settings.compress_level,
+                self.settings.compress_threads,
+                file.display().to_string().replace('\'', "'\\''")
+            ),
             &(names.join("\0") + "\0"),
         )?;
         Ok(file)

@@ -26,6 +26,10 @@ pub struct Settings {
     pub man_dirs: Vec<String>,
     pub doc_dirs: Vec<String>,
     pub purge: Vec<String>,
+    /// How hard zstd packs a package, 1 to 22: higher is smaller and slower
+    /// to make, and as fast to unpack. And on how many threads (0: all).
+    pub compress_level: u32,
+    pub compress_threads: u32,
     /// More variables for the build steps (`[build.env]`).
     pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
@@ -52,6 +56,8 @@ impl Default for Settings {
             man_dirs: ["usr/man", "usr/info", "usr/share/man", "usr/share/info", "usr/local/man", "usr/local/info", "usr/local/share/man", "usr/local/share/info"].map(String::from).to_vec(),
             doc_dirs: ["usr/doc", "usr/share/doc", "usr/share/gtk-doc", "usr/local/doc", "usr/local/share/doc", "usr/local/share/gtk-doc"].map(String::from).to_vec(),
             purge: ["usr/info/dir", "usr/share/info/dir", ".packlist", "*.pod"].map(String::from).to_vec(),
+            compress_level: 19,
+            compress_threads: 0,
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
         }
@@ -88,6 +94,12 @@ impl Settings {
                 *slot = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }
         }
+        for (slot, key) in [(&mut s.compress_level, "compress_level"), (&mut s.compress_threads, "compress_threads")] {
+            if let Some(n) = build.get(key).and_then(|v| v.as_integer()) {
+                *slot = n.clamp(0, 22) as u32;
+            }
+        }
+        s.compress_level = s.compress_level.max(1);
         if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
             s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
         }
