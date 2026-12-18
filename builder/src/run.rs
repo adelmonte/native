@@ -157,6 +157,7 @@ impl Build<'_> {
 
     /// Each package function.
     pub fn package(&self) -> Result<()> {
+        let _ = std::fs::remove_file(self.work.join("meta").join(".vars"));
         for (name, _) in &self.b.packages {
             let function = if self.b.functions.iter().any(|f| *f == format!("package_{name}")) { format!("package_{name}") } else { "package".to_string() };
             if !self.b.functions.iter().any(|f| *f == function) {

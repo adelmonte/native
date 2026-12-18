@@ -14,8 +14,25 @@ pkgbase=${pkgbase:-${pkgname[0]}}
 # In its package function a package goes by its own name.
 [[ -n $NATIVE_PACKAGE ]] && pkgname=$NATIVE_PACKAGE
 cd "$srcdir" || exit 1
+# A package function sees the variables the ones before it set (not what
+# they say about their own package), as when one shell runs them all.
+_native_vars=${NATIVE_META:+${NATIVE_META%/*}/.vars}
+_native_before=" $(compgen -v | tr '\n' ' ') "
+[[ -n $_native_vars && -r $_native_vars ]] && source "$_native_vars"
 set -eE
 "$2"
+
+if [[ -n $_native_vars ]]; then
+    set +eE
+    for _native_v in $(compgen -v); do
+        case $_native_v in
+            _|_native_*|pkgdesc|arch|url|license|groups|depends|optdepends|provides|conflicts|replaces|backup|options|install|changelog|*_"$CARCH") continue ;;
+        esac
+        if [[ $_native_v == _* || $_native_before != *" $_native_v "* ]]; then
+            declare -p "$_native_v"
+        fi
+    done > "$_native_vars" 2>/dev/null
+fi
 
 # After a package function: what the package says about itself, as the
 # function left it.
