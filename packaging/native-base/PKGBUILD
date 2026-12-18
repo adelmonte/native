@@ -1,7 +1,6 @@
 # Maintainer: adelmonte
-# base and base-devel for a system run by native instead of pacman: the same
-# packages, minus pacman and the distro keyrings, plus native, its keyring
-# and a standalone makepkg.
+# base and base-devel for a system run by native: the base packages plus
+# native, its keyring and a standalone makepkg.
 pkgbase=native-base
 pkgname=('native-base' 'native-base-devel')
 pkgver=1
