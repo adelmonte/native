@@ -2,7 +2,7 @@
 # The key native checks packages with: buildbot's.
 pkgname=native-keyring
 pkgver=20261128
-pkgrel=7
+pkgrel=8
 pkgdesc="Signing key for native: buildbot's"
 arch=('any')
 license=('GPL-3.0-or-later')
