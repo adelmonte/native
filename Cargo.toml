@@ -2,7 +2,7 @@
 members = [".", "core", "tui", "builder"]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 
 [package]
 name = "native"
