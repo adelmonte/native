@@ -1388,7 +1388,10 @@ fn update_apps(cli: &Cli, tx: &TxArgs) -> Result<()> {
     }
     let w = groups.iter().map(|(_, a)| a.join(", ").len()).max().unwrap_or(0).max("up to date".len()).min(40);
     for (what, members) in &groups {
-        out!("   {}  {}", ui::pad(&ui::b(members.join(", ")), w), ui::d(what));
+        // A long plan as its count and how it starts: an app's own system is a hundred packages.
+        let parts: Vec<&str> = what.split(", ").collect();
+        let shown = if parts.len() > 6 { format!("{} packages: {}, …", parts.len(), parts[..4].join(", ")) } else { what.clone() };
+        out!("   {}  {}", ui::pad(&ui::b(members.join(", ")), w), ui::d(&shown));
         if tx.dry_run {
             continue;
         }
