@@ -352,6 +352,9 @@ impl Pack<'_> {
         kv("optdepend", &m.all("optdepends").iter().map(|v| squeezed(v)).collect::<Vec<_>>());
         kv("makedepend", &list("makedepends"));
         kv("checkdepend", &list("checkdepends"));
+        if self.settings.format == "native" {
+            return self.pack_native(size, &all);
+        }
         std::fs::write(self.dir.join(".PKGINFO"), info)?;
 
         let mut build = String::new();
@@ -427,6 +430,142 @@ impl Pack<'_> {
         )?;
         Ok(file)
     }
+
+    /// The package as a .native.tar.zst: package.toml (what it is, how it
+    /// was built, every file), scripts/ and the files under files/.
+    fn pack_native(&self, size: u64, all: &[PathBuf]) -> Result<PathBuf> {
+        use toml::Value;
+        let m = self.meta;
+        let text = |v: &str| Value::String(v.to_string());
+        let words = |v: Vec<String>| Value::Array(v.into_iter().map(Value::String).collect());
+        let list = |key: &str| words(m.all(key).iter().map(|v| v.to_string()).collect());
+        let squeezed = |v: &str| v.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut t = toml::Table::new();
+        t.insert("format".into(), Value::Integer(1));
+        t.insert("name".into(), text(self.name));
+        t.insert("base".into(), text(self.base));
+        t.insert("version".into(), text(&m.version()));
+        t.insert("description".into(), text(&squeezed(m.one("pkgdesc"))));
+        t.insert("url".into(), text(m.one("url")));
+        t.insert("arch".into(), text(m.arch(self.arch)));
+        t.insert("size".into(), Value::Integer(size as i64));
+        t.insert("licenses".into(), list("license"));
+        t.insert("groups".into(), list("groups"));
+        t.insert("depends".into(), words(lib_depends(&m.all("depends"), all)));
+        t.insert("optional".into(), words(m.all("optdepends").iter().map(|v| squeezed(v)).collect()));
+        t.insert("provides".into(), words(lib_provides(self.dir, &m.all("provides"), all)));
+        t.insert("conflicts".into(), list("conflicts"));
+        t.insert("replaces".into(), list("replaces"));
+        t.insert("backup".into(), list("backup"));
+        let mut b = toml::Table::new();
+        let sum = says(Command::new("sha256sum").arg(self.build_file));
+        b.insert("date".into(), Value::Integer(self.epoch as i64));
+        b.insert("packager".into(), text(&self.settings.packager));
+        b.insert("tool".into(), text("package-build"));
+        b.insert("tool_version".into(), text(env!("CARGO_PKG_VERSION")));
+        b.insert("build_file_sha256".into(), text(sum.split_whitespace().next().unwrap_or("")));
+        b.insert("options".into(), words(self.settings.options.clone()));
+        b.insert("make_depends".into(), list("makedepends"));
+        b.insert("check_depends".into(), list("checkdepends"));
+        let installed = says(Command::new("native").args(["list", "--buildinfo"]));
+        b.insert("installed".into(), words(installed.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join("-")).collect()));
+        t.insert("build".into(), Value::Table(b));
+        let mut toml = format!("# Made by package-build {}\n{}", env!("CARGO_PKG_VERSION"), toml::to_string(&t)?);
+
+        toml.push_str("\n[contents]\nfiles = [\n");
+        let mut names = vec!["package.toml".to_string()];
+        let mut payload = vec!["files".to_string()];
+        for f in all {
+            let rel = f.strip_prefix(self.dir).unwrap().to_string_lossy().to_string();
+            let md = f.symlink_metadata()?;
+            let mut line = format!("  {{ path = {}", text(&rel));
+            if md.is_dir() {
+                line.push_str(", dir = true");
+            } else if md.file_type().is_symlink() {
+                line.push_str(&format!(", link = {}", text(&std::fs::read_link(f)?.to_string_lossy())));
+            } else if md.is_file() {
+                line.push_str(&format!(", size = {}, sha256 = \"{}\"", md.len(), sha256(f)?));
+            } else {
+                bail!("{rel}: a package holds files, directories and links only");
+            }
+            if !md.file_type().is_symlink() {
+                line.push_str(&format!(", mode = \"{:o}\"", md.mode() & 0o7777));
+            }
+            if md.uid() != 0 || md.gid() != 0 {
+                line.push_str(&format!(", uid = {}, gid = {}", md.uid(), md.gid()));
+            }
+            toml.push_str(&line);
+            toml.push_str(" },\n");
+            payload.push(format!("files/{rel}"));
+        }
+        toml.push_str("]\n");
+
+        // Beside the files while the archive is made: package.toml, scripts/, files/.
+        let stage = self.dir.with_file_name(format!("{}.stage", self.name));
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage)?;
+        std::fs::write(stage.join("package.toml"), toml)?;
+        let file = m.one("install");
+        if !file.is_empty() {
+            let body = std::fs::read_to_string(self.start.join(file)).with_context(|| format!("adding the install file {file}"))?;
+            let defines = |f: &str| body.lines().any(|l| l.trim_start().strip_prefix(f).is_some_and(|r| r.trim_start().starts_with('(')));
+            for (script, before, after) in [("install", "pre_install", "post_install"), ("upgrade", "pre_upgrade", "post_upgrade"), ("remove", "pre_remove", "post_remove")] {
+                if !defines(before) && !defines(after) {
+                    continue;
+                }
+                if names.len() == 1 {
+                    std::fs::create_dir(stage.join("scripts"))?;
+                    names.push("scripts".into());
+                }
+                // $1: before or after the files change; $2: the version; $3: the version it replaces.
+                let run = format!("#!/bin/bash\n{body}\ncase $1 in\n    before) declare -F {before} >/dev/null && {before} \"$2\" \"$3\" ;;\n    after) declare -F {after} >/dev/null && {after} \"$2\" \"$3\" ;;\nesac\nexit 0\n");
+                let to = stage.join("scripts").join(script);
+                std::fs::write(&to, run)?;
+                std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
+                names.push(format!("scripts/{script}"));
+            }
+        }
+        let file = m.one("changelog");
+        if !file.is_empty() {
+            std::fs::copy(self.start.join(file), stage.join("changelog")).with_context(|| format!("adding the changelog file {file}"))?;
+            names.push("changelog".into());
+        }
+        names.extend(payload);
+        std::fs::rename(self.dir, stage.join("files"))?;
+        let made = (|| -> Result<PathBuf> {
+            let stamp = format!("@{}", self.epoch);
+            if !Command::new("find").args([".", "-exec", "touch", "-h", "-d", &stamp, "{}", "+"]).current_dir(&stage).env("LANG", "C").status()?.success() {
+                bail!("the package file couldn't be made");
+            }
+            std::fs::create_dir_all(self.out)?;
+            let file = self.out.join(format!("{}-{}-{}.native.tar.zst", self.name, m.version(), m.arch(self.arch)));
+            let _ = std::fs::remove_file(&file);
+            use std::io::Write;
+            let cmd = format!(
+                "set -o pipefail; bsdtar --no-fflags --no-read-sparse -cnf - --null --files-from - | zstd -q -c {}-{} -T{} - > '{}'",
+                if self.settings.compress_level > 19 { "--ultra " } else { "" },
+                self.settings.compress_level,
+                self.settings.compress_threads,
+                file.display().to_string().replace('\'', "'\\''")
+            );
+            let mut child = Command::new("sh").args(["-c", &cmd]).current_dir(&stage).env("LANG", "C").stdin(Stdio::piped()).spawn()?;
+            child.stdin.take().unwrap().write_all((names.join("\0") + "\0").as_bytes())?;
+            if !child.wait()?.success() {
+                bail!("the package file couldn't be made");
+            }
+            Ok(file)
+        })();
+        std::fs::rename(stage.join("files"), self.dir)?;
+        let _ = std::fs::remove_dir_all(&stage);
+        made
+    }
+}
+
+fn sha256(file: &Path) -> Result<String> {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    std::io::copy(&mut std::fs::File::open(file)?, &mut h)?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
