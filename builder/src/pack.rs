@@ -149,6 +149,24 @@ fn strip_flags<'a>(f: &Path, s: &'a Settings) -> Option<(&'a str, bool)> {
     }
 }
 
+const CAPABILITY: &std::ffi::CStr = c"security.capability";
+
+/// A program's file capabilities, as the filesystem keeps them.
+fn capabilities(f: &Path) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt;
+    let p = std::ffi::CString::new(f.as_os_str().as_bytes()).ok()?;
+    let mut val = vec![0u8; 64];
+    let n = unsafe { libc::lgetxattr(p.as_ptr(), CAPABILITY.as_ptr(), val.as_mut_ptr().cast(), val.len()) };
+    (n > 0).then(|| val[..n as usize].to_vec())
+}
+
+fn set_capabilities(f: &Path, caps: &[u8]) {
+    use std::os::unix::ffi::OsStrExt;
+    if let Ok(p) = std::ffi::CString::new(f.as_os_str().as_bytes()) {
+        unsafe { libc::lsetxattr(p.as_ptr(), CAPABILITY.as_ptr(), caps.as_ptr().cast(), caps.len(), 0) };
+    }
+}
+
 /// strip into a copy, then the copy's bytes into the file itself: its
 /// owner, mode and hard links stay as they are.
 fn strip_one(f: &Path, args: &[&str]) {
@@ -156,11 +174,16 @@ fn strip_one(f: &Path, args: &[&str]) {
     if Command::new("strip").args(args).arg(f).arg("-o").arg(&tmp).stderr(Stdio::null()).status().is_ok_and(|x| x.success())
         && let Ok(bytes) = std::fs::read(&tmp)
     {
-        // Writing to a file takes its setuid and setgid bits away: put them back.
+        // Writing to a file takes its setuid and setgid bits and its
+        // capabilities away: put them back.
         let mode = f.symlink_metadata().map(|m| m.permissions().mode() & 0o7777).ok();
+        let caps = capabilities(f);
         let _ = std::fs::write(f, bytes);
         if let Some(mode) = mode.filter(|m| m & 0o6000 != 0) {
             let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(mode));
+        }
+        if let Some(caps) = caps {
+            set_capabilities(f, &caps);
         }
     }
     let _ = std::fs::remove_file(&tmp);
