@@ -156,7 +156,12 @@ fn strip_one(f: &Path, args: &[&str]) {
     if Command::new("strip").args(args).arg(f).arg("-o").arg(&tmp).stderr(Stdio::null()).status().is_ok_and(|x| x.success())
         && let Ok(bytes) = std::fs::read(&tmp)
     {
+        // Writing to a file takes its setuid and setgid bits away: put them back.
+        let mode = f.symlink_metadata().map(|m| m.permissions().mode() & 0o7777).ok();
         let _ = std::fs::write(f, bytes);
+        if let Some(mode) = mode.filter(|m| m & 0o6000 != 0) {
+            let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(mode));
+        }
     }
     let _ = std::fs::remove_file(&tmp);
 }
