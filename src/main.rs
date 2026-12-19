@@ -12,7 +12,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
-#[command(name = "native", version, about = "Package manager: notes, history and one CLI over what forge builds", styles = help_styles())]
+#[command(name = "native", version, about = "Package manager: notes, history and one CLI over what buildbot builds", styles = help_styles())]
 struct Cli {
     /// The native database
     #[arg(long, env = "NATIVE_DB", default_value = "/var/lib/native/native.db", value_name = "FILE", global = true)]
@@ -698,7 +698,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 };
                 let Some(pick) = pick else {
                     bail!(
-                        "no {package} {} in the cache or on forge; older versions there: {}",
+                        "no {package} {} in the cache or on the build server; older versions there: {}",
                         version.as_deref().unwrap_or("older than the installed one"),
                         if versions.is_empty() { "none".into() } else { versions.join(", ") }
                     );
@@ -1142,7 +1142,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
                 .collect();
             let dirs: Vec<String> = cfg.services.iter().map(|d| d.display().to_string()).collect();
             bail!(
-                "nothing was changed: these daemons come with only a systemd unit:\n  {}\nPatch the PKGBUILD in forge first: ship a service for it (in {}), or leave the unit out",
+                "nothing was changed: these daemons come with only a systemd unit:\n  {}\nPatch the PKGBUILD in buildbot's tree first: ship a service for it (in {}), or leave the unit out",
                 lines.join("\n  "),
                 dirs.join(" or ")
             );
@@ -1600,7 +1600,7 @@ fn undo_plan(cfg: &Config, root: &Path, db: &Db, installed: &[pkginfo::Package])
         }
     }
     if !missing.is_empty() {
-        bail!("can't undo: these versions are neither cached nor on forge any more: {}", missing.join(", "));
+        bail!("can't undo: these versions are neither cached nor on the build server any more: {}", missing.join(", "));
     }
     if !skipped.is_empty() {
         println!("   {}", ui::d(format!("reinstalls can't be undone, the same version is all there is: {}", skipped.join(", "))));

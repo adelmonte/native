@@ -115,8 +115,8 @@ fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
         "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
-        "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how forge builds and updates the package".into()))),
-        ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where forge looks for new releases".into()))),
+        "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how buildbot builds and updates the package".into()))),
+        ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where buildbot looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
         _ if lower.ends_with(".patch") || lower.ends_with(".diff") => (0, e(Group::Patches, name, None)),
         _ => (1, e(Group::Pkgbuild, name, None)),
@@ -126,12 +126,18 @@ fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
 /// The last line of forge's complaint, without the "Error: " it starts with.
 fn complaint(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let first = text.lines().find(|l| l.starts_with("Error: ")).or_else(|| text.lines().rfind(|l| !l.trim().is_empty())).unwrap_or("forge failed");
+    let first = text.lines().find(|l| l.starts_with("Error: ")).or_else(|| text.lines().rfind(|l| !l.trim().is_empty())).unwrap_or("buildbot failed");
     first.trim_start_matches("Error: ").to_string()
 }
 
+/// The build server's command: buildbot, or forge where that is what is installed.
+pub fn buildbot() -> &'static str {
+    let found = |name: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()));
+    if !found("buildbot") && found("forge") { "forge" } else { "buildbot" }
+}
+
 fn forge(args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("forge").args(args).stdin(std::process::Stdio::null()).output().map_err(|e| format!("could not run forge: {e}"))?;
+    let out = std::process::Command::new(buildbot()).args(args).stdin(std::process::Stdio::null()).output().map_err(|e| format!("could not run {}: {e}", buildbot()))?;
     if !out.status.success() {
         return Err(complaint(&out.stderr));
     }
@@ -151,7 +157,7 @@ fn policy_words(p: &str) -> String {
 fn change_words(c: &str) -> String {
     match c {
         "rust-target" => "rust target fix".into(),
-        _ => format!("changed by forge: {c}"),
+        _ => format!("changed by buildbot: {c}"),
     }
 }
 
@@ -163,7 +169,7 @@ impl Source {
         let name = pkg.to_string();
         let title = Line::from(Span::styled(pkg.to_string(), Style::new().fg(FROST).add_modifier(Modifier::BOLD)));
         std::thread::spawn(move || {
-            let r = forge(&["show", &name, "--json"]).and_then(|s| serde_json::from_str(&s).map_err(|e| format!("forge answered something else: {e}")));
+            let r = forge(&["show", &name, "--json"]).and_then(|s| serde_json::from_str(&s).map_err(|e| format!("buildbot answered something else: {e}")));
             let _ = t.send(Msg::Forge(r));
         });
         let (head, origin) = (vec![title], String::new());
@@ -483,7 +489,7 @@ impl Source {
             let heading = match g {
                 Group::Pkgbuild => "PKGBUILD".to_string(),
                 Group::Patches => format!("Patches ({})", members.len()),
-                Group::Forge => "forge".to_string(),
+                Group::Forge => "buildbot".to_string(),
                 Group::Origin => format!("{} {} ({}) · a", if self.show_origin { "▾" } else { "▸" }, self.origin_heading(), members.len()),
             };
             let hs = if g == Group::Origin { Style::new().fg(DIM) } else { Style::new().fg(FROST).add_modifier(Modifier::BOLD) };

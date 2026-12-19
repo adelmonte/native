@@ -30,25 +30,38 @@ pub struct Repo {
     pub server: String,
 }
 
-/// `[forge]`: what the forge command needs on a machine that sends its
-/// builds to a server. native only checks the spelling.
+/// `[buildbot]` (`[forge]` in older files): what the buildbot command needs
+/// on a machine that sends its builds to a server. native only checks the spelling.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ForgeClient {
-    /// SSH target of the build server. Empty: forge runs here.
+pub struct BuildbotClient {
+    /// SSH target of the build server. Empty: buildbot runs here.
     pub server: String,
-    /// How to run forge on the server.
+    /// How to run buildbot on the server.
     pub remote_command: Option<String>,
     /// Tell the server what's installed here after each transaction.
     pub track_installed: Option<bool>,
+}
+
+/// The build server's key: buildbot.gpg, or forge.gpg where that is what there is.
+fn keyring() -> PathBuf {
+    let new = Path::new("/etc/native/keys/buildbot.gpg");
+    let old = Path::new("/etc/native/keys/forge.gpg");
+    if !new.exists() && old.exists() { old.into() } else { new.into() }
+}
+
+/// Whether a repo is a build server's own: `buildbot`, `buildbot-<machine>`, or `forge` as it was named.
+pub fn is_buildbot(repo: &str) -> bool {
+    repo == "buildbot" || repo.starts_with("buildbot-") || repo == "forge" || repo.starts_with("forge-")
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub repos: Vec<Repo>,
-    /// The forge command's client settings (see ForgeClient).
-    pub forge: ForgeClient,
+    /// The buildbot command's client settings (see BuildbotClient).
+    #[serde(alias = "forge")]
+    pub buildbot: BuildbotClient,
     /// Downloaded packages.
     pub cache_dir: PathBuf,
     /// Older versions of each package the cache keeps besides the installed
@@ -104,13 +117,13 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             repos: vec![],
-            forge: ForgeClient::default(),
+            buildbot: BuildbotClient::default(),
             cache_dir: "/var/cache/native/pkg".into(),
             cache_keep: 0,
             auto_clean: true,
             log_file: "/var/log/native.log".into(),
             repo_dir: "/var/cache/native/repos".into(),
-            keyring: "/etc/native/keys/forge.gpg".into(),
+            keyring: keyring(),
             verify: true,
             hook_dirs: ["/usr/share/libalpm/hooks", "/usr/share/native/hooks", "/etc/native/hooks"]
                 .map(PathBuf::from)
@@ -233,6 +246,9 @@ mod tests {
         assert!(!c.is_never("systemd-ukify"), "a '!' takes a name back out");
         assert!(!c.is_never("libudev"));
         assert!(toml::from_str::<Config>("[forge]\nsevrer = \"x\"\n").is_err(), "[forge] keys are checked");
+        assert_eq!(toml::from_str::<Config>("[forge]\nserver = \"x\"\n").unwrap().buildbot.server, "x");
+        assert_eq!(toml::from_str::<Config>("[buildbot]\nserver = \"y\"\n").unwrap().buildbot.server, "y");
+        assert!(is_buildbot("buildbot-unix") && is_buildbot("forge") && !is_buildbot("local"));
     }
 
     #[test]

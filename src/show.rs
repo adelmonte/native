@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 pub fn repo_tag(repo: &str) -> String {
     match repo {
         "" => d("unknown"),
-        "forge" => c(FROST, repo),
         "local" => c(PURPLE, repo),
+        r if native_core::config::is_buildbot(r) => c(FROST, repo),
         _ => c(BLUE, repo),
     }
 }
@@ -248,7 +248,7 @@ pub fn plan(plan: &Plan, to_download: u64) {
     }
     for i in &plan.install {
         let p = &i.sp.pkg;
-        let src = if i.sp.repo == "forge" { String::new() } else { format!("  {}", repo_tag(&i.sp.repo)) };
+        let src = if native_core::config::is_buildbot(&i.sp.repo) { String::new() } else { format!("  {}", repo_tag(&i.sp.repo)) };
         let row = match (&i.old, &i.why) {
             (_, Why::Rebuild) => (3, "Rebuild", [b(&p.name), d(&p.version), String::new(), format!("{}{src}", d("same version, new build"))]),
             (Some(o), _) if o != &p.version && crate::version::vercmp(&p.version, o).is_lt() => {

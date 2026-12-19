@@ -483,8 +483,8 @@ impl App {
     fn rows_for(view: View, data: &Data) -> Vec<Row> {
         let have: HashMap<&str, &Package> = data.installed.iter().map(|p| (p.name.as_str(), p)).collect();
         let repo_color = |r: &str| match r {
-            "forge" => FROST,
             "local" | "" => PURPLE,
+            r if native_core::config::is_buildbot(r) => FROST,
             _ => BLUE,
         };
         match view {
@@ -663,8 +663,8 @@ impl App {
     fn open_source(&mut self, data: &Data) {
         let Some(name) = self.current().map(|r| r.name.clone()) else { return };
         let missing = match data.winner.get(&name).map(|&i| data.repo[i].repo.as_str()) {
-            Some(r) => format!("{name} is in {r} but not in forge's tree"),
-            None => format!("{name} isn't in forge's tree, and no repo has it"),
+            Some(r) => format!("{name} is in {r} but not in buildbot's tree"),
+            None => format!("{name} isn't in buildbot's tree, and no repo has it"),
         };
         self.source = Some(source::Source::open(&name, missing));
     }
@@ -890,7 +890,7 @@ fn built_with(lines: &mut Vec<Line<'static>>, data: &Data, name: &str, repo: &st
         return;
     }
     let Some(f) = data.flags.get(name) else {
-        lines.push(kv_line("built with", vec![Span::styled("not recorded", Style::new().fg(DIM)), Span::styled("  built before forge kept its flags", Style::new().fg(DIM))]));
+        lines.push(kv_line("built with", vec![Span::styled("not recorded", Style::new().fg(DIM)), Span::styled("  built before buildbot kept its flags", Style::new().fg(DIM))]));
         return;
     };
     let v = &f.values;
@@ -1366,9 +1366,9 @@ fn run_outside(cmds: &[Vec<String>], pause: bool) -> Result<()> {
     let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("native"))).filter(|p| p.exists()).unwrap_or_else(|| "native".into());
     let mut ok = true;
     for args in cmds {
-        if args.first().is_some_and(|a| a == "forge") {
+        if args.first().is_some_and(|a| a == "forge" || a == "buildbot") {
             eprintln!("{} {}", native_core::ui::cb(native_core::ui::FROST, "::"), args.join(" "));
-            ok = std::process::Command::new("forge").args(&args[1..]).status().is_ok_and(|s| s.success());
+            ok = std::process::Command::new(source::buildbot()).args(&args[1..]).status().is_ok_and(|s| s.success());
             if !ok {
                 break;
             }

@@ -96,7 +96,7 @@ pub fn load() -> Vec<Info> {
 pub fn extra(i: &Info) -> (String, Color) {
     match (i.installed(), i.flatpak) {
         (true, _) if i.vendor => ("prebuilt".into(), YELLOW),
-        (true, _) => ("forge".into(), FROST),
+        (true, _) => ("buildbot".into(), FROST),
         (false, true) => ("flatpak".into(), YELLOW),
         (false, false) => ("available".into(), DIM),
     }
@@ -162,9 +162,9 @@ pub fn preview(i: &Info, width: usize) -> Text<'static> {
         lines.push(kv_line(
             "from",
             if i.vendor {
-                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled("  the vendor's own binary, packaged by forge", Style::new().fg(DIM))]
+                vec![Span::styled("prebuilt", Style::new().fg(YELLOW)), Span::styled("  the vendor's own binary, packaged by buildbot", Style::new().fg(DIM))]
             } else {
-                vec![Span::styled("forge", Style::new().fg(FROST)), Span::styled("  compiled on your build server", Style::new().fg(DIM))]
+                vec![Span::styled("buildbot", Style::new().fg(FROST)), Span::styled("  compiled on your build server", Style::new().fg(DIM))]
             },
         ));
         lines.push(kv_line("packages", vec![Span::raw(i.packages.to_string())]));
