@@ -100,28 +100,90 @@ pub fn parse(name: &str, text: &str) -> Result<Hook> {
     Ok(h)
 }
 
-/// Every hook in `dirs` (inside `root`), sorted by file name. A file in a
-/// later directory replaces one of the same name; one pointing at /dev/null
+/// A hook as a .toml file:
+///
+/// ```toml
+/// description = "Updating the font cache"
+/// when = "after"                       # or "before" the files change
+/// run = ["/usr/bin/fc-cache", "-s"]
+/// needs_targets = true                 # what matched, one a line, on its input
+/// abort_on_fail = true                 # a failing "before" hook stops the change
+///
+/// [[trigger]]
+/// on = ["install", "upgrade", "remove"]
+/// paths = ["usr/share/fonts/*"]        # or packages = ["glibc"]
+/// ```
+pub fn parse_toml(name: &str, text: &str) -> Result<Hook> {
+    let t: toml::Table = text.parse().with_context(|| format!("reading {name}"))?;
+    let words = |t: &toml::Table, k: &str| -> Result<Vec<String>> {
+        match t.get(k) {
+            None => Ok(vec![]),
+            Some(toml::Value::Array(a)) => a.iter().map(|v| v.as_str().map(String::from).with_context(|| format!("{name}: {k} is a list of strings"))).collect(),
+            Some(_) => bail!("{name}: {k} is a list of strings"),
+        }
+    };
+    let flag = |k: &str| t.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    for k in t.keys() {
+        if !["description", "when", "run", "needs_targets", "abort_on_fail", "trigger"].contains(&k.as_str()) {
+            bail!("{name}: unexpected {k}");
+        }
+    }
+    let pre = match t.get("when").and_then(|v| v.as_str()) {
+        Some("before") => true,
+        Some("after") => false,
+        _ => bail!("{name}: when is \"before\" or \"after\""),
+    };
+    let mut triggers = vec![];
+    for tr in t.get("trigger").and_then(|v| v.as_array()).into_iter().flatten() {
+        let tr = tr.as_table().with_context(|| format!("{name}: a trigger is a table"))?;
+        let mut ops = vec![];
+        for op in words(tr, "on")? {
+            ops.push(match op.as_str() {
+                "install" => Op::Install,
+                "upgrade" => Op::Upgrade,
+                "remove" => Op::Remove,
+                _ => bail!("{name}: on has install, upgrade and remove, not {op}"),
+            });
+        }
+        let (packages, paths) = (words(tr, "packages")?, words(tr, "paths")?);
+        if ops.is_empty() || packages.is_empty() == paths.is_empty() {
+            bail!("{name}: a trigger needs on, and packages or paths");
+        }
+        triggers.push(if paths.is_empty() { Trigger { ops, kind: Type::Package, targets: packages } } else { Trigger { ops, kind: Type::Path, targets: paths } });
+    }
+    let exec = words(&t, "run")?;
+    if exec.is_empty() || triggers.is_empty() {
+        bail!("{name}: needs a [[trigger]] and run");
+    }
+    Ok(Hook { name: name.into(), description: t.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(), triggers, pre, exec, abort_on_fail: flag("abort_on_fail"), needs_targets: flag("needs_targets") })
+}
+
+/// Every hook in `dirs` (inside `root`): .toml files, and .hook files in the
+/// alpm-hooks format, sorted by name. A file in a later directory replaces
+/// one of the same name, whichever its format; one pointing at /dev/null
 /// turns that hook off.
 pub fn load(root: &Path, dirs: &[PathBuf]) -> Result<Vec<Hook>> {
     let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for d in dirs {
         let dir = crate::config::in_root(root, d);
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().to_string();
-            if name.ends_with(".hook") {
-                files.insert(name, e.path());
+        let mut found: Vec<(String, PathBuf)> = rd.flatten().map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+        // Of one hook in both formats in a directory, the .toml one.
+        found.sort();
+        for (name, path) in found {
+            if let Some(stem) = name.strip_suffix(".hook").or_else(|| name.strip_suffix(".toml")) {
+                files.insert(stem.to_string(), path);
             }
         }
     }
     let mut hooks = vec![];
-    for (name, path) in files {
+    for (_, path) in files {
         if std::fs::read_link(&path).is_ok_and(|t| t == Path::new("/dev/null")) {
             continue;
         }
+        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
         let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        hooks.push(parse(&name, &text)?);
+        hooks.push(if name.ends_with(".toml") { parse_toml(&name, &text)? } else { parse(&name, &text)? });
     }
     Ok(hooks)
 }
@@ -355,6 +417,48 @@ pub fn split_words(s: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toml_hook_is_the_hook_its_older_form_is() {
+        let old = parse("f.hook", "[Trigger]\nType = Path\nOperation = Install\nOperation = Remove\nTarget = usr/share/fonts/*\n\n[Trigger]\nType = Package\nOperation = Upgrade\nTarget = glibc\n\n[Action]\nDescription = Fonts\nWhen = PostTransaction\nExec = /usr/bin/fc-cache -s 'a b'\nNeedsTargets\n").unwrap();
+        let new = parse_toml(
+            "f.toml",
+            "description = \"Fonts\"\nwhen = \"after\"\nrun = [\"/usr/bin/fc-cache\", \"-s\", \"a b\"]\nneeds_targets = true\n\n[[trigger]]\non = [\"install\", \"remove\"]\npaths = [\"usr/share/fonts/*\"]\n\n[[trigger]]\non = [\"upgrade\"]\npackages = [\"glibc\"]\n",
+        )
+        .unwrap();
+        assert_eq!(format!("{:?}", (&old.description, &old.triggers, old.pre, &old.exec, old.abort_on_fail, old.needs_targets)), format!("{:?}", (&new.description, &new.triggers, new.pre, &new.exec, new.abort_on_fail, new.needs_targets)));
+        assert!(parse_toml("x.toml", "when = \"later\"\nrun = [\"x\"]\n").is_err());
+        assert!(parse_toml("x.toml", "when = \"after\"\nrun = [\"x\"]\n[[trigger]]\non = [\"install\"]\n").is_err());
+        // Of one name in both formats, the .toml; a later directory wins.
+        let dir = std::env::temp_dir().join(format!("native-hooks-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        let toml = |d: &str| format!("description = \"{d}\"\nwhen = \"after\"\nrun = [\"x\"]\n[[trigger]]\non = [\"install\"]\npackages = [\"p\"]\n");
+        let hook = |d: &str| format!("[Trigger]\nType = Package\nOperation = Install\nTarget = p\n[Action]\nDescription = {d}\nWhen = PostTransaction\nExec = x\n");
+        std::fs::write(dir.join("a/one.hook"), hook("old one")).unwrap();
+        std::fs::write(dir.join("a/one.toml"), toml("new one")).unwrap();
+        std::fs::write(dir.join("a/two.toml"), toml("two a")).unwrap();
+        std::fs::write(dir.join("b/two.hook"), hook("two b")).unwrap();
+        let hooks = load(Path::new("/"), &[dir.join("a"), dir.join("b")]).unwrap();
+        assert_eq!(hooks.iter().map(|h| h.description.as_str()).collect::<Vec<_>>(), ["new one", "two b"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With HOOK_PAIRS=<dir of x.hook and x.toml pairs>: each pair is the same hook.
+    #[test]
+    fn converted_hooks_are_the_same_hooks() {
+        let Ok(dir) = std::env::var("HOOK_PAIRS") else { return };
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".hook") else { continue };
+            let old = parse(&name, &std::fs::read_to_string(e.path()).unwrap()).unwrap();
+            let new = parse_toml(stem, &std::fs::read_to_string(e.path().with_extension("toml")).unwrap()).unwrap();
+            assert_eq!(format!("{:?}", (&old.description, &old.triggers, old.pre, &old.exec, old.abort_on_fail, old.needs_targets)), format!("{:?}", (&new.description, &new.triggers, new.pre, &new.exec, new.abort_on_fail, new.needs_targets)), "{name}");
+            n += 1;
+        }
+        println!("{n} pairs the same");
+    }
 
     #[test]
     fn globbing() {

@@ -4,7 +4,7 @@ mod run;
 mod settings;
 mod source;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -110,6 +110,10 @@ enum Cmd {
         no_sandbox: bool,
         #[arg(long, default_value = std::env::consts::ARCH)]
         arch: String,
+    },
+    /// Print a hook in the alpm-hooks format as the .toml hook native reads
+    Hook {
+        file: PathBuf,
     },
     /// Tidy and pack one built package (run by `build`, as root over the private id range)
     #[command(hide = true)]
@@ -247,6 +251,10 @@ fn run() -> Result<()> {
             let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: false, sandbox: !no_sandbox, is_root: false };
             build.lay_out(&place)?;
             println!("{}", build.pkgver()?);
+            Ok(())
+        }
+        Cmd::Hook { file } => {
+            print!("{}", pack::hook_toml(&std::fs::read_to_string(&file)?).with_context(|| file.display().to_string())?);
             Ok(())
         }
         Cmd::Finish { path, name, work, out, config, arch, epoch, split, base } => {

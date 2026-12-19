@@ -314,6 +314,9 @@ impl Pack<'_> {
     /// Write the package's description into its files and make the archive.
     /// Returns the package file.
     pub fn pack(&self) -> Result<PathBuf> {
+        if self.settings.format == "native" {
+            toml_hooks(self.dir)?;
+        }
         let all = files(self.dir)?;
         let mut size = 0u64;
         let mut seen = HashSet::new();
@@ -561,6 +564,109 @@ impl Pack<'_> {
     }
 }
 
+/// Words as a shell would split them: quotes group, a backslash keeps the next character.
+fn split_words(s: &str) -> Vec<String> {
+    let (mut out, mut word, mut any, mut quote) = (vec![], String::new(), false, None);
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), c) => word.push(c),
+            (_, '\\') => word.extend(chars.next()),
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            (None, c) => word.push(c),
+        }
+    }
+    if any || !word.is_empty() {
+        out.push(word);
+    }
+    out
+}
+
+/// A hook in the alpm-hooks format as the .toml hook native reads.
+pub fn hook_toml(text: &str) -> Result<String> {
+    use toml::Value;
+    let quoted = |v: &str| Value::String(v.to_string()).to_string();
+    let list = |v: &[String]| format!("[{}]", v.iter().map(|w| quoted(w)).collect::<Vec<_>>().join(", "));
+    // Each trigger: its operations, whether it is on packages, its targets.
+    let mut triggers: Vec<(Vec<String>, bool, Vec<String>)> = vec![];
+    let (mut description, mut when, mut run, mut needs_targets, mut abort) = (String::new(), None, vec![], false, false);
+    let mut section = "";
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if line.starts_with('[') && line.ends_with(']') {
+            section = &line[1..line.len() - 1];
+            if section == "Trigger" {
+                triggers.push((vec![], false, vec![]));
+            }
+            continue;
+        }
+        let (k, v) = line.split_once('=').map(|(k, v)| (k.trim(), v.trim())).unwrap_or((line, ""));
+        match (section, k) {
+            ("Trigger", "Operation") => triggers.last_mut().unwrap().0.push(v.to_lowercase()),
+            ("Trigger", "Type") => triggers.last_mut().unwrap().1 = v == "Package",
+            ("Trigger", "Target") => triggers.last_mut().unwrap().2.push(v.to_string()),
+            ("Action", "Description") => description = v.to_string(),
+            ("Action", "When") => when = Some(if v == "PreTransaction" { "before" } else { "after" }),
+            ("Action", "Exec") => run = split_words(v),
+            ("Action", "AbortOnFail") => abort = true,
+            ("Action", "NeedsTargets") => needs_targets = true,
+            ("Action", "Depends") => {}
+            _ => bail!("unexpected {k} in [{section}]"),
+        }
+    }
+    let Some(when) = when else { bail!("no When") };
+    if run.is_empty() || triggers.is_empty() {
+        bail!("needs a [Trigger] and an Exec");
+    }
+    let mut out = format!("description = {}\nwhen = {}\nrun = {}\n", quoted(&description), quoted(when), list(&run));
+    if needs_targets {
+        out.push_str("needs_targets = true\n");
+    }
+    if abort {
+        out.push_str("abort_on_fail = true\n");
+    }
+    for (ops, packages, targets) in triggers {
+        out.push_str(&format!("\n[[trigger]]\non = {}\n{} = {}\n", list(&ops), if packages { "packages" } else { "paths" }, list(&targets)));
+    }
+    Ok(out)
+}
+
+/// The package's hooks in the alpm-hooks format (usr/share/libalpm/hooks/*.hook)
+/// become .toml hooks in usr/share/native/hooks.
+fn toml_hooks(dir: &Path) -> Result<()> {
+    let old = dir.join("usr/share/libalpm/hooks");
+    let Ok(rd) = std::fs::read_dir(&old) else { return Ok(()) };
+    let new = dir.join("usr/share/native/hooks");
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        let Some(stem) = name.strip_suffix(".hook") else { continue };
+        if e.path().symlink_metadata()?.file_type().is_symlink() {
+            continue;
+        }
+        let toml = hook_toml(&std::fs::read_to_string(e.path())?).with_context(|| format!("the hook {name}"))?;
+        std::fs::create_dir_all(&new)?;
+        let to = new.join(format!("{stem}.toml"));
+        std::fs::write(&to, toml)?;
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o644))?;
+        std::fs::remove_file(e.path())?;
+    }
+    // Left empty, the older directories go.
+    for d in [old.clone(), old.parent().unwrap().to_path_buf()] {
+        let _ = std::fs::remove_dir(d);
+    }
+    Ok(())
+}
+
 fn sha256(file: &Path) -> Result<String> {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
@@ -571,6 +677,15 @@ fn sha256(file: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_becomes_toml() {
+        assert_eq!(split_words(r#"/bin/sh -c 'a "b" c' "" x\ y"#), ["/bin/sh", "-c", "a \"b\" c", "", "x y"]);
+        let t = hook_toml("[Trigger]\nType = Path\nOperation = Install\nOperation = Remove\nTarget = usr/share/fonts/*\n\n[Action]\nDescription = Fonts\nWhen = PostTransaction\nExec = /usr/bin/fc-cache -s\nNeedsTargets\n").unwrap();
+        assert_eq!(t, "description = \"Fonts\"\nwhen = \"after\"\nrun = [\"/usr/bin/fc-cache\", \"-s\"]\nneeds_targets = true\n\n[[trigger]]\non = [\"install\", \"remove\"]\npaths = [\"usr/share/fonts/*\"]\n");
+        assert!(t.parse::<toml::Table>().is_ok());
+        assert!(hook_toml("[Action]\nExec = x\n").is_err());
+    }
 
     #[test]
     fn versions_and_patterns() {
