@@ -108,5 +108,12 @@ pub fn check(cfg: &Config, root: &Path, p: &Package, file: Option<&Path>) -> Res
 
 /// The package file for an installed version, if it's in a cache.
 pub fn package_file(cfg: &Config, root: &Path, p: &Package) -> Option<std::path::PathBuf> {
-    crate::fetch::cache_index(cfg, root).into_iter().find(|c| c.name == p.name && c.version == p.version).map(|c| c.path)
+    let mut found: Vec<std::path::PathBuf> = crate::fetch::cache_index(cfg, root).into_iter().filter(|c| c.name == p.name && c.version == p.version).map(|c| c.path).collect();
+    // One version can be there twice, in each layout: the installed one is the build of the same moment.
+    if found.len() > 1
+        && let Some(i) = found.iter().position(|f| crate::pkgfile::PkgFile::read(f).is_ok_and(|pf| pf.info.build_date == p.build_date))
+    {
+        return Some(found.swap_remove(i));
+    }
+    found.into_iter().next()
 }
