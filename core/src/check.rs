@@ -49,9 +49,11 @@ pub fn check(cfg: &Config, root: &Path, p: &Package, file: Option<&Path>) -> Res
     let Some(file) = file else { return Ok(out) };
     let missing: BTreeSet<String> = out.iter().filter_map(|p| if let Problem::Missing(f) | Problem::Unreadable(f) = p { Some(f.clone()) } else { None }).collect();
     let mut archive = crate::pkgfile::archive(file)?;
+    let mut layout = crate::pkgfile::Layout::default();
     for e in archive.entries()? {
         let mut e = e?;
-        let name = e.path()?.to_string_lossy().trim_end_matches('/').to_string();
+        let Some(name) = layout.path(&e.path()?.to_string_lossy()) else { continue };
+        let name = name.trim_end_matches('/').to_string();
         if name.starts_with('.') || skipped(&name) || missing.contains(&format!("/{name}")) {
             continue;
         }

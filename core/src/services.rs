@@ -40,9 +40,10 @@ pub fn in_packages(files: &[&Path], dirs: &[PathBuf], grandfathered: &HashSet<(S
     for file in files {
         let name = crate::pkgfile::PkgFile::read(file)?.info.name;
         let mut ar = crate::pkgfile::archive(file)?;
+        let mut layout = crate::pkgfile::Layout::default();
         for e in ar.entries()? {
             let mut e = e?;
-            let path = e.path()?.to_string_lossy().trim_start_matches("./").to_string();
+            let Some(path) = layout.path(&e.path()?.to_string_lossy()) else { continue };
             let unit = is_unit(&path) && !grandfathered.contains(&(name.clone(), path.clone()));
             if !unit && !is_service_file(dirs, &path) {
                 continue;

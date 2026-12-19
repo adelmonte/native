@@ -457,8 +457,9 @@ fn same_on_disk(pkg: &Path, root: &Path, path: &str) -> bool {
     let Ok(disk) = std::fs::read(root.join(path)) else { return false };
     let Ok(mut ar) = pkgfile::archive(pkg) else { return false };
     let Ok(entries) = ar.entries() else { return false };
+    let mut layout = pkgfile::Layout::default();
     for mut e in entries.flatten() {
-        if e.path().is_ok_and(|p| p == Path::new(path)) {
+        if e.path().is_ok_and(|p| layout.path(&p.to_string_lossy()).is_some_and(|f| f == path)) {
             let mut data = vec![];
             return e.header().entry_type().is_file() && e.read_to_end(&mut data).is_ok() && data == disk;
         }
@@ -642,12 +643,10 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
     let mut written: HashMap<String, PathBuf> = HashMap::new();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut archive = pkgfile::archive(file)?;
+    let mut layout = pkgfile::Layout::default();
     for e in archive.entries()? {
         let mut e = e?;
-        let name = e.path()?.to_string_lossy().to_string();
-        if name.starts_with('.') && !name.contains('/') {
-            continue;
-        }
+        let Some(name) = layout.path(&e.path()?.to_string_lossy()) else { continue };
         safe(&name)?;
         let h = e.header().clone();
         let mode = h.mode()? & 0o7777;
@@ -683,7 +682,7 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 // The default as it was, for merging its changes into your copy.
                 let old_default = if is_config && cfg.merge_configs { std::fs::read(&def).ok() } else { None };
                 if h.entry_type() == tar::EntryType::Link {
-                    let to = e.link_name()?.context("hard link without target")?.to_string_lossy().to_string();
+                    let to = layout.target(&e.link_name()?.context("hard link without target")?.to_string_lossy());
                     safe(&to)?;
                     let Some(src) = written.get(to.trim_end_matches('/')).cloned() else {
                         // Its target was skipped: so is the link.
@@ -1112,6 +1111,31 @@ mod tests {
         assert!(e.db.package("hello").unwrap().is_none());
         let h = e.db.history(Some("hello"), 10).unwrap();
         assert_eq!(h.iter().map(|r| r.action.as_str()).collect::<Vec<_>>(), ["removed", "upgraded", "installed"]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
+    fn a_native_package_installs_upgrades_and_goes() {
+        use crate::pkgfile::tests::make_native_pkg;
+        let mut e = env("nativefmt");
+        let files: &[crate::pkgfile::tests::TestFile] = &[("etc/", None), ("etc/hello.conf", Some(b"a=1\n")), ("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v1")), ("usr/bin/hi", Some(b"=>usr/bin/hello"))];
+        let v1 = make_native_pkg(&e.dir, "hello", "1.0-1", "backup = [\"etc/hello.conf\"]\n", &[], files);
+        let plan = resolve::install(&[], &[sp(&v1)], &["hello".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        assert_eq!(std::fs::read(e.root.join("usr/bin/hi")).unwrap(), b"v1");
+        assert!(!e.root.join("package.toml").exists() && !e.root.join("files").exists());
+        assert!(e.db.package("hello").unwrap().unwrap().files.contains(&"usr/bin/hi".to_string()));
+        // Upgraded by a package in the older layout, and back.
+        let v2 = make_pkg(&e.dir, "pkgname = hello\npkgver = 2.0-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v2"))]);
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::install(&installed, &[sp(&v2)], &["hello".into()]).unwrap();
+        apply(&mut e, &plan, &[&v2]);
+        assert!(!e.root.join("usr/bin/hi").exists());
+        let v3 = make_native_pkg(&e.dir, "hello", "3.0-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v3"))]);
+        let installed = e.db.packages().unwrap();
+        let plan = resolve::install(&installed, &[sp(&v3)], &["hello".into()]).unwrap();
+        apply(&mut e, &plan, &[&v3]);
+        assert_eq!(std::fs::read(e.root.join("usr/bin/hello")).unwrap(), b"v3");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 
