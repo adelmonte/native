@@ -601,7 +601,7 @@ fn run(mut cli: Cli) -> Result<()> {
             // under the name of the repo that has that very version.
             for p in installed.iter().filter(|p| !p.repo.is_empty() && p.repo != LOCAL && !cfg.repos.iter().any(|r| r.name == p.repo)) {
                 if let Some(sp) = first.get(p.name.as_str()).filter(|sp| sp.pkg.version == p.version) {
-                    let _ = db.set_repo(&p.name, &sp.repo);
+                    let _ = db.move_repo(&p.name, &sp.repo);
                 }
             }
             // One line naming what no repo has, so nothing updates.

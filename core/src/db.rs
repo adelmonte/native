@@ -238,6 +238,12 @@ impl Db {
         Ok(())
     }
 
+    /// Put a package on record under its repo's new name.
+    pub fn move_repo(&self, package: &str, repo: &str) -> Result<()> {
+        self.conn.execute("UPDATE packages SET repo = ?2 WHERE name = ?1", params![package, repo])?;
+        Ok(())
+    }
+
     pub fn set_note(&mut self, package: &str, note: &str) -> Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO notes VALUES (?1, ?2, ?3)", params![package, note, now()])?;
         Ok(())
