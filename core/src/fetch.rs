@@ -100,6 +100,13 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a download failed because the server has no such file.
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) || matches!(c.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(404, _)))
+    })
+}
+
 /// Check a detached signature with gpgv against the configured keyring.
 pub fn verify_sig(cfg: &Config, root: &Path, file: &Path, sig: &Path) -> Result<()> {
     if !cfg.verify {
@@ -289,11 +296,25 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     let mut report = vec![];
     for r in &cfg.repos {
         let db = dir.join(format!("{}.db", r.name));
-        let updated = download_if_newer(&format!("{}/{}.db", r.server, r.name), &db)?;
+        // A repo's list is its index.toml; one without it has the older database.
+        let index = format!("{}/index.toml", r.server);
+        let tried = if syncdb::is_index(&db) { download_if_newer(&index, &db) } else { download(&index, &db).map(|_| true) };
+        let (updated, list) = match tried {
+            Ok(updated) => (updated, index),
+            Err(e) if is_missing(&e) => {
+                let list = format!("{}/{}.db", r.server, r.name);
+                let changed = syncdb::is_index(&db);
+                if changed {
+                    download(&list, &db)?;
+                }
+                (download_if_newer(&list, &db)? || changed, list)
+            }
+            Err(e) => return Err(e),
+        };
         if cfg.verify {
             let sig = dir.join(format!("{}.db.sig", r.name));
             if updated || !sig.exists() {
-                download(&format!("{}/{}.db.sig", r.server, r.name), &sig)?;
+                download(&format!("{list}.sig"), &sig)?;
             }
             verify_sig(cfg, root, &db, &sig)?;
         }

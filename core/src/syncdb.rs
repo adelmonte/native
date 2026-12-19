@@ -2,7 +2,7 @@
 
 use crate::desc::parse_desc;
 use crate::pkginfo::Package;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::Path;
 
@@ -191,7 +191,58 @@ mod parsed {
     }
 }
 
+/// Whether a repo's list is an index.toml (text) and not a database (a gzipped tar).
+pub fn is_index(path: &Path) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic != [0x1f, 0x8b] && magic != [0x28, 0xb5]
+}
+
+/// index.toml: one `[[package]]` for each package the repo has.
+pub fn parse_index(repo: &str, text: &str) -> Result<Vec<SyncPkg>> {
+    let t: toml::Table = text.parse().with_context(|| format!("reading the {repo} index"))?;
+    let mut out = vec![];
+    for p in t.get("package").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_table()) {
+        let one = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let num = |k: &str| p.get(k).and_then(|v| v.as_integer()).unwrap_or(0);
+        let all = |k: &str| -> Vec<String> { p.get(k).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default() };
+        let mut pkg = Package {
+            name: one("name"),
+            version: one("version"),
+            base: one("base"),
+            description: one("description"),
+            url: one("url"),
+            arch: one("arch"),
+            build_date: num("build_date"),
+            packager: one("packager"),
+            size: num("size"),
+            repo: repo.to_string(),
+            licenses: all("licenses"),
+            groups: all("groups"),
+            depends: all("depends"),
+            optdepends: all("optional"),
+            provides: all("provides"),
+            conflicts: all("conflicts"),
+            replaces: all("replaces"),
+            ..Default::default()
+        };
+        if pkg.base.is_empty() {
+            pkg.base = pkg.name.clone();
+        }
+        let (filename, sha256) = (one("file"), one("sha256"));
+        if pkg.name.is_empty() || pkg.version.is_empty() || filename.is_empty() || filename.contains('/') {
+            bail!("the {repo} index has a package without a name, version or file");
+        }
+        out.push(SyncPkg { repo: repo.to_string(), filename, csize: num("download_size") as u64, sha256, pkg });
+    }
+    out.sort_by(|a, b| a.pkg.name.cmp(&b.pkg.name));
+    Ok(out)
+}
+
 fn parse(repo: &str, path: &Path) -> Result<Vec<SyncPkg>> {
+    if is_index(path) {
+        return parse_index(repo, &std::fs::read_to_string(path).with_context(|| format!("reading the {repo} index"))?);
+    }
     let mut out = vec![];
     for e in crate::pkgfile::archive(path).with_context(|| format!("reading the {repo} database"))?.entries()? {
         let mut e = e?;
@@ -229,6 +280,24 @@ pub fn from_desc(repo: &str, text: &str) -> SyncPkg {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn reads_an_index() {
+        let dir = std::env::temp_dir().join(format!("native-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("forge.db");
+        std::fs::write(&f, "format = 1\nrepo = \"forge\"\n\n[[package]]\nname = \"zed\"\nversion = \"2-1\"\nfile = \"zed-2-1-x86_64.native.tar.zst\"\nsha256 = \"ab\"\ndownload_size = 9\nsize = 20\ndepends = [\"glibc>=2\"]\n\n[[package]]\nname = \"abc\"\nversion = \"1-1\"\nfile = \"abc-1-1-any.native.tar.zst\"\n").unwrap();
+        assert!(is_index(&f));
+        let pkgs = read("forge", &f).unwrap();
+        assert_eq!(pkgs.iter().map(|p| p.pkg.name.as_str()).collect::<Vec<_>>(), ["abc", "zed"]);
+        assert_eq!((pkgs[1].csize, pkgs[1].pkg.size, pkgs[1].sha256.as_str(), pkgs[1].pkg.base.as_str()), (9, 20, "ab", "zed"));
+        assert_eq!(pkgs[1].pkg.depends, ["glibc>=2"]);
+        // And again from the parsed copy.
+        assert_eq!(read("forge", &f).unwrap().len(), 2);
+        std::fs::write(&f, "[[package]]\nname = \"x\"\nversion = \"1-1\"\nfile = \"../x\"\n").unwrap();
+        assert!(read("forge", &f).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Write a repo database holding these descs to `path`.
     pub fn make_db(path: &Path, descs: &[(&str, String)]) {
