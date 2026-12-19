@@ -597,6 +597,13 @@ fn run(mut cli: Cli) -> Result<()> {
                     let _ = db.set_repo(&p.name, &sp.repo);
                 }
             }
+            // One from a repo that goes by another name now is on record
+            // under the name of the repo that has that very version.
+            for p in installed.iter().filter(|p| !p.repo.is_empty() && p.repo != LOCAL && !cfg.repos.iter().any(|r| r.name == p.repo)) {
+                if let Some(sp) = first.get(p.name.as_str()).filter(|sp| sp.pkg.version == p.version) {
+                    let _ = db.set_repo(&p.name, &sp.repo);
+                }
+            }
             // One line naming what no repo has, so nothing updates.
             let foreign: Vec<&str> = installed.iter().filter(|p| !first.contains_key(p.name.as_str())).map(|p| p.name.as_str()).collect();
             let foreign = (!foreign.is_empty()).then(|| format!("{} {}", ui::d("not in any repo, so nothing updates them:"), foreign.iter().map(|n| ui::b(n)).collect::<Vec<_>>().join(&ui::d(", "))));
