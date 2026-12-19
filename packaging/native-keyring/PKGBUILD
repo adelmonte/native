@@ -1,23 +1,23 @@
 # Maintainer: adelmonte
-# The key native checks packages with: forge's.
+# The key native checks packages with: buildbot's.
 pkgname=native-keyring
 pkgver=20261128
 pkgrel=7
-pkgdesc="Signing key for native: forge's"
+pkgdesc="Signing key for native: buildbot's"
 arch=('any')
 license=('GPL-3.0-or-later')
 makedepends=('gnupg')
-source=('forge-key.txt')
+source=('buildbot-key.txt')
 sha256sums=('722df5ffbd92f4cbdbe070815223d3da6deaa316f0128d0dd1ab233b72c1e2d2')
 
 build() {
     export GNUPGHOME="$srcdir/gnupg"
     rm -rf "$GNUPGHOME"
     install -dm700 "$GNUPGHOME"
-    gpg --dearmor < "$srcdir/forge-key.txt" > "$srcdir/forge.gpg"
-    [[ -s $srcdir/forge.gpg ]]
+    gpg --dearmor < "$srcdir/buildbot-key.txt" > "$srcdir/buildbot.gpg"
+    [[ -s $srcdir/buildbot.gpg ]]
 }
 
 package() {
-    install -Dm644 "$srcdir/forge.gpg" "$pkgdir/etc/native/keys/forge.gpg"
+    install -Dm644 "$srcdir/buildbot.gpg" "$pkgdir/etc/native/keys/buildbot.gpg"
 }

@@ -1,13 +1,13 @@
 # native
 
 A package manager for systems whose packages are built by
-[forge](https://github.com/adelmonte/forge). One CLI for installing, removing,
+[buildbot](https://github.com/adelmonte/buildbot). One CLI for installing, removing,
 updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and config files that
 merge instead of piling up beside yours.
 
 It installs `.pkg.tar.zst` packages and runs their hooks and install
-scripts, from forge's repo. Its database is `/var/lib/native/native.db`.
+scripts, from buildbot's repo. Its database is `/var/lib/native/native.db`.
 `makepkg` keeps working: the `makepkg` package asks native what is installed
 and has it install what a build needs.
 
@@ -69,7 +69,7 @@ shows your files against the defaults at any time.
   under a temporary name, then renamed into place.
 - Ctrl-C and a closed terminal don't interrupt a commit. A transaction cut
   short by a crash or power loss is finished by the next one.
-- Repo databases and packages are checked against forge's signing key
+- Repo databases and packages are checked against buildbot's signing key
   (`native-keyring` installs it).
 - Installing by name never goes backwards; `downgrade` does that on purpose.
 
@@ -90,13 +90,13 @@ never = []           # packages native acts as if no repo has, even as a depende
 services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]
 
 [[repos]]
-name = "forge"
-server = "http://forge.lan:8081/forge"
+name = "buildbot"
+server = "http://buildbot.lan:8081/buildbot/buildbot"
 
-# The forge command's settings when builds run on another machine.
-[forge]
-server = "user@forge.lan"
-remote_command = "sudo forge"
+# The buildbot command's settings when builds run on another machine.
+[buildbot]
+server = "user@buildbot.lan"
+remote_command = "sudo buildbot"
 ```
 
 Repos are read in the order given: the first that has a package is where it
@@ -118,7 +118,7 @@ native keeps systemd off the system and fits packages made for it:
 - **Daemons with only a systemd unit** aren't installed: when a package's
   unit runs a program that none of its service files or jobs (under
   `services`) does, native stops before changing anything and names it.
-  Patch the PKGBUILD in forge to ship a service or leave the unit out; forge
+  Patch the PKGBUILD in buildbot to ship a service or leave the unit out; buildbot
   refuses to build such a package too. Units the installed version already
   has are left alone.
 

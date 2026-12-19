@@ -9,7 +9,7 @@ name = "native"
 version.workspace = true
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Package manager: installs what forge builds; notes, history, one CLI"
+description = "Package manager: installs what buildbot builds; notes, history, one CLI"
 
 [dependencies]
 native-core = { path = "core" }

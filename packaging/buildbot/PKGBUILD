@@ -1,11 +1,11 @@
 # Maintainer: adelmonte
-# native and native-tui for forge's tree: builds from a source tarball made
+# native and native-tui for buildbot's tree: builds from a source tarball made
 # with `git archive` (packaging/PKGBUILD builds this checkout instead).
 pkgbase=native
 pkgname=('native' 'native-tui')
 pkgver=0.1.0
 pkgrel=10
-pkgdesc="Package manager for packages built by forge: notes, history, undo, merging config files"
+pkgdesc="Package manager for packages built by buildbot: notes, history, undo, merging config files"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
 depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewrap' 'xdg-dbus-proxy')

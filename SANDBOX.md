@@ -32,7 +32,7 @@ changes as decisions are made.
 - **D-Bus through xdg-dbus-proxy** for now: it's small C on glib, no Python.
   Replacing it is optional and comes last.
 - **Permissions live in native-tui**, which takes over Flatseal's job.
-- **Zoom first.** Flatpak stays installed (built on forge without Python)
+- **Zoom first.** Flatpak stays installed (built on buildbot without Python)
   until every app has moved.
 - **Data stays where Flatpak kept it:** `~/.var/app/<id>`, used in place.
   Nothing is copied or moved, and removing Flatpak leaves it alone (never
@@ -41,11 +41,11 @@ changes as decisions are made.
   xwayland-satellite and Xwayland and starts them inside the sandbox (`wrap`
   in its settings): its windows are ordinary Wayland windows and nothing X11
   is installed on the system. Upscayl is dropped (Electron).
-- **Every root is forge's packages alone.** The app is the vendor's own
-  binary packaged by a PKGBUILD in forge's tree (Blender, xemu, Ladybird,
-  Audacity 4, Zoom, Inkscape, Steam) or forge's build (OBS, Dolphin), and its
-  libraries are forge's. What a root needs that no system has (an app's
-  `with`) is kept in forge's repo with `forge set <pkg> keep on`.
+- **Every root is buildbot's packages alone.** The app is the vendor's own
+  binary packaged by a PKGBUILD in buildbot's tree (Blender, xemu, Ladybird,
+  Audacity 4, Zoom, Inkscape, Steam) or buildbot's build (OBS, Dolphin), and its
+  libraries are buildbot's. What a root needs that no system has (an app's
+  `with`) is kept in buildbot's repo with `buildbot set <pkg> keep on`.
 - **Steam is 64-bit only.** Its client runs in Valve's own runtime; nothing
   32-bit is installed, so 32-bit games don't start. A new install can't start
   on its own (Valve's bootstrap is 32-bit): copy the client's program files
@@ -170,7 +170,7 @@ Other settings, beside `[allow]`:
 
 - The seventh tab, "Sandboxed": sandboxed apps, then the ones native has
   settings for. Each row says `prebuilt` (the vendor's binary)
-  or `forge` (compiled on the build server).
+  or `buildbot` (compiled on the build server).
 - Ctrl+S on a package in Install or Remove sandboxes it, after a box with
   warnings drawn from what the package is.
 - Enter on an app not sandboxed sandboxes it; on a sandboxed one it opens the
@@ -204,10 +204,10 @@ Other settings, beside `[allow]`:
 2. Done: every Flatpak app moved (Zoom, Anki, Inkscape, Audacity 4,
    Blender, OBS, Chromium, xemu, Ladybird, then Steam); Flatpak removed, ~/.var/app kept,
    overrides backed up in ~/.local/share/native/flatpak-overrides-backup.
-3. Tried and dropped: tuned builds of the apps in a second forge repo,
+3. Tried and dropped: tuned builds of the apps in a second buildbot repo,
    `sandboxed`. They cost days of build time and saved no space. The repo,
    its chroot and the compiled app packages are gone; apps are prebuilt.
-   `forge add --sandboxed` remains in forge, unused.
+   `buildbot add --sandboxed` remains in buildbot, unused.
 4. Later, optionally: seccomp, an own D-Bus proxy.
 
 ## Open questions
