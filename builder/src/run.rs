@@ -156,6 +156,20 @@ impl Build<'_> {
     }
 
     /// Each package function.
+    /// What pkgver() prints on the laid-out sources.
+    pub fn pkgver(&self) -> Result<String> {
+        let out = self.step("pkgver", None, false)?.stderr(std::process::Stdio::inherit()).output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let version = text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        if !out.status.success() || version.is_empty() {
+            bail!("pkgver() failed");
+        }
+        if version.contains(|c: char| c.is_whitespace() || c == '-' || c == ':' || c == '/') {
+            bail!("pkgver() gave {version:?}: a version has no space, hyphen, colon or slash");
+        }
+        Ok(version)
+    }
+
     pub fn package(&self) -> Result<()> {
         let _ = std::fs::remove_file(self.work.join("meta").join(".vars"));
         for (name, _) in &self.b.packages {

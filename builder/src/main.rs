@@ -90,6 +90,27 @@ enum Cmd {
         #[arg(long, default_value = std::env::consts::ARCH)]
         arch: String,
     },
+    /// Print the version: what pkgver() gives on the fetched sources, or pkgver as written
+    Pkgver {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Where fetched sources are kept (default: beside the build file)
+        #[arg(long, value_name = "DIR")]
+        sources: Option<PathBuf>,
+        /// Where the sources are laid out (src/ is made new in it)
+        #[arg(long, value_name = "DIR")]
+        work: Option<PathBuf>,
+        #[arg(long, value_name = "FILE", default_value = "/etc/package-build.toml")]
+        config: PathBuf,
+        /// Nothing is downloaded or updated
+        #[arg(long)]
+        offline: bool,
+        /// pkgver() runs without a sandbox of its own (the caller confines it)
+        #[arg(long)]
+        no_sandbox: bool,
+        #[arg(long, default_value = std::env::consts::ARCH)]
+        arch: String,
+    },
     /// Tidy and pack one built package (run by `build`, as root over the private id range)
     #[command(hide = true)]
     Finish {
@@ -205,6 +226,27 @@ fn run() -> Result<()> {
             let place = source::Place { dir: &dir, cache: &cache };
             source::fetch(&b, &arch, &place, true)?;
             print!("{}", source::new_sums(&b, &arch, &place)?);
+            Ok(())
+        }
+        Cmd::Pkgver { path, sources, work, config, offline, no_sandbox, arch } => {
+            let file = if path.is_dir() { path.join("PKGBUILD") } else { path }.canonicalize()?;
+            let b = buildfile::read(&file, &arch, !no_sandbox)?;
+            if !b.functions.iter().any(|f| f == "pkgver") {
+                println!("{}", b.get("pkgver").unwrap_or_default());
+                return Ok(());
+            }
+            let dir = file.parent().unwrap().to_path_buf();
+            let cache = sources.unwrap_or_else(|| dir.clone());
+            let place = source::Place { dir: &dir, cache: &cache };
+            if !offline {
+                source::fetch(&b, &arch, &place, true)?;
+            }
+            let settings = settings::Settings::load(&config)?;
+            let work = work.unwrap_or_else(|| dir.clone());
+            std::fs::create_dir_all(&work)?;
+            let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: false, sandbox: !no_sandbox, is_root: false };
+            build.lay_out(&place)?;
+            println!("{}", build.pkgver()?);
             Ok(())
         }
         Cmd::Finish { path, name, work, out, config, arch, epoch, split, base } => {
