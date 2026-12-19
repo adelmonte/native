@@ -516,7 +516,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 if let Some((r, n)) = t.split_once('/').filter(|(r, n)| !r.is_empty() && !n.contains('/') && !path.exists()) {
                     from.push((r.to_string(), n.to_string()));
                     names.push(n.to_string());
-                } else if t.contains(".pkg.tar") && path.is_file() {
+                } else if (t.contains(".pkg.tar") || t.contains(".native.tar")) && path.is_file() {
                     let path = std::fs::canonicalize(path)?;
                     let mut pf = pkgfile::PkgFile::read(&path)?;
                     cfg.adapt(&mut pf.info);

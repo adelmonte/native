@@ -509,7 +509,7 @@ pub struct Cached {
 
 /// Split "name-ver-rel-arch.pkg.tar.zst" into name and "ver-rel".
 pub fn parse_filename(file: &str) -> Option<(String, String)> {
-    let stem = [".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"].iter().find_map(|ext| file.strip_suffix(ext))?;
+    let stem = [".native.tar.zst", ".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"].iter().find_map(|ext| file.strip_suffix(ext))?;
     let mut parts = stem.rsplitn(4, '-');
     let _arch = parts.next()?;
     let rel = parts.next()?;
@@ -542,6 +542,7 @@ mod tests {
         assert_eq!(parse_filename("libgit2-1:1.9.7-3-x86_64.pkg.tar.zst"), Some(("libgit2".into(), "1:1.9.7-3".into())));
         assert_eq!(parse_filename("sdrpp-brown-git-v1.17.r689.c4535db9-1-x86_64.pkg.tar.zst"), Some(("sdrpp-brown-git".into(), "v1.17.r689.c4535db9-1".into())));
         assert_eq!(parse_filename("x.pkg.tar.zst.sig"), None);
+        assert_eq!(parse_filename("mesa-1:26.3.1-3-x86_64.native.tar.zst"), Some(("mesa".into(), "1:26.3.1-3".into())));
         assert_eq!(percent_decode("luajit-2.1.1%2Bea9eb7e-1-x86_64.pkg.tar.zst"), "luajit-2.1.1+ea9eb7e-1-x86_64.pkg.tar.zst");
         assert_eq!(percent_decode("mesa-1%3A26.3.1-3-x86_64.pkg.tar.zst"), "mesa-1:26.3.1-3-x86_64.pkg.tar.zst");
     }
