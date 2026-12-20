@@ -164,6 +164,8 @@ struct Data {
     foreign: BTreeSet<String>,
     /// Sandboxed apps and the ones native has settings for.
     apps: Vec<apps::Info>,
+    /// The sandboxed apps that have each package in their own system.
+    in_apps: HashMap<String, Vec<String>>,
     /// What forge built each package with, as it recorded at build time.
     flags: HashMap<String, native_core::fetch::BuildFlags>,
 }
@@ -208,9 +210,17 @@ impl Data {
             }
         }
         let foreign = installed.iter().filter(|p| !winner.contains_key(&p.name)).map(|p| p.name.clone()).collect();
+        let mut in_apps: HashMap<String, Vec<String>> = HashMap::new();
+        for app in native_core::apps::list() {
+            let Ok(names) = Db::open(&native_core::apps::db_path(&app)).and_then(|d| d.packages()) else { continue };
+            for p in names {
+                in_apps.entry(p.name).or_default().push(app.clone());
+            }
+        }
         Ok(Data {
             foreign,
             apps,
+            in_apps,
             flags: native_core::fetch::build_flags(&cfg, &cli.root),
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
@@ -497,14 +507,22 @@ impl App {
                 pkgs.sort_by_cached_key(|&sp| (!have.contains_key(sp.pkg.name.as_str()), rank.get(sp.repo.as_str()).copied().unwrap_or(usize::MAX), sp.pkg.name.as_str()));
                 pkgs
                     .into_iter()
-                    .map(|sp| Row {
+                    .map(|sp| {
+                        // Not on the system, but a sandboxed app has it: that is why the repo does.
+                        let apps = data.in_apps.get(&sp.pkg.name).filter(|_| !have.contains_key(sp.pkg.name.as_str()));
+                        let (extra, extra_color) = match apps {
+                            Some(a) if a.len() > 2 => (format!("in {} apps", a.len()), YELLOW),
+                            Some(a) => (format!("in {}", a.join(", ")), YELLOW),
+                            None => (sp.repo.clone(), repo_color(&sp.repo)),
+                        };
+                        Row {
                         name: sp.pkg.name.clone(),
                         version: sp.pkg.version.clone(),
-                        extra: sp.repo.clone(),
-                        extra_color: repo_color(&sp.repo),
+                        extra,
+                        extra_color,
                         installed: have.contains_key(sp.pkg.name.as_str()),
                         desc: sp.pkg.description.clone(),
-                    })
+                    }})
                     .collect()
             }
             View::Remove => data
