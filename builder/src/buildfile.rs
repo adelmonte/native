@@ -50,6 +50,9 @@ pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {
         .env("LC_ALL", "C.UTF-8")
         .env("CARCH", arch)
         .env("CHOST", format!("{arch}-pc-linux-gnu"))
+        // Which machine or repo the package is for, where the builder says: a
+        // build file may differ by it (`[[ $BUILD_FOR == ... ]]`).
+        .env("BUILD_FOR", std::env::var("BUILD_FOR").unwrap_or_default())
         .env("startdir", dir)
         .env("srcdir", dir.join("src"))
         .env("pkgdir", dir.join("pkg"))
