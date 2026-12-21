@@ -1,6 +1,6 @@
 # Maintainer: adelmonte
 # native and native-tui for buildbot's tree: builds from a source tarball made
-# with `git archive` (packaging/PKGBUILD builds this checkout instead).
+# with `git archive` (packaging/package.build builds this checkout instead).
 pkgbase=native
 pkgname=('native' 'native-tui')
 pkgver=0.1.0
