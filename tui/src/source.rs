@@ -116,7 +116,7 @@ fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
     match name {
         "package.build" => (0, e(Group::Pkgbuild, name, None)),
         "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how buildbot builds and updates the package".into()))),
-        ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where buildbot looks for new releases".into()))),
+        "release-check.toml" => (2, e(Group::Forge, "release check", Some("release-check.toml: where buildbot looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
         _ if lower.ends_with(".patch") || lower.ends_with(".diff") => (0, e(Group::Patches, name, None)),
         _ => (1, e(Group::Pkgbuild, name, None)),
@@ -645,7 +645,7 @@ mod tests {
 
     #[test]
     fn files_in_sections() {
-        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "package.build", "a.install", ".nvchecker.toml"]
+        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "package.build", "a.install", "release-check.toml"]
             .iter()
             .map(|n| entry_for(n, kind_of(n), Body::Text(String::new())))
             .collect();
