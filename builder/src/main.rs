@@ -257,12 +257,12 @@ fn run() -> Result<()> {
             print!("{}", pack::hook_toml(&std::fs::read_to_string(&file)?).with_context(|| file.display().to_string())?);
             Ok(())
         }
-        Cmd::Finish { path, name, work, out, config, arch, epoch, split, base } => {
+        Cmd::Finish { path, name, work, out, config, arch, epoch, split: _, base } => {
             let settings = settings::Settings::load(&config)?;
             let meta = pack::Meta::read(&work.join("meta").join(&name))?;
             let dir = work.join("pkg").join(&name);
             pack::tidy(&dir, &settings, &meta.all("options"))?;
-            let p = pack::Pack { name: &name, base: &base, split, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, work: &work, out: &out, settings: &settings, epoch };
+            let p = pack::Pack { name: &name, base: &base, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, out: &out, settings: &settings, epoch };
             println!("{}", p.pack()?.display());
             Ok(())
         }

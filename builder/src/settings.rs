@@ -30,9 +30,6 @@ pub struct Settings {
     /// to make, and as fast to unpack. And on how many threads (0: all).
     pub compress_level: u32,
     pub compress_threads: u32,
-    /// The package file made: "pkg" (.pkg.tar.zst with .PKGINFO) or
-    /// "native" (.native.tar.zst with package.toml).
-    pub format: String,
     /// More variables for the build steps (`[build.env]`).
     pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
@@ -61,7 +58,6 @@ impl Default for Settings {
             purge: ["usr/info/dir", "usr/share/info/dir", ".packlist", "*.pod"].map(String::from).to_vec(),
             compress_level: 19,
             compress_threads: 0,
-            format: "pkg".into(),
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
         }
@@ -104,12 +100,6 @@ impl Settings {
             }
         }
         s.compress_level = s.compress_level.max(1);
-        if let Some(v) = build.get("format").and_then(|v| v.as_str()) {
-            if v != "pkg" && v != "native" {
-                anyhow::bail!("{}: format is \"pkg\" or \"native\", not {v:?}", file.display());
-            }
-            s.format = v.to_string();
-        }
         if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
             s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
         }
