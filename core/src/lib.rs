@@ -35,6 +35,7 @@ pub mod syncdb;
 pub mod tx;
 pub mod ui;
 pub mod version;
+pub mod waiting;
 
 pub fn running_as_root() -> bool {
     use std::os::unix::fs::MetadataExt;

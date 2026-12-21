@@ -17,6 +17,8 @@ and has it install what a build needs.
 native update [-n]              refresh, upgrade, take same-version rebuilds
 native refresh                  check the repos for updates without installing
 native install <pkg|file>...    from the repo, or package files from disk
+                                 a package the build server's tree has but hasn't published is
+                                 asked for there, and installed by the update that finds it
 native remove <pkg>...          [--cascade] [--purge] [--keep-deps]
 native undo                     reverse the last transaction
 native downgrade <pkg> [ver]    an older cached version, held there

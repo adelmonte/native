@@ -538,8 +538,26 @@ fn run(mut cli: Cli) -> Result<()> {
                 }
                 repo.retain(|sp| &sp.pkg.name != n || &sp.repo == r);
             }
-            // A name no package has or provides, but a group does: the group's packages.
+            // A name nothing published has, but the build server's tree does:
+            // asked for there, and installed now if that built it, else by
+            // the update that finds it published.
             let mut notes = vec![];
+            let has = |repo: &[syncdb::SyncPkg], n: &str| repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.groups.iter().any(|g| g == n) || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
+            if !tx.dry_run && cli.root == Path::new("/") {
+                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n)).cloned().collect();
+                if !asked.is_empty() {
+                    let fresh = fetch::refresh(cfg, &cli.root)?;
+                    repo.retain(|sp| sp.repo == LOCAL);
+                    repo.extend(fresh);
+                    let later: Vec<String> = asked.into_iter().filter(|n| !has(&repo, n)).collect();
+                    if !later.is_empty() {
+                        native_core::waiting::add(&cli.root, &later)?;
+                        notes.push(format!("{} {} built on the build server; `native update` installs {} once published", later.join(", "), if later.len() == 1 { "is being" } else { "are being" }, if later.len() == 1 { "it" } else { "them" }));
+                        names.retain(|n| !later.contains(n));
+                    }
+                }
+            }
+            // A name no package has or provides, but a group does: the group's packages.
             let mut wanted = vec![];
             for n in names {
                 let known = repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
@@ -611,6 +629,25 @@ fn run(mut cli: Cli) -> Result<()> {
             hold.extend(db.holds()?.into_keys());
             hold.extend(ignore.iter().cloned());
             let mut plan = resolve::update_with(installed, &repo, &hold, downgrade)?;
+            // What was asked for before it was published: installed once it is.
+            let waiting = native_core::waiting::list(&cli.root);
+            let ready: Vec<String> = waiting.iter().filter(|n| first.contains_key(n.as_str()) && !installed.iter().any(|p| &p.name == *n)).cloned().collect();
+            if !ready.is_empty() {
+                let more = resolve::install(installed, &repo, &ready)?;
+                for i in more.install {
+                    if !plan.install.iter().any(|j| j.sp.pkg.name == i.sp.pkg.name) {
+                        plan.install.push(i);
+                    }
+                }
+                plan.remove.extend(more.remove);
+            }
+            let still: Vec<&str> = waiting.iter().filter(|n| !first.contains_key(n.as_str())).map(|n| n.as_str()).collect();
+            if !still.is_empty() {
+                plan.notes.push(format!("{} {}", ui::d("still being built on the build server:"), still.join(", ")));
+            }
+            if !tx.dry_run {
+                native_core::waiting::forget(&cli.root, |n| installed.iter().any(|p| p.name == n))?;
+            }
             plan.notes.extend(foreign);
             Ok(plan)
         })
@@ -1034,6 +1071,39 @@ fn header_stats(cfg: &Config, root: &Path, installed: &[pkginfo::Package]) -> ui
 /// Plan with `make_plan`, show the plan, ask, download, and commit.
 fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Config, &Db, &[pkginfo::Package]) -> Result<resolve::Plan>) -> Result<bool> {
     transact_in(cli, args, header, None, make_plan)
+}
+
+/// Ask the build server for a package its tree has and no repo does: kept
+/// for this machine, and built (now if the server is free, else queued).
+/// False when there is no build server here or its tree has no such package.
+fn ask_buildbot(name: &str) -> bool {
+    let run = |args: &[&str], quiet: bool| {
+        // As whoever ran sudo: the SSH key that reaches the server is theirs.
+        let mut c = match std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root") {
+            Some(u) => {
+                let mut c = std::process::Command::new("runuser");
+                c.args(["-u", &u, "--", "buildbot"]);
+                c
+            }
+            None => std::process::Command::new("buildbot"),
+        };
+        c.args(args).stdin(std::process::Stdio::null());
+        if quiet {
+            c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        }
+        c.status().is_ok_and(|s| s.success())
+    };
+    if !run(&["show", name, "--json"], true) {
+        return false;
+    }
+    err!("{} {name} is not published yet: asking the build server for it", ui::cb(ui::FROST, "::"));
+    if !run(&["set", name, "keep", "on"], true) {
+        return false;
+    }
+    // Built now, queued behind what the server is doing, or failed: the
+    // repo says which.
+    run(&["build", name], false);
+    true
 }
 
 /// `transact`, on an app's root when `app` names one: its own files and
