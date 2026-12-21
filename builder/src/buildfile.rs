@@ -1,8 +1,8 @@
-//! A build file (PKGBUILD): bash, read by letting bash run it in a sandbox
+//! A build file (package.build): bash, read by letting bash run it in a sandbox
 //! and print its fields.
 
 use anyhow::{Context, Result, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const READ: &str = include_str!("read.sh");
@@ -29,6 +29,16 @@ impl BuildFile {
 
 /// Read `file`. Its top level runs as bash, so it runs where it can change
 /// nothing: the system read-only, no network, an empty /tmp.
+/// The build file a path names: the file itself, or a directory's
+/// package.build (PKGBUILD, where a directory still has the older name).
+pub fn named(path: PathBuf) -> PathBuf {
+    if !path.is_dir() {
+        return path;
+    }
+    let file = path.join("package.build");
+    if !file.exists() && path.join("PKGBUILD").exists() { path.join("PKGBUILD") } else { file }
+}
+
 pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {
     let file = file.canonicalize().with_context(|| format!("no build file at {}", file.display()))?;
     let dir = file.parent().context("a build file is in a directory")?;

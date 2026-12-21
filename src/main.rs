@@ -261,7 +261,7 @@ enum Cmd {
         app: String,
     },
     /// Print the dependencies (like `foo>=1.2` or `libfoo.so`) nothing installed satisfies;
-    /// makepkg asks this
+    /// a build asks this
     #[command(hide = true)]
     Missing { deps: Vec<String> },
     /// Print the manual page (native.1)
@@ -1202,7 +1202,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
         return Ok(false);
     }
     // A daemon that would come with only a systemd unit stops everything, before
-    // any change: its PKGBUILD needs patching first. Sandboxed apps run no daemons.
+    // any change: its build file needs patching first. Sandboxed apps run no daemons.
     if app.is_none() {
         let mut old_units: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
         for i in plan.install.iter().filter(|i| i.old.is_some()) {
@@ -1219,7 +1219,7 @@ fn transact_in(cli: &Cli, args: &TxArgs, header: bool, app: Option<&str>, make_p
                 .collect();
             let dirs: Vec<String> = cfg.services.iter().map(|d| d.display().to_string()).collect();
             bail!(
-                "nothing was changed: these daemons come with only a systemd unit:\n  {}\nPatch the PKGBUILD in buildbot's tree first: ship a service for it (in {}), or leave the unit out",
+                "nothing was changed: these daemons come with only a systemd unit:\n  {}\nPatch its package.build in buildbot's tree first: ship a service for it (in {}), or leave the unit out",
                 lines.join("\n  "),
                 dirs.join(" or ")
             );

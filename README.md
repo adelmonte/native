@@ -8,8 +8,6 @@ merge instead of piling up beside yours.
 
 It installs `.native.tar.zst` packages and runs their hooks and install
 scripts, from buildbot's repo. Its database is `/var/lib/native/native.db`.
-`makepkg` keeps working: the `makepkg` package asks native what is installed
-and has it install what a build needs.
 
 ## Commands
 
@@ -120,7 +118,7 @@ native keeps systemd off the system and fits packages made for it:
 - **Daemons with only a systemd unit** aren't installed: when a package's
   unit runs a program that none of its service files or jobs (under
   `services`) does, native stops before changing anything and names it.
-  Patch the PKGBUILD in buildbot to ship a service or leave the unit out; buildbot
+  Patch its package.build in buildbot to ship a service or leave the unit out; buildbot
   refuses to build such a package too. Units the installed version already
   has are left alone.
 
@@ -128,7 +126,7 @@ native keeps systemd off the system and fits packages made for it:
 
 `package-build` is the builder that takes makepkg's place: a program and
 package of its own (`builder/` in this repository), separate from `native`.
-It reads the same build files (`PKGBUILD`). What it does:
+It reads the same build files (`package.build`). What it does:
 
 ```
 package-build info [dir]    what a build file says: its fields, then each package's own
@@ -185,7 +183,7 @@ build file's `debug` option asks for, and running `pkgver()`.
 ## Building native
 
 ```sh
-cd packaging && makepkg
+cd packaging && package-build build .
 ```
 
 The database lives at `/var/lib/native/native.db` (override with `--db` or `NATIVE_DB`).

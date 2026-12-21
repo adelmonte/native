@@ -1,5 +1,5 @@
 //! Daemons that come with only a systemd unit, which nothing here would run.
-//! A package that ships one isn't installed: its PKGBUILD needs patching
+//! A package that ships one isn't installed: its build file needs patching
 //! first, to ship a service for it or leave the unit out.
 
 use anyhow::Result;

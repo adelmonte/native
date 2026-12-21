@@ -130,7 +130,7 @@ impl Build<'_> {
                 bail!("{}: the tag {value} is really {said}", s.name);
             }
         }
-        if !git(&["checkout", "--quiet", "--force", "--no-track", "-B", "makepkg", &at, "--"], &dir)? {
+        if !git(&["checkout", "--quiet", "--force", "--no-track", "-B", "package-build", &at, "--"], &dir)? {
             bail!("{}: {at} couldn't be checked out", s.name);
         }
         Ok(())

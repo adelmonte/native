@@ -1,4 +1,0 @@
-policy = "manual"
-nvchecker_generated = false
-local_changes = []
-stock_flags = false

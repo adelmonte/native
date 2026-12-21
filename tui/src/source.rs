@@ -1,4 +1,4 @@
-//! The source viewer (Ctrl+P): a package's PKGBUILD, patches and other
+//! The source viewer (Ctrl+P): a package's build file, patches and other
 //! files from forge's tree, how forge builds it, its newest build log and
 //! what its origin changed since.
 
@@ -63,7 +63,7 @@ pub struct Source {
     pkg: String,
     /// The tree's name for it, once forge answered.
     base: String,
-    /// Where the PKGBUILD comes from.
+    /// Where the build file comes from.
     origin: String,
     head: Vec<Line<'static>>,
     /// In the order shown.
@@ -92,7 +92,7 @@ pub struct Source {
 
 fn kind_of(name: &str) -> Kind {
     let lower = name.to_lowercase();
-    if name == "PKGBUILD" || lower.ends_with(".install") || lower.ends_with(".sh") {
+    if name == "package.build" || name == "PKGBUILD" || lower.ends_with(".install") || lower.ends_with(".sh") {
         Kind::Shell
     } else if lower.ends_with(".patch") || lower.ends_with(".diff") {
         Kind::Diff
@@ -103,8 +103,8 @@ fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// The origin's bookkeeping, not part of the PKGBUILD: .SRCINFO (which only
-/// repeats the PKGBUILD), licences of the packaging, CI files, signing keys.
+/// The origin's bookkeeping, not part of the build file: .SRCINFO (which only
+/// repeats the build file), licences of the packaging, CI files, signing keys.
 fn bookkeeping(name: &str) -> bool {
     matches!(name, ".SRCINFO" | "REUSE.toml" | "LICENSE" | ".gitignore" | "README.md") || ["LICENSES/", "keys/"].iter().any(|p| name.starts_with(p))
 }
@@ -114,7 +114,7 @@ fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let lower = name.to_lowercase();
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
-        "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
+        "package.build" | "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
         "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how buildbot builds and updates the package".into()))),
         ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where buildbot looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
@@ -240,7 +240,7 @@ impl Source {
         if self.base != self.pkg {
             title.push(Span::styled(format!("  part of {}", self.base), Style::new().fg(DIM)));
         }
-        let mut facts: Vec<(String, Color)> = vec![("your own PKGBUILD".into(), FROST), (policy_words(&s(&o["policy"])), SNOW)];
+        let mut facts: Vec<(String, Color)> = vec![("your own build file".into(), FROST), (policy_words(&s(&o["policy"])), SNOW)];
         if let Some(m) = o["march"].as_str() {
             facts.push((format!("built for {m}"), SNOW));
         }
@@ -487,7 +487,7 @@ impl Source {
                 self.rows.push(Row::Nothing);
             }
             let heading = match g {
-                Group::Pkgbuild => "PKGBUILD".to_string(),
+                Group::Pkgbuild => "package.build".to_string(),
                 Group::Patches => format!("Patches ({})", members.len()),
                 Group::Forge => "buildbot".to_string(),
                 Group::Origin => format!("{} {} ({}) · a", if self.show_origin { "▾" } else { "▸" }, self.origin_heading(), members.len()),
@@ -645,13 +645,13 @@ mod tests {
 
     #[test]
     fn files_in_sections() {
-        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "PKGBUILD", "a.install", ".nvchecker.toml"]
+        let mut es: Vec<(u8, Entry)> = [".SRCINFO", "keys/pgp/A.asc", "fix.patch", "SETTINGS", "package.build", "a.install", ".nvchecker.toml"]
             .iter()
             .map(|n| entry_for(n, kind_of(n), Body::Text(String::new())))
             .collect();
         es.sort_by_key(|(order, e)| (e.group, *order, e.label.to_lowercase()));
         let labels: Vec<&str> = es.iter().map(|(_, e)| e.label.as_str()).collect();
-        assert_eq!(labels, ["PKGBUILD", "a.install", "fix.patch", "build settings", "release check", ".SRCINFO", "keys/pgp/A.asc"]);
+        assert_eq!(labels, ["package.build", "a.install", "fix.patch", "build settings", "release check", ".SRCINFO", "keys/pgp/A.asc"]);
     }
 
     #[test]

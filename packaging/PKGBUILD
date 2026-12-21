@@ -36,7 +36,6 @@ package_native() {
     "target/${CARGO_BUILD_TARGET:-.}/release/native" man > "$pkgdir/usr/share/man/man1/native.1"
     install -dm755 "$pkgdir/usr/share/fish/vendor_completions.d"
     "target/${CARGO_BUILD_TARGET:-.}/release/native" completions > "$pkgdir/usr/share/fish/vendor_completions.d/native.fish"
-    install -Dm755 contrib/makepkg-helper "$pkgdir/usr/lib/native/makepkg-helper"
     install -Dm644 README.md "$pkgdir/usr/share/doc/native/README.md"
     install -Dm644 -t "$pkgdir/usr/share/native/apps" apps/*.toml
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native/LICENSE"
@@ -51,7 +50,7 @@ package_native-tui() {
 }
 
 package_package-build() {
-    pkgdesc="Builds packages from build files (PKGBUILD) without makepkg or fakeroot"
+    pkgdesc="Builds packages from build files (package.build)"
     replaces=('native-build')
     conflicts=('native-build')
     depends=('glibc' 'gcc-libs' 'bash' 'coreutils' 'findutils' 'bubblewrap' 'util-linux' 'libarchive'
