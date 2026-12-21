@@ -1,9 +1,7 @@
-//! Repo databases: what a repo offers (name.db, a gzipped tar of `desc` files).
+//! Repo lists: what a repo offers (its index.toml).
 
-use crate::desc::parse_desc;
 use crate::pkginfo::Package;
 use anyhow::{Context, Result, bail};
-use std::io::Read;
 use std::path::Path;
 
 /// A package a repo offers.
@@ -16,7 +14,7 @@ pub struct SyncPkg {
     pub sha256: String,
 }
 
-/// Read a repo database: from its parsed copy when that was made from this
+/// Read a repo's index.toml: from its parsed copy when that was made from this
 /// very file, else from the file itself, leaving a parsed copy beside it
 /// when the directory is writable (so `update` and `refresh` make them).
 pub fn read(repo: &str, path: &Path) -> Result<Vec<SyncPkg>> {
@@ -191,13 +189,6 @@ mod parsed {
     }
 }
 
-/// Whether a repo's list is an index.toml (text) and not a database (a gzipped tar).
-pub fn is_index(path: &Path) -> bool {
-    use std::io::Read;
-    let mut magic = [0u8; 2];
-    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && magic != [0x1f, 0x8b] && magic != [0x28, 0xb5]
-}
-
 /// index.toml: one `[[package]]` for each package the repo has.
 pub fn parse_index(repo: &str, text: &str) -> Result<Vec<SyncPkg>> {
     let t: toml::Table = text.parse().with_context(|| format!("reading the {repo} index"))?;
@@ -240,41 +231,7 @@ pub fn parse_index(repo: &str, text: &str) -> Result<Vec<SyncPkg>> {
 }
 
 fn parse(repo: &str, path: &Path) -> Result<Vec<SyncPkg>> {
-    if is_index(path) {
-        return parse_index(repo, &std::fs::read_to_string(path).with_context(|| format!("reading the {repo} index"))?);
-    }
-    let mut out = vec![];
-    for e in crate::pkgfile::archive(path).with_context(|| format!("reading the {repo} database"))?.entries()? {
-        let mut e = e?;
-        let name = e.path()?.to_string_lossy().to_string();
-        if !name.ends_with("/desc") {
-            continue;
-        }
-        let mut text = String::new();
-        e.read_to_string(&mut text)?;
-        out.push(from_desc(repo, &text));
-    }
-    out.sort_by(|a, b| a.pkg.name.cmp(&b.pkg.name));
-    Ok(out)
-}
-
-pub fn from_desc(repo: &str, text: &str) -> SyncPkg {
-    let mut pkg = parse_desc(text);
-    // A repo desc has no install reason; whether it's explicit is decided at install.
-    pkg.explicit = false;
-    pkg.repo = repo.to_string();
-    let (mut filename, mut csize, mut sha256, mut isize) = ("", 0, "", 0);
-    crate::desc::desc_lines(text, |k, v, first| match k {
-        "FILENAME" if first => filename = v,
-        "CSIZE" if first => csize = v.parse().unwrap_or(0),
-        "SHA256SUM" if first => sha256 = v,
-        "ISIZE" if first => isize = v.parse().unwrap_or(0),
-        _ => {}
-    });
-    if pkg.size == 0 {
-        pkg.size = isize;
-    }
-    SyncPkg { repo: repo.to_string(), filename: filename.to_string(), csize, sha256: sha256.to_string(), pkg }
+    parse_index(repo, &std::fs::read_to_string(path).with_context(|| format!("reading the {repo} index"))?)
 }
 
 #[cfg(test)]
@@ -285,9 +242,8 @@ pub mod tests {
     fn reads_an_index() {
         let dir = std::env::temp_dir().join(format!("native-index-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("forge.db");
+        let f = dir.join("forge.index.toml");
         std::fs::write(&f, "format = 1\nrepo = \"forge\"\n\n[[package]]\nname = \"zed\"\nversion = \"2-1\"\nfile = \"zed-2-1-x86_64.native.tar.zst\"\nsha256 = \"ab\"\ndownload_size = 9\nsize = 20\ndepends = [\"glibc>=2\"]\n\n[[package]]\nname = \"abc\"\nversion = \"1-1\"\nfile = \"abc-1-1-any.native.tar.zst\"\n").unwrap();
-        assert!(is_index(&f));
         let pkgs = read("forge", &f).unwrap();
         assert_eq!(pkgs.iter().map(|p| p.pkg.name.as_str()).collect::<Vec<_>>(), ["abc", "zed"]);
         assert_eq!((pkgs[1].csize, pkgs[1].pkg.size, pkgs[1].sha256.as_str(), pkgs[1].pkg.base.as_str()), (9, 20, "ab", "zed"));
@@ -299,54 +255,19 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Write a repo database holding these descs to `path`.
-    pub fn make_db(path: &Path, descs: &[(&str, String)]) {
-        let out = std::fs::File::create(path).unwrap();
-        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(out, flate2::Compression::fast()));
-        for (dir, desc) in descs {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(desc.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            b.append_data(&mut h, format!("{dir}/desc"), desc.as_bytes()).unwrap();
-        }
-        b.into_inner().unwrap().finish().unwrap();
-    }
-
-    #[test]
-    fn reads_a_repo() {
-        let dir = std::env::temp_dir().join(format!("native-syncdb-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("forge.db");
-        make_db(
-            &db,
-            &[(
-                "hello-1.0-1",
-                "%FILENAME%\nhello-1.0-1-x86_64.pkg.tar.zst\n\n%NAME%\nhello\n\n%VERSION%\n1.0-1\n\n%CSIZE%\n123\n\n%ISIZE%\n456\n\n%SHA256SUM%\nabc\n\n%DEPENDS%\nglibc\n".into(),
-            )],
-        );
-        let pkgs = read("forge", &db).unwrap();
-        assert_eq!(pkgs.len(), 1);
-        assert_eq!(pkgs[0].filename, "hello-1.0-1-x86_64.pkg.tar.zst");
-        assert_eq!((pkgs[0].csize, pkgs[0].pkg.size), (123, 456));
-        assert_eq!(pkgs[0].sha256, "abc");
-        assert_eq!(pkgs[0].pkg.depends, ["glibc"]);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn parsed_copy_reads_the_same_until_the_database_changes() {
         let dir = std::env::temp_dir().join(format!("native-syncdb-parsed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("forge.db");
-        let desc = |v: &str| format!("%FILENAME%\nhello-{v}-x86_64.pkg.tar.zst\n\n%NAME%\nhello\n\n%VERSION%\n{v}\n\n%DESC%\nsays hi\n\n%CSIZE%\n123\n\n%ISIZE%\n456\n\n%SHA256SUM%\nabc\n\n%BUILDDATE%\n7\n\n%DEPENDS%\nglibc\nlibfoo>=2\n\n%PROVIDES%\nhi=1\n\n%REPLACES%\nhowdy\n");
-        make_db(&db, &[("hello-1.0-1", desc("1.0-1")), ("a-1-1", "%NAME%\na\n\n%VERSION%\n1-1\n".into())]);
+        let db = dir.join("forge.index.toml");
+        let entry = |v: &str| format!("[[package]]\nname = \"hello\"\nversion = \"{v}\"\nfile = \"hello-{v}-x86_64.native.tar.zst\"\ndescription = \"says hi\"\ndownload_size = 123\nsize = 456\nsha256 = \"abc\"\nbuild_date = 7\ndepends = [\"glibc\", \"libfoo>=2\"]\nprovides = [\"hi=1\"]\nreplaces = [\"howdy\"]\n");
+        std::fs::write(&db, format!("{}\n[[package]]\nname = \"a\"\nversion = \"1-1\"\nfile = \"a-1-1-any.native.tar.zst\"\n", entry("1.0-1"))).unwrap();
         let first = read("forge", &db).unwrap();
         assert!(parsed_path(&db).exists());
         let again = read("forge", &db).unwrap();
         assert_eq!(format!("{first:?}"), format!("{again:?}"));
         assert_eq!(format!("{first:?}"), format!("{:?}", parse("forge", &db).unwrap()));
-        make_db(&db, &[("hello-2.0-1", desc("2.0-1"))]);
+        std::fs::write(&db, entry("2.0-1")).unwrap();
         let changed = read("forge", &db).unwrap();
         assert_eq!((changed.len(), changed[0].pkg.version.as_str()), (1, "2.0-1"));
         let _ = std::fs::remove_dir_all(&dir);

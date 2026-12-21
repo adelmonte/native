@@ -6,7 +6,7 @@ updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and config files that
 merge instead of piling up beside yours.
 
-It installs `.pkg.tar.zst` packages and runs their hooks and install
+It installs `.native.tar.zst` packages and runs their hooks and install
 scripts, from buildbot's repo. Its database is `/var/lib/native/native.db`.
 `makepkg` keeps working: the `makepkg` package asks native what is installed
 and has it install what a build needs.
@@ -136,7 +136,7 @@ package-build fetch [dir]   fetch the sources and check them against the checksu
 package-build sums [dir]    fetch the sources and print the checksum arrays they give
 package-build build [dir]   fetch and check, lay the sources out, run prepare(), build(),
                             check() and each package function, tidy what they installed
-                            and pack each package into <name>-<version>-<arch>.pkg.tar.zst
+                            and pack each package into <name>-<version>-<arch>.native.tar.zst
 ```
 
 `--sources DIR` is where fetched sources are kept, `--work DIR` where the

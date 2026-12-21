@@ -8,7 +8,6 @@ description = "native's engine: database, repos, resolver, transactions"
 [dependencies]
 anyhow = "1"
 rusqlite = "0.37"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 md-5 = "0.10"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"

@@ -9,7 +9,7 @@ are made; what's built is described in README.md and SANDBOX.md.
 - **Name:** `native`, after Native Linux: the command, `/etc/native.toml`,
   `/var/lib/native`.
 - **Language:** Rust.
-- **Formats kept:** `.pkg.tar.zst` packages, PKGBUILDs and makepkg.
+- **Formats:** `.native.tar.zst` packages (the one package format), PKGBUILDs and makepkg.
 - **Local database:** SQLite, one file, `/var/lib/native/native.db`.
 - **The tree is ours.** Every PKGBUILD in buildbot is written and kept by us.
   No origins are followed or merged; new upstream versions come from

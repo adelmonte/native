@@ -40,7 +40,7 @@ pub fn in_packages(files: &[&Path], dirs: &[PathBuf], grandfathered: &HashSet<(S
     for file in files {
         let name = crate::pkgfile::PkgFile::read(file)?.info.name;
         let mut ar = crate::pkgfile::archive(file)?;
-        let mut layout = crate::pkgfile::Layout::default();
+        let layout = crate::pkgfile::Layout;
         for e in ar.entries()? {
             let mut e = e?;
             let Some(path) = layout.path(&e.path()?.to_string_lossy()) else { continue };
@@ -151,11 +151,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("native-services-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let bare = make_pkg(&dir, "pkgname = foo\npkgver = 1-1\n", None, &[("usr/lib/systemd/system/food.service", Some(b"[Service]\nExecStart=/usr/bin/food\n"))]);
+        let bare = make_pkg(&dir, "foo", "1-1", "", &[], &[("usr/lib/systemd/system/food.service", Some(b"[Service]\nExecStart=/usr/bin/food\n"))]);
         let serviced = make_pkg(
             &dir,
-            "pkgname = bar\npkgver = 1-1\n",
-            None,
+            "bar", "1-1", "", &[],
             &[("usr/lib/systemd/system/bard.service", Some(b"[Service]\nExecStart=/usr/bin/bard\n")), ("usr/lib/supervisor/bard.toml", Some(b"run = \"/usr/bin/bard\"\n"))],
         );
         let none = HashSet::new();

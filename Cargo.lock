@@ -1051,7 +1051,6 @@ name = "native-core"
 version = "0.6.9"
 dependencies = [
  "anyhow",
- "flate2",
  "libc",
  "md-5",
  "rusqlite",

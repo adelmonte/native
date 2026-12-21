@@ -22,7 +22,6 @@ pub mod apps;
 pub mod check;
 pub mod config;
 pub mod db;
-pub mod desc;
 pub mod fetch;
 pub mod graph;
 pub mod hooks;

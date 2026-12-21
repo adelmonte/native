@@ -1,6 +1,5 @@
-//! Reading package files: what a package is (package.toml in a
-//! .native.tar.zst, .PKGINFO in a .pkg.tar.zst), its install scripts, and
-//! the files it holds.
+//! Reading package files (.native.tar.zst): what a package is
+//! (package.toml), its install scripts, and the files it holds.
 
 use crate::pkginfo::Package;
 use anyhow::{Context, Result, bail};
@@ -10,11 +9,9 @@ use std::path::Path;
 /// A package file, read without extracting it.
 pub struct PkgFile {
     pub info: Package,
-    /// The .INSTALL script, if the package has one.
+    /// The package's scripts as one script of functions, if it has any.
     pub install: Option<String>,
     pub install_mtime: Option<u64>,
-    /// The .MTREE (gzipped), kept to check files against.
-    pub mtree: Option<Vec<u8>>,
     pub entries: Vec<Entry>,
 }
 
@@ -45,37 +42,25 @@ pub fn archive(path: &Path) -> Result<tar::Archive<Box<dyn Read>>> {
     }
     let r: Box<dyn Read> = match magic {
         [0x28, 0xb5, 0x2f, 0xfd] => Box::new(zstd::Decoder::new(f)?),
-        [0x1f, 0x8b, _, _] => Box::new(flate2::read::GzDecoder::new(f)),
-        _ => bail!("{}: not a zstd or gzip package", path.display()),
+        _ => bail!("{}: not a zstd package", path.display()),
     };
     Ok(tar::Archive::new(r))
 }
 
-/// Which entries of a package file are its files, in either layout: a
-/// .native.tar.zst has them under files/ beside package.toml and scripts/,
-/// a .pkg.tar.zst at the top beside its dot files.
-#[derive(Default)]
-pub struct Layout {
-    native: Option<bool>,
-}
+/// Which entries of a package file are its files: the ones under files/,
+/// beside package.toml and scripts/.
+pub struct Layout;
 
 impl Layout {
     /// The path from / of the file an entry is; None for what describes the package.
-    pub fn path(&mut self, name: &str) -> Option<String> {
-        let name = name.trim_start_matches("./");
-        if *self.native.get_or_insert(name == "package.toml") {
-            name.strip_prefix("files/").filter(|r| !r.is_empty()).map(String::from)
-        } else if name.starts_with('.') && !name.contains('/') {
-            None
-        } else {
-            Some(name.to_string())
-        }
+    pub fn path(&self, name: &str) -> Option<String> {
+        name.trim_start_matches("./").strip_prefix("files/").filter(|r| !r.is_empty()).map(String::from)
     }
 
     /// A hard link's target, as a path from /.
     pub fn target(&self, to: &str) -> String {
         let to = to.trim_start_matches("./");
-        if self.native == Some(true) { to.strip_prefix("files/").unwrap_or(to).to_string() } else { to.to_string() }
+        to.strip_prefix("files/").unwrap_or(to).to_string()
     }
 }
 
@@ -133,12 +118,10 @@ fn functions(scripts: &[(String, String)]) -> Option<String> {
 
 impl PkgFile {
     pub fn read(path: &Path) -> Result<PkgFile> {
-        let mut layout = Layout::default();
+        let layout = Layout;
         let mut scripts: Vec<(String, String)> = vec![];
         let mut info = None;
-        let mut install = None;
         let mut install_mtime = None;
-        let mut mtree = None;
         let mut entries = vec![];
         for e in archive(path)?.entries()? {
             let mut e = e?;
@@ -163,31 +146,13 @@ impl PkgFile {
                     install_mtime = e.header().mtime().ok();
                     scripts.push((n["scripts/".len()..].to_string(), s));
                 }
-                ".PKGINFO" => {
-                    let mut s = String::new();
-                    e.read_to_string(&mut s)?;
-                    info = Some(parse_pkginfo(&s));
-                }
-                ".INSTALL" => {
-                    let mut s = String::new();
-                    e.read_to_string(&mut s)?;
-                    install = Some(s);
-                    install_mtime = e.header().mtime().ok();
-                }
-                ".MTREE" => {
-                    let mut b = vec![];
-                    e.read_to_end(&mut b)?;
-                    mtree = Some(b);
-                }
                 _ => {}
             }
         }
-        if install.is_none() {
-            install = functions(&scripts);
-        }
-        let Some(mut info) = info else { bail!("{}: no package.toml or .PKGINFO", path.display()) };
+        let install = functions(&scripts);
+        let Some(mut info) = info else { bail!("{}: no package.toml", path.display()) };
         info.files = entries.iter().map(|e| e.path.clone()).collect();
-        Ok(PkgFile { info, install, install_mtime, mtree, entries })
+        Ok(PkgFile { info, install, install_mtime, entries })
     }
 }
 
@@ -209,39 +174,6 @@ fn link<R: Read>(e: &tar::Entry<R>) -> Result<String> {
     Ok(e.link_name()?.context("link without a target")?.to_string_lossy().to_string())
 }
 
-/// .PKGINFO: `key = value` lines, repeated keys for lists.
-pub fn parse_pkginfo(text: &str) -> Package {
-    let mut p = Package { explicit: true, ..Default::default() };
-    for line in text.lines() {
-        let Some((k, v)) = line.split_once(" = ") else { continue };
-        let v = v.trim().to_string();
-        match k.trim() {
-            "pkgname" => p.name = v,
-            "pkgbase" => p.base = v,
-            "pkgver" => p.version = v,
-            "pkgdesc" => p.description = v,
-            "url" => p.url = v,
-            "builddate" => p.build_date = v.parse().unwrap_or(0),
-            "packager" => p.packager = v,
-            "size" => p.size = v.parse().unwrap_or(0),
-            "arch" => p.arch = v,
-            "license" => p.licenses.push(v),
-            "group" => p.groups.push(v),
-            "depend" => p.depends.push(v),
-            "optdepend" => p.optdepends.push(v),
-            "provides" => p.provides.push(v),
-            "conflict" => p.conflicts.push(v),
-            "replaces" => p.replaces.push(v),
-            "backup" => p.backup.push((v, String::new())),
-            _ => {}
-        }
-    }
-    if p.base.is_empty() {
-        p.base = p.name.clone();
-    }
-    p
-}
-
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -250,25 +182,13 @@ pub mod tests {
     /// One file in a test package: path, contents (None for a directory).
     pub type TestFile<'a> = (&'a str, Option<&'a [u8]>);
 
-    /// Build a .pkg.tar.zst in `dir`, the way makepkg lays one out.
-    pub fn make_pkg(dir: &Path, pkginfo: &str, install: Option<&str>, files: &[TestFile]) -> PathBuf {
-        let name = pkginfo.lines().find_map(|l| l.strip_prefix("pkgname = ")).unwrap();
-        let ver = pkginfo.lines().find_map(|l| l.strip_prefix("pkgver = ")).unwrap();
-        let mut own: Vec<(&str, &str)> = vec![(".PKGINFO", pkginfo)];
-        own.extend(install.map(|i| (".INSTALL", i)));
-        make(&dir.join(format!("{name}-{ver}-x86_64.pkg.tar.zst")), &own, "", files)
-    }
-
     /// Build a .native.tar.zst in `dir`, the way package-build lays one out.
-    pub fn make_native_pkg(dir: &Path, name: &str, ver: &str, more: &str, scripts: &[(&str, &str)], files: &[TestFile]) -> PathBuf {
+    pub fn make_pkg(dir: &Path, name: &str, ver: &str, more: &str, scripts: &[(&str, &str)], files: &[TestFile]) -> PathBuf {
         let toml = format!("format = 1\nname = \"{name}\"\nversion = \"{ver}\"\n{more}");
         let mut own: Vec<(&str, &str)> = vec![("package.toml", &toml)];
         own.extend(scripts);
-        make(&dir.join(format!("{name}-{ver}-x86_64.native.tar.zst")), &own, "files/", files)
-    }
-
-    fn make(path: &Path, own: &[(&str, &str)], prefix: &str, files: &[TestFile]) -> PathBuf {
-        let path = path.to_path_buf();
+        let prefix = "files/";
+        let path = dir.join(format!("{name}-{ver}-x86_64.native.tar.zst"));
         let out = std::fs::File::create(&path).unwrap();
         let mut b = tar::Builder::new(zstd::Encoder::new(out, 3).unwrap().auto_finish());
         let mut add = |p: &str, data: Option<&[u8]>| {
@@ -300,7 +220,7 @@ pub mod tests {
                 }
             }
         };
-        for (p, d) in own {
+        for (p, d) in &own {
             add(p, Some(d.as_bytes()));
         }
         for (p, d) in files {
@@ -317,27 +237,6 @@ pub mod tests {
         let dir = std::env::temp_dir().join(format!("native-pkgfile-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = make_pkg(
-            &dir,
-            "pkgname = hello\npkgver = 1.0-1\npkgdesc = says hello\ndepend = glibc\nbackup = etc/hello.conf\nsize = 42\n",
-            Some("post_install() { :; }\n"),
-            &[("etc/", None), ("etc/hello.conf", Some(b"greeting=hi\n")), ("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"#!/bin/sh\necho hi\n"))],
-        );
-        let f = PkgFile::read(&p).unwrap();
-        assert_eq!(f.info.name, "hello");
-        assert_eq!(f.info.version, "1.0-1");
-        assert_eq!(f.info.depends, ["glibc"]);
-        assert_eq!(f.info.backup[0].0, "etc/hello.conf");
-        assert!(f.install.unwrap().contains("post_install"));
-        assert_eq!(f.info.files, ["etc/", "etc/hello.conf", "usr/", "usr/bin/", "usr/bin/hello"]);
-        assert_eq!(f.entries[4].kind, Kind::File);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn reads_a_native_package() {
-        let dir = std::env::temp_dir().join(format!("native-pkgfile-n-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = make_native_pkg(
             &dir,
             "hello",
             "1.0-1",

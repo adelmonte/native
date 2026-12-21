@@ -457,7 +457,7 @@ fn same_on_disk(pkg: &Path, root: &Path, path: &str) -> bool {
     let Ok(disk) = std::fs::read(root.join(path)) else { return false };
     let Ok(mut ar) = pkgfile::archive(pkg) else { return false };
     let Ok(entries) = ar.entries() else { return false };
-    let mut layout = pkgfile::Layout::default();
+    let layout = pkgfile::Layout;
     for mut e in entries.flatten() {
         if e.path().is_ok_and(|p| layout.path(&p.to_string_lossy()).is_some_and(|f| f == path)) {
             let mut data = vec![];
@@ -643,7 +643,7 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
     let mut written: HashMap<String, PathBuf> = HashMap::new();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
     let mut archive = pkgfile::archive(file)?;
-    let mut layout = pkgfile::Layout::default();
+    let layout = pkgfile::Layout;
     for e in archive.entries()? {
         let mut e = e?;
         let Some(name) = layout.path(&e.path()?.to_string_lossy()) else { continue };
@@ -1068,8 +1068,7 @@ mod tests {
         let mut e = env("cycle");
         let v1 = make_pkg(
             &e.dir,
-            "pkgname = hello\npkgver = 1.0-1\nbackup = etc/hello.conf\nbackup = etc/other.conf\n",
-            None,
+            "hello", "1.0-1", "backup = [\"etc/hello.conf\", \"etc/other.conf\"]\n", &[],
             &[("etc/", None), ("etc/hello.conf", Some(b"greeting=hi\n")), ("etc/other.conf", Some(b"a=1\n")), ("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v1")), ("usr/share/", None), ("usr/share/hello/", None), ("usr/share/hello/old.txt", Some(b"old"))],
         );
         let plan = resolve::install(&[], &[sp(&v1)], &["hello".into()]).unwrap();
@@ -1085,8 +1084,7 @@ mod tests {
         std::fs::write(e.root.join("etc/hello.conf"), b"greeting=yo\n").unwrap();
         let v2 = make_pkg(
             &e.dir,
-            "pkgname = hello\npkgver = 2.0-1\nbackup = etc/hello.conf\nbackup = etc/other.conf\n",
-            None,
+            "hello", "2.0-1", "backup = [\"etc/hello.conf\", \"etc/other.conf\"]\n", &[],
             &[("etc/", None), ("etc/hello.conf", Some(b"greeting=hello\n")), ("etc/other.conf", Some(b"a=2\n")), ("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v2"))],
         );
         let installed = e.db.packages().unwrap();
@@ -1116,22 +1114,21 @@ mod tests {
 
     #[test]
     fn a_native_package_installs_upgrades_and_goes() {
-        use crate::pkgfile::tests::make_native_pkg;
         let mut e = env("nativefmt");
         let files: &[crate::pkgfile::tests::TestFile] = &[("etc/", None), ("etc/hello.conf", Some(b"a=1\n")), ("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v1")), ("usr/bin/hi", Some(b"=>usr/bin/hello"))];
-        let v1 = make_native_pkg(&e.dir, "hello", "1.0-1", "backup = [\"etc/hello.conf\"]\n", &[], files);
+        let v1 = make_pkg(&e.dir, "hello", "1.0-1", "backup = [\"etc/hello.conf\"]\n", &[], files);
         let plan = resolve::install(&[], &[sp(&v1)], &["hello".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         assert_eq!(std::fs::read(e.root.join("usr/bin/hi")).unwrap(), b"v1");
         assert!(!e.root.join("package.toml").exists() && !e.root.join("files").exists());
         assert!(e.db.package("hello").unwrap().unwrap().files.contains(&"usr/bin/hi".to_string()));
-        // Upgraded by a package in the older layout, and back.
-        let v2 = make_pkg(&e.dir, "pkgname = hello\npkgver = 2.0-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v2"))]);
+        // Upgraded, and again.
+        let v2 = make_pkg(&e.dir, "hello", "2.0-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v2"))]);
         let installed = e.db.packages().unwrap();
         let plan = resolve::install(&installed, &[sp(&v2)], &["hello".into()]).unwrap();
         apply(&mut e, &plan, &[&v2]);
         assert!(!e.root.join("usr/bin/hi").exists());
-        let v3 = make_native_pkg(&e.dir, "hello", "3.0-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v3"))]);
+        let v3 = make_pkg(&e.dir, "hello", "3.0-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/hello", Some(b"v3"))]);
         let installed = e.db.packages().unwrap();
         let plan = resolve::install(&installed, &[sp(&v3)], &["hello".into()]).unwrap();
         apply(&mut e, &plan, &[&v3]);
@@ -1147,7 +1144,7 @@ mod tests {
         let files = |v: &'static [u8]| -> Vec<(&'static str, Option<&'static [u8]>)> {
             vec![("etc/", None), ("etc/thing", Some(v)), ("usr/", None), ("usr/share/", None), ("usr/share/fonts/", None), ("usr/share/fonts/noto/", None), ("usr/share/fonts/noto/NotoSans-A.ttf", Some(b"a")), ("usr/share/fonts/noto/NotoMono-A.ttf", Some(b"m"))]
         };
-        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &files(b"1"));
+        let v1 = make_pkg(&e.dir, "f", "1-1", "", &[], &files(b"1"));
         // An unowned file where a skipped one would go is no conflict.
         std::fs::create_dir_all(e.root.join("usr/share/fonts/noto")).unwrap();
         std::fs::write(e.root.join("usr/share/fonts/noto/NotoSans-A.ttf"), b"mine").unwrap();
@@ -1157,7 +1154,7 @@ mod tests {
         assert!(e.root.join("usr/share/fonts/noto/NotoMono-A.ttf").exists());
         assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"1", "first install writes it");
         std::fs::write(e.root.join("etc/thing"), b"edited").unwrap();
-        let v2 = make_pkg(&e.dir, "pkgname = f\npkgver = 2-1\n", None, &files(b"2"));
+        let v2 = make_pkg(&e.dir, "f", "2-1", "", &[], &files(b"2"));
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&v2)], &[]).unwrap();
         let out = apply(&mut e, &plan, &[&v2]);
@@ -1172,7 +1169,7 @@ mod tests {
         let mut e = env("same");
         std::fs::create_dir_all(e.root.join("etc/keys")).unwrap();
         std::fs::write(e.root.join("etc/keys/k.gpg"), b"key").unwrap();
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("etc/", None), ("etc/keys/", None), ("etc/keys/k.gpg", Some(b"key"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "", &[], &[("etc/", None), ("etc/keys/", None), ("etc/keys/k.gpg", Some(b"key"))]);
         let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
         apply(&mut e, &plan, &[&a]);
         assert_eq!(e.db.owners("etc/keys/k.gpg").unwrap(), ["a"]);
@@ -1182,11 +1179,11 @@ mod tests {
     #[test]
     fn overwrite_takes_owned_and_stray_files() {
         let mut e = env("overwrite");
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
         let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
         apply(&mut e, &plan, &[&a]);
         std::fs::write(e.root.join("usr/bin/stray"), b"x").unwrap();
-        let b = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"b")), ("usr/bin/stray", Some(b"b"))]);
+        let b = make_pkg(&e.dir, "b", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"b")), ("usr/bin/stray", Some(b"b"))]);
         let plan = resolve::install(&e.db.packages().unwrap(), &[sp(&b)], &["b".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("b".to_string(), b.clone())].into();
         commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { overwrite: vec!["usr/bin/*".into()], ..Default::default() }).unwrap();
@@ -1202,7 +1199,7 @@ mod tests {
     #[test]
     fn dbonly_records_without_touching_files() {
         let mut e = env("dbonly");
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
         let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("a".to_string(), a.clone())].into();
         commit(&e.cfg, &e.root, &mut e.db, &plan, &files, &Options { db_only: true, ..Default::default() }).unwrap();
@@ -1215,11 +1212,11 @@ mod tests {
     fn a_changed_config_takes_the_new_defaults_changes() {
         let mut e = env("merge");
         let files = |conf: &'static [u8]| vec![("etc/", None), ("etc/m.conf", Some(conf))];
-        let v1 = make_pkg(&e.dir, "pkgname = m\npkgver = 1-1\nbackup = etc/m.conf\n", None, &files(b"a=1\nb=1\nc=1\nd=1\ne=1\n"));
+        let v1 = make_pkg(&e.dir, "m", "1-1", "backup = [\"etc/m.conf\"]\n", &[], &files(b"a=1\nb=1\nc=1\nd=1\ne=1\n"));
         let plan = resolve::install(&[], &[sp(&v1)], &["m".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         std::fs::write(e.root.join("etc/m.conf"), b"a=mine\nb=1\nc=1\nd=1\ne=1\n").unwrap();
-        let v2 = make_pkg(&e.dir, "pkgname = m\npkgver = 2-1\nbackup = etc/m.conf\n", None, &files(b"a=1\nb=1\nc=1\nd=1\ne=2\n"));
+        let v2 = make_pkg(&e.dir, "m", "2-1", "backup = [\"etc/m.conf\"]\n", &[], &files(b"a=1\nb=1\nc=1\nd=1\ne=2\n"));
         let plan = resolve::update(&e.db.packages().unwrap(), &[sp(&v2)], &[]).unwrap();
         let out = apply(&mut e, &plan, &[&v2]);
         if std::process::Command::new("diff3").arg("--version").output().is_err() {
@@ -1236,12 +1233,12 @@ mod tests {
     #[test]
     fn conflicts_stop_before_any_change() {
         let mut e = env("conflict");
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tool", Some(b"a"))]);
         let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
         apply(&mut e, &plan, &[&a]);
-        let b = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/b", Some(b"b")), ("usr/bin/tool", Some(b"b"))]);
+        let b = make_pkg(&e.dir, "b", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/b", Some(b"b")), ("usr/bin/tool", Some(b"b"))]);
         std::fs::write(e.root.join("usr/bin/stray"), b"x").unwrap();
-        let c = make_pkg(&e.dir, "pkgname = c\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"c"))]);
+        let c = make_pkg(&e.dir, "c", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"c"))]);
         let installed = e.db.packages().unwrap();
         for (p, msg) in [(&b, "belongs to a"), (&c, "isn't owned by any package")] {
             let plan = resolve::install(&installed, &[sp(p)], &[sp(p).pkg.name]).unwrap();
@@ -1260,7 +1257,7 @@ mod tests {
     #[test]
     fn interrupted_transaction_is_finished_by_the_next() {
         let mut e = env("crash");
-        let p = make_pkg(&e.dir, "pkgname = p\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/p", Some(b"p")), ("usr/bin/q", Some(b"q"))]);
+        let p = make_pkg(&e.dir, "p", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/p", Some(b"p")), ("usr/bin/q", Some(b"q"))]);
         // A transaction for p started, wrote one file, and the power went.
         e.db.begin_tx("install p", &["p".into()]).unwrap();
         std::fs::create_dir_all(e.root.join("usr/bin")).unwrap();
@@ -1276,7 +1273,7 @@ mod tests {
         assert_eq!((t.status.as_str(), t.changes.len()), ("done", 1));
         // A stray file with no interrupted transaction behind it is still a conflict.
         std::fs::write(e.root.join("usr/bin/stray"), b"x").unwrap();
-        let s = make_pkg(&e.dir, "pkgname = s\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"s"))]);
+        let s = make_pkg(&e.dir, "s", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/stray", Some(b"s"))]);
         let plan = resolve::install(&fresh.packages().unwrap(), &[sp(&s)], &["s".into()]).unwrap();
         let files: HashMap<String, PathBuf> = [("s".to_string(), s.clone())].into();
         assert!(commit(&e.cfg, &e.root, &mut fresh, &plan, &files, &Options { run_scripts: false, command: "install s".into(), ..Default::default() }).is_err());
@@ -1287,11 +1284,11 @@ mod tests {
     fn file_moves_to_a_new_package_installed_first() {
         // The scx case: tools moves out of scheds into a package that's new.
         let mut e = env("move-new");
-        let a1 = make_pkg(&e.dir, "pkgname = scheds\npkgver = 1-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"1")), ("usr/bin/sched", Some(b"1"))]);
+        let a1 = make_pkg(&e.dir, "scheds", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"1")), ("usr/bin/sched", Some(b"1"))]);
         let plan = resolve::install(&[], &[sp(&a1)], &["scheds".into()]).unwrap();
         apply(&mut e, &plan, &[&a1]);
-        let a2 = make_pkg(&e.dir, "pkgname = scheds\npkgver = 2-1\ndepend = tools\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/sched", Some(b"2"))]);
-        let b = make_pkg(&e.dir, "pkgname = tools\npkgver = 2-1\n", None, &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"2"))]);
+        let a2 = make_pkg(&e.dir, "scheds", "2-1", "depends = [\"tools\"]\n", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/sched", Some(b"2"))]);
+        let b = make_pkg(&e.dir, "tools", "2-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/tui", Some(b"2"))]);
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&a2), sp(&b)], &[]).unwrap();
         assert_eq!(plan.install.iter().map(|i| i.sp.pkg.name.as_str()).collect::<Vec<_>>(), ["tools", "scheds"], "tools goes first");
@@ -1304,18 +1301,18 @@ mod tests {
     #[test]
     fn a_path_changes_between_file_and_directory() {
         let mut e = env("retype");
-        let v1 = make_pkg(&e.dir, "pkgname = t\npkgver = 1-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file")), ("usr/lib/data/", None), ("usr/lib/data/a", Some(b"a"))]);
+        let v1 = make_pkg(&e.dir, "t", "1-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file")), ("usr/lib/data/", None), ("usr/lib/data/a", Some(b"a"))]);
         let plan = resolve::install(&[], &[sp(&v1)], &["t".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         // plugin becomes a directory, data becomes a file.
-        let v2 = make_pkg(&e.dir, "pkgname = t\npkgver = 2-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin/", None), ("usr/lib/plugin/x.so", Some(b"x")), ("usr/lib/data", Some(b"now a file"))]);
+        let v2 = make_pkg(&e.dir, "t", "2-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin/", None), ("usr/lib/plugin/x.so", Some(b"x")), ("usr/lib/data", Some(b"now a file"))]);
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&v2)], &[]).unwrap();
         apply(&mut e, &plan, &[&v2]);
         assert_eq!(std::fs::read(e.root.join("usr/lib/plugin/x.so")).unwrap(), b"x");
         assert_eq!(std::fs::read(e.root.join("usr/lib/data")).unwrap(), b"now a file");
         // A directory with something of yours in it isn't swept away.
-        let v3 = make_pkg(&e.dir, "pkgname = t\npkgver = 3-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file again")), ("usr/lib/data", Some(b"f"))]);
+        let v3 = make_pkg(&e.dir, "t", "3-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/plugin", Some(b"file again")), ("usr/lib/data", Some(b"f"))]);
         std::fs::write(e.root.join("usr/lib/plugin/mine"), b"mine").unwrap();
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&v3)], &[]).unwrap();
@@ -1329,13 +1326,13 @@ mod tests {
     #[test]
     fn files_move_between_upgraded_packages() {
         let mut e = env("move");
-        let a1 = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/x.so", Some(b"1"))]);
-        let b1 = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/b.so", Some(b"1"))]);
+        let a1 = make_pkg(&e.dir, "a", "1-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/x.so", Some(b"1"))]);
+        let b1 = make_pkg(&e.dir, "b", "1-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/b.so", Some(b"1"))]);
         let plan = resolve::install(&[], &[sp(&a1), sp(&b1)], &["a".into(), "b".into()]).unwrap();
         apply(&mut e, &plan, &[&a1, &b1]);
         // x.so moves from a to b.
-        let a2 = make_pkg(&e.dir, "pkgname = a\npkgver = 2-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/a.so", Some(b"2"))]);
-        let b2 = make_pkg(&e.dir, "pkgname = b\npkgver = 2-1\n", None, &[("usr/", None), ("usr/lib/", None), ("usr/lib/b.so", Some(b"2")), ("usr/lib/x.so", Some(b"2"))]);
+        let a2 = make_pkg(&e.dir, "a", "2-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/a.so", Some(b"2"))]);
+        let b2 = make_pkg(&e.dir, "b", "2-1", "", &[], &[("usr/", None), ("usr/lib/", None), ("usr/lib/b.so", Some(b"2")), ("usr/lib/x.so", Some(b"2"))]);
         let installed = e.db.packages().unwrap();
         let plan = resolve::update(&installed, &[sp(&a2), sp(&b2)], &[]).unwrap();
         apply(&mut e, &plan, &[&a2, &b2]);
@@ -1353,7 +1350,7 @@ mod tests {
     fn skipped_paths_are_not_owned() {
         let mut e = env("skipown");
         e.cfg.skip = vec!["usr/share/x/*".into()];
-        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &[("usr/", None), ("usr/share/", None), ("usr/share/x/", None), ("usr/share/x/a", Some(b"a")), ("usr/bin/l", Some(b"=>usr/share/x/a"))]);
+        let v1 = make_pkg(&e.dir, "f", "1-1", "", &[], &[("usr/", None), ("usr/share/", None), ("usr/share/x/", None), ("usr/share/x/a", Some(b"a")), ("usr/bin/l", Some(b"=>usr/share/x/a"))]);
         std::fs::create_dir_all(e.root.join("usr/share/x")).unwrap();
         std::fs::write(e.root.join("usr/share/x/a"), b"mine").unwrap();
         let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
@@ -1370,7 +1367,7 @@ mod tests {
     fn keep_files_are_saved_on_removal() {
         let mut e = env("keeprm");
         e.cfg.keep = vec!["etc/thing".into(), "etc/other".into()];
-        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\n", None, &[("etc/", None), ("etc/thing", Some(b"1")), ("etc/other", Some(b"1"))]);
+        let v1 = make_pkg(&e.dir, "f", "1-1", "", &[], &[("etc/", None), ("etc/thing", Some(b"1")), ("etc/other", Some(b"1"))]);
         let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"1");
@@ -1389,7 +1386,7 @@ mod tests {
     fn check_finds_what_changed() {
         use crate::check::{Problem, check};
         let mut e = env("check");
-        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\nbackup = etc/f.conf\n", None, &[("etc/", None), ("etc/f.conf", Some(b"default")), ("usr/", None), ("usr/bin/", None), ("usr/bin/f", Some(b"bin")), ("usr/bin/g", Some(b"g"))]);
+        let v1 = make_pkg(&e.dir, "f", "1-1", "backup = [\"etc/f.conf\"]\n", &[], &[("etc/", None), ("etc/f.conf", Some(b"default")), ("usr/", None), ("usr/bin/", None), ("usr/bin/f", Some(b"bin")), ("usr/bin/g", Some(b"g"))]);
         let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         let p = e.db.package("f").unwrap().unwrap();
@@ -1408,7 +1405,7 @@ mod tests {
     #[test]
     fn purge_removes_changed_configs_too() {
         let mut e = env("purge");
-        let v1 = make_pkg(&e.dir, "pkgname = f\npkgver = 1-1\nbackup = etc/f.conf\n", None, &[("etc/", None), ("etc/f.conf", Some(b"default"))]);
+        let v1 = make_pkg(&e.dir, "f", "1-1", "backup = [\"etc/f.conf\"]\n", &[], &[("etc/", None), ("etc/f.conf", Some(b"default"))]);
         let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         std::fs::write(e.root.join("etc/f.conf"), b"edited").unwrap();
@@ -1427,11 +1424,11 @@ mod tests {
     #[test]
     fn a_replacing_package_keeps_your_config() {
         let mut e = env("replcfg");
-        let a = make_pkg(&e.dir, "pkgname = foo\npkgver = 1-1\nbackup = etc/foo.conf\nbackup = etc/plain.conf\n", None, &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"old\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"1"))]);
+        let a = make_pkg(&e.dir, "foo", "1-1", "backup = [\"etc/foo.conf\", \"etc/plain.conf\"]\n", &[], &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"old\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"1"))]);
         let plan = resolve::install(&[], &[sp(&a)], &["foo".into()]).unwrap();
         apply(&mut e, &plan, &[&a]);
         std::fs::write(e.root.join("etc/foo.conf"), b"mine\n").unwrap();
-        let g = make_pkg(&e.dir, "pkgname = foo-git\npkgver = 2-1\nbackup = etc/foo.conf\nbackup = etc/plain.conf\nprovides = foo\nconflict = foo\n", None, &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"new\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"2"))]);
+        let g = make_pkg(&e.dir, "foo-git", "2-1", "backup = [\"etc/foo.conf\", \"etc/plain.conf\"]\nprovides = [\"foo\"]\nconflicts = [\"foo\"]\n", &[], &[("etc/", None), ("etc/foo.conf", Some(b"default\n")), ("etc/plain.conf", Some(b"new\n")), ("usr/", None), ("usr/lib/", None), ("usr/lib/libfoo.so", Some(b"2"))]);
         let plan = resolve::install(&e.db.packages().unwrap(), &[sp(&g)], &["foo-git".into()]).unwrap();
         assert_eq!(plan.remove.len(), 1);
         let out = apply(&mut e, &plan, &[&g]);
@@ -1447,8 +1444,8 @@ mod tests {
     #[test]
     fn a_file_on_another_new_packages_directory_is_a_conflict() {
         let mut e = env("newfd");
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\n", None, &[("usr/", None), ("usr/x/", None), ("usr/x/lib.so", Some(b"a"))]);
-        let b = make_pkg(&e.dir, "pkgname = b\npkgver = 1-1\n", None, &[("usr/", None), ("usr/x", Some(b"b"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "", &[], &[("usr/", None), ("usr/x/", None), ("usr/x/lib.so", Some(b"a"))]);
+        let b = make_pkg(&e.dir, "b", "1-1", "", &[], &[("usr/", None), ("usr/x", Some(b"b"))]);
         let plan = resolve::install(&[], &[sp(&a), sp(&b)], &["a".into(), "b".into()]).unwrap();
         let err = try_apply(&mut e, &plan, &[&a, &b]).unwrap_err().to_string();
         assert!(err.contains("where a has a directory"), "{err}");
@@ -1459,7 +1456,7 @@ mod tests {
     #[test]
     fn hard_links_to_config_files_go_to_the_defaults() {
         let mut e = env("hlcfg");
-        let a = make_pkg(&e.dir, "pkgname = a\npkgver = 1-1\nbackup = etc/a.conf\n", None, &[("etc/", None), ("etc/a.conf", Some(b"d\n")), ("usr/", None), ("usr/share/", None), ("usr/share/a.conf", Some(b"=>etc/a.conf"))]);
+        let a = make_pkg(&e.dir, "a", "1-1", "backup = [\"etc/a.conf\"]\n", &[], &[("etc/", None), ("etc/a.conf", Some(b"d\n")), ("usr/", None), ("usr/share/", None), ("usr/share/a.conf", Some(b"=>etc/a.conf"))]);
         std::fs::create_dir_all(e.root.join("etc")).unwrap();
         std::fs::write(e.root.join("etc/a.conf"), b"mine\n").unwrap();
         let plan = resolve::install(&[], &[sp(&a)], &["a".into()]).unwrap();
@@ -1488,13 +1485,13 @@ mod tests {
     fn a_skipped_config_the_old_record_owns_stays_yours() {
         let mut e = env("skipcfg");
         let files = |v: &'static [u8]| -> Vec<(&'static str, Option<&'static [u8]>)> { vec![("etc/", None), ("etc/u.toml", Some(v)), ("usr/", None), ("usr/bin/", None), ("usr/bin/u", Some(v))] };
-        let v1 = make_pkg(&e.dir, "pkgname = u\npkgver = 1-1\nbackup = etc/u.toml\n", None, &files(b"1"));
+        let v1 = make_pkg(&e.dir, "u", "1-1", "backup = [\"etc/u.toml\"]\n", &[], &files(b"1"));
         let plan = resolve::install(&[], &[sp(&v1)], &["u".into()]).unwrap();
         apply(&mut e, &plan, &[&v1]);
         // The record lists the file, yours is on disk.
         std::fs::write(e.root.join("etc/u.toml"), b"mine").unwrap();
         e.cfg.skip = vec!["etc/u.toml".into()];
-        let v2 = make_pkg(&e.dir, "pkgname = u\npkgver = 2-1\nbackup = etc/u.toml\n", None, &files(b"2"));
+        let v2 = make_pkg(&e.dir, "u", "2-1", "backup = [\"etc/u.toml\"]\n", &[], &files(b"2"));
         let plan = resolve::update(&e.db.packages().unwrap(), &[sp(&v2)], &[]).unwrap();
         let out = apply(&mut e, &plan, &[&v2]);
         assert_eq!(std::fs::read(e.root.join("etc/u.toml")).unwrap(), b"mine");

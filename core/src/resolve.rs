@@ -547,7 +547,7 @@ mod tests {
         }
     }
     fn sp(p: Package) -> SyncPkg {
-        SyncPkg { repo: "forge".into(), filename: format!("{}-{}.pkg.tar.zst", p.name, p.version), csize: 0, sha256: String::new(), pkg: p }
+        SyncPkg { repo: "forge".into(), filename: format!("{}-{}.native.tar.zst", p.name, p.version), csize: 0, sha256: String::new(), pkg: p }
     }
     fn prot() -> Vec<String> {
         crate::config::Config::default().protect

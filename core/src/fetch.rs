@@ -100,13 +100,6 @@ fn download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether a download failed because the server has no such file.
-fn is_missing(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| {
-        c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) || matches!(c.downcast_ref::<ureq::Error>(), Some(ureq::Error::Status(404, _)))
-    })
-}
-
 /// Check a detached signature with gpgv against the configured keyring.
 pub fn verify_sig(cfg: &Config, root: &Path, file: &Path, sig: &Path) -> Result<()> {
     if !cfg.verify {
@@ -174,7 +167,7 @@ pub fn refresh_preview(cfg: &Config, root: &Path, each: &mut dyn FnMut(&RepoStat
     let dir = preview_dir(cfg, root);
     std::fs::create_dir_all(&dir)?;
     for name in cfg.repos.iter().map(|r| &r.name) {
-        for f in [format!("{name}.db"), format!("{name}.db.sig")] {
+        for f in [format!("{name}.index.toml"), format!("{name}.index.toml.sig")] {
             let (from, to) = (main.join(&f), dir.join(&f));
             if mtime(&from) > mtime(&to) {
                 let tmp = dir.join(format!("{f}.part"));
@@ -210,7 +203,7 @@ fn newest_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<(Dbs<'a>, bool)> {
     let mut dbs = vec![];
     let mut newer = false;
     for name in cfg.repos.iter().map(|r| &r.name) {
-        let f = format!("{name}.db");
+        let f = format!("{name}.index.toml");
         let (a, b) = (main.join(&f), preview.join(&f));
         let use_preview = mtime(&b) > mtime(&a);
         newer |= use_preview;
@@ -227,7 +220,7 @@ fn cached_dbs<'a>(cfg: &'a Config, root: &Path) -> Result<Dbs<'a>> {
     let dir = in_root(root, &cfg.repo_dir);
     let mut dbs = vec![];
     for r in &cfg.repos {
-        let db = dir.join(format!("{}.db", r.name));
+        let db = dir.join(format!("{}.index.toml", r.name));
         if !db.exists() {
             bail!("no {} database yet; run `native update` first", r.name);
         }
@@ -295,24 +288,12 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     let mut all = vec![];
     let mut report = vec![];
     for r in &cfg.repos {
-        let db = dir.join(format!("{}.db", r.name));
-        // A repo's list is its index.toml; one without it has the older database.
-        let index = format!("{}/index.toml", r.server);
-        let tried = if syncdb::is_index(&db) { download_if_newer(&index, &db) } else { download(&index, &db).map(|_| true) };
-        let (updated, list) = match tried {
-            Ok(updated) => (updated, index),
-            Err(e) if is_missing(&e) => {
-                let list = format!("{}/{}.db", r.server, r.name);
-                let changed = syncdb::is_index(&db);
-                if changed {
-                    download(&list, &db)?;
-                }
-                (download_if_newer(&list, &db)? || changed, list)
-            }
-            Err(e) => return Err(e),
-        };
+        let db = dir.join(format!("{}.index.toml", r.name));
+        // A repo's list is its index.toml.
+        let list = format!("{}/index.toml", r.server);
+        let updated = download_if_newer(&list, &db)?;
         if cfg.verify {
-            let sig = dir.join(format!("{}.db.sig", r.name));
+            let sig = dir.join(format!("{}.index.toml.sig", r.name));
             if updated || !sig.exists() {
                 download(&format!("{list}.sig"), &sig)?;
             }
@@ -528,9 +509,9 @@ pub struct Cached {
     pub path: PathBuf,
 }
 
-/// Split "name-ver-rel-arch.pkg.tar.zst" into name and "ver-rel".
+/// Split "name-ver-rel-arch.native.tar.zst" into name and "ver-rel".
 pub fn parse_filename(file: &str) -> Option<(String, String)> {
-    let stem = [".native.tar.zst", ".pkg.tar.zst", ".pkg.tar.xz", ".pkg.tar.gz"].iter().find_map(|ext| file.strip_suffix(ext))?;
+    let stem = file.strip_suffix(".native.tar.zst")?;
     let mut parts = stem.rsplitn(4, '-');
     let _arch = parts.next()?;
     let rel = parts.next()?;
@@ -560,11 +541,11 @@ mod tests {
 
     #[test]
     fn filenames() {
-        assert_eq!(parse_filename("libgit2-1:1.9.7-3-x86_64.pkg.tar.zst"), Some(("libgit2".into(), "1:1.9.7-3".into())));
-        assert_eq!(parse_filename("sdrpp-brown-git-v1.17.r689.c4535db9-1-x86_64.pkg.tar.zst"), Some(("sdrpp-brown-git".into(), "v1.17.r689.c4535db9-1".into())));
-        assert_eq!(parse_filename("x.pkg.tar.zst.sig"), None);
+        assert_eq!(parse_filename("libgit2-1:1.9.7-3-x86_64.native.tar.zst"), Some(("libgit2".into(), "1:1.9.7-3".into())));
+        assert_eq!(parse_filename("sdrpp-brown-git-v1.17.r689.c4535db9-1-x86_64.native.tar.zst"), Some(("sdrpp-brown-git".into(), "v1.17.r689.c4535db9-1".into())));
+        assert_eq!(parse_filename("x.native.tar.zst.sig"), None);
         assert_eq!(parse_filename("mesa-1:26.3.1-3-x86_64.native.tar.zst"), Some(("mesa".into(), "1:26.3.1-3".into())));
-        assert_eq!(percent_decode("luajit-2.1.1%2Bea9eb7e-1-x86_64.pkg.tar.zst"), "luajit-2.1.1+ea9eb7e-1-x86_64.pkg.tar.zst");
-        assert_eq!(percent_decode("mesa-1%3A26.3.1-3-x86_64.pkg.tar.zst"), "mesa-1:26.3.1-3-x86_64.pkg.tar.zst");
+        assert_eq!(percent_decode("luajit-2.1.1%2Bea9eb7e-1-x86_64.native.tar.zst"), "luajit-2.1.1+ea9eb7e-1-x86_64.native.tar.zst");
+        assert_eq!(percent_decode("mesa-1%3A26.3.1-3-x86_64.native.tar.zst"), "mesa-1:26.3.1-3-x86_64.native.tar.zst");
     }
 }
