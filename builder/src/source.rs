@@ -92,6 +92,12 @@ impl Place<'_> {
 
 /// The build file's sources for `arch`, with each one's checksums by kind.
 pub fn sources(b: &BuildFile, arch: &str) -> Result<Vec<(Source, Vec<(&'static str, String)>)>> {
+    listed(b, arch, true)
+}
+
+/// `sources`; with `strict` off, checksums that don't match the sources in
+/// number are left out (they are about to be written anew).
+fn listed(b: &BuildFile, arch: &str, strict: bool) -> Result<Vec<(Source, Vec<(&'static str, String)>)>> {
     let mut out = vec![];
     for suffix in [String::new(), format!("_{arch}")] {
         let entries: Vec<&str> = b.fields.iter().filter(|(k, _)| *k == format!("source{suffix}")).map(|(_, v)| v.as_str()).collect();
@@ -99,6 +105,9 @@ pub fn sources(b: &BuildFile, arch: &str) -> Result<Vec<(Source, Vec<(&'static s
         for kind in SUMS {
             let values: Vec<&str> = b.fields.iter().filter(|(k, _)| *k == format!("{kind}sums{suffix}")).map(|(_, v)| v.as_str()).collect();
             if values.is_empty() {
+                continue;
+            }
+            if values.len() != entries.len() && !strict {
                 continue;
             }
             if values.len() != entries.len() {
@@ -119,7 +128,7 @@ pub fn sources(b: &BuildFile, arch: &str) -> Result<Vec<(Source, Vec<(&'static s
 /// that are already there.
 pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<()> {
     std::fs::create_dir_all(place.cache)?;
-    for (s, _) in sources(b, arch)? {
+    for (s, _) in listed(b, arch, !update)? {
         let path = place.path(&s);
         match s.kind {
             Kind::Local => {
