@@ -29,14 +29,9 @@ impl BuildFile {
 
 /// Read `file`. Its top level runs as bash, so it runs where it can change
 /// nothing: the system read-only, no network, an empty /tmp.
-/// The build file a path names: the file itself, or a directory's
-/// package.build (PKGBUILD, where a directory still has the older name).
+/// The build file a path names: the file itself, or a directory's package.build.
 pub fn named(path: PathBuf) -> PathBuf {
-    if !path.is_dir() {
-        return path;
-    }
-    let file = path.join("package.build");
-    if !file.exists() && path.join("PKGBUILD").exists() { path.join("PKGBUILD") } else { file }
+    if path.is_dir() { path.join("package.build") } else { path }
 }
 
 pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {

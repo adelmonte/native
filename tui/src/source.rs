@@ -92,7 +92,7 @@ pub struct Source {
 
 fn kind_of(name: &str) -> Kind {
     let lower = name.to_lowercase();
-    if name == "package.build" || name == "PKGBUILD" || lower.ends_with(".install") || lower.ends_with(".sh") {
+    if name == "package.build" || lower.ends_with(".install") || lower.ends_with(".sh") {
         Kind::Shell
     } else if lower.ends_with(".patch") || lower.ends_with(".diff") {
         Kind::Diff
@@ -114,7 +114,7 @@ fn entry_for(name: &str, kind: Kind, body: Body) -> (u8, Entry) {
     let lower = name.to_lowercase();
     let e = |group, label: &str, about: Option<String>| Entry { label: label.to_string(), group, kind, body, about };
     match name {
-        "package.build" | "PKGBUILD" => (0, e(Group::Pkgbuild, name, None)),
+        "package.build" => (0, e(Group::Pkgbuild, name, None)),
         "SETTINGS" => (0, e(Group::Forge, "build settings", Some("SETTINGS: how buildbot builds and updates the package".into()))),
         ".nvchecker.toml" => (2, e(Group::Forge, "release check", Some(".nvchecker.toml: where buildbot looks for new releases".into()))),
         _ if bookkeeping(name) => (0, e(Group::Origin, name, None)),
