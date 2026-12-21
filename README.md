@@ -165,6 +165,8 @@ ltoflags = "-flto=auto"
 makeflags = "-j16"
 options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
 compress_level = 19    # zstd, 1 to 22: higher packs smaller and slower; unpacking stays fast
+debug_packages = false # true: a package built with options=(debug) also gives <name>-debug (its symbols, under usr/lib/debug)
+checks = true          # warn about files in odd places, small files naming the build directory, a missing license
 compress_threads = 0   # 0: every CPU
 
 [build.env]            # more variables for the build steps

@@ -30,6 +30,12 @@ pub struct Settings {
     /// to make, and as fast to unpack. And on how many threads (0: all).
     pub compress_level: u32,
     pub compress_threads: u32,
+    /// A package built with the debug option also gives <name>-debug: the
+    /// symbols strip takes out, under usr/lib/debug.
+    pub debug_packages: bool,
+    /// Warn about what looks wrong in a package: files in odd places or
+    /// naming the build directory, a missing license.
+    pub checks: bool,
     /// More variables for the build steps (`[build.env]`).
     pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
@@ -58,6 +64,8 @@ impl Default for Settings {
             purge: ["usr/info/dir", "usr/share/info/dir", ".packlist", "*.pod"].map(String::from).to_vec(),
             compress_level: 19,
             compress_threads: 0,
+            debug_packages: false,
+            checks: true,
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
         }
@@ -100,6 +108,11 @@ impl Settings {
             }
         }
         s.compress_level = s.compress_level.max(1);
+        for (slot, key) in [(&mut s.debug_packages, "debug_packages"), (&mut s.checks, "checks")] {
+            if let Some(v) = build.get(key).and_then(|v| v.as_bool()) {
+                *slot = v;
+            }
+        }
         if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
             s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
         }

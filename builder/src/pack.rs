@@ -35,6 +35,14 @@ impl Meta {
     }
 
     /// `any` when the package says so, else the architecture built for.
+    /// The package of debug symbols beside this one: its version and
+    /// licence, nothing it depends on.
+    pub fn debug(&self, name: &str) -> Meta {
+        let mut out: Vec<(String, String)> = self.0.iter().filter(|(k, _)| ["pkgver", "pkgrel", "epoch", "arch", "url", "license"].contains(&k.as_str())).cloned().collect();
+        out.push(("pkgdesc".into(), format!("Debug symbols for {name}")));
+        Meta(out)
+    }
+
     pub fn arch<'a>(&self, built_for: &'a str) -> &'a str {
         if self.all("arch").first() == Some(&"any") { "any" } else { built_for }
     }
@@ -65,7 +73,9 @@ fn name_of(p: &Path) -> String {
 }
 
 /// Remove and change what the options say, in `dir` (a package's files).
-pub fn tidy(dir: &Path, s: &Settings, own: &[&str]) -> Result<()> {
+/// With `debug`, what strip takes out of programs and libraries is kept
+/// there, under usr/lib/debug.
+pub fn tidy(dir: &Path, s: &Settings, own: &[&str], debug: Option<&Path>) -> Result<()> {
     let on = |name: &str| s.on(own, name);
     if !on("docs") {
         for d in &s.doc_dirs {
@@ -86,7 +96,7 @@ pub fn tidy(dir: &Path, s: &Settings, own: &[&str]) -> Result<()> {
         }
     }
     if on("strip") {
-        strip(dir, s)?;
+        strip(dir, s, debug)?;
     }
     if on("zipman") {
         zipman(dir, s)?;
@@ -169,9 +179,11 @@ fn set_capabilities(f: &Path, caps: &[u8]) {
 
 /// strip into a copy, then the copy's bytes into the file itself: its
 /// owner, mode and hard links stay as they are.
-fn strip_one(f: &Path, args: &[&str]) {
+fn strip_one(f: &Path, args: &[&str], symbols: Option<&Path>) {
     let tmp = f.with_file_name(format!(".{}.strip", name_of(f)));
     if Command::new("strip").args(args).arg(f).arg("-o").arg(&tmp).stderr(Stdio::null()).status().is_ok_and(|x| x.success())
+        // The stripped file names its symbols file, so a debugger finds it.
+        && symbols.is_none_or(|d| Command::new("objcopy").arg(format!("--add-gnu-debuglink={}", d.display())).arg(&tmp).stderr(Stdio::null()).status().is_ok_and(|x| x.success()))
         && let Ok(bytes) = std::fs::read(&tmp)
     {
         // Writing to a file takes its setuid and setgid bits and its
@@ -189,7 +201,19 @@ fn strip_one(f: &Path, args: &[&str]) {
     let _ = std::fs::remove_file(&tmp);
 }
 
-fn strip(dir: &Path, s: &Settings) -> Result<()> {
+/// A program's or library's debug symbols as a file of their own under
+/// `debug`: usr/lib/debug/<its path>.debug.
+fn keep_symbols(dir: &Path, f: &Path, debug: &Path) -> Option<PathBuf> {
+    let out = debug.join("usr/lib/debug").join(format!("{}.debug", f.strip_prefix(dir).ok()?.display()));
+    std::fs::create_dir_all(out.parent()?).ok()?;
+    let ok = Command::new("objcopy").arg("--only-keep-debug").arg(f).arg(&out).stderr(Stdio::null()).status().is_ok_and(|x| x.success());
+    if ok {
+        let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o644));
+    }
+    ok.then_some(out)
+}
+
+fn strip(dir: &Path, s: &Settings, debug: Option<&Path>) -> Result<()> {
     let mut seen = HashSet::new();
     let todo: Vec<PathBuf> = files(dir)?
         .into_iter()
@@ -203,9 +227,10 @@ fn strip(dir: &Path, s: &Settings) -> Result<()> {
                 loop {
                     let Some(f) = todo.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
                     if let Some((flags, object)) = strip_flags(f, s) {
-                        strip_one(f, &flags.split_whitespace().collect::<Vec<_>>());
+                        let symbols = debug.filter(|_| !object).and_then(|d| keep_symbols(dir, f, d));
+                        strip_one(f, &flags.split_whitespace().collect::<Vec<_>>(), symbols.as_deref());
                         if object {
-                            strip_one(f, &["-R", ".gnu.lto_*", "-R", ".gnu.debuglto_*", "-N", "__gnu_lto_v1"]);
+                            strip_one(f, &["-R", ".gnu.lto_*", "-R", ".gnu.debuglto_*", "-N", "__gnu_lto_v1"], None);
                         }
                     }
                 }
@@ -350,7 +375,49 @@ impl Pack<'_> {
                 size += m.len();
             }
         }
+        if self.settings.checks {
+            for w in self.doubts(&all) {
+                eprintln!("    warning: {w}");
+            }
+        }
         self.pack_native(size, &all)
+    }
+
+    /// What looks wrong in the package's files. Nothing here stops the build.
+    fn doubts(&self, all: &[PathBuf]) -> Vec<String> {
+        let mut out = vec![];
+        if self.meta.all("license").is_empty() {
+            out.push("no license is named".to_string());
+        }
+        let rel = |f: &Path| f.strip_prefix(self.dir).unwrap_or(f).to_string_lossy().to_string();
+        for b in self.meta.all("backup") {
+            if self.dir.join(b).symlink_metadata().is_err() {
+                out.push(format!("backup names {b}, which the package doesn't hold"));
+            }
+        }
+        // Where this system keeps nothing a package should bring.
+        const ODD: [&str; 14] = ["bin", "sbin", "lib", "lib64", "usr/sbin", "usr/lib64", "usr/local", "home", "root", "tmp", "run", "mnt", "media", "var/run"];
+        for odd in ODD {
+            if let Some(f) = all.iter().find(|f| f.strip_prefix(self.dir).is_ok_and(|r| r.starts_with(odd)) && !f.symlink_metadata().is_ok_and(|m| m.is_dir())) {
+                out.push(format!("files under /{odd} (such as /{})", rel(f)));
+            }
+        }
+        // A script or config file that names the build's own directories
+        // only works there. Programs carry such paths in their messages
+        // and aren't looked at.
+        if let Some(work) = self.dir.parent().and_then(|p| p.parent()) {
+            let marks = [work.join("src"), work.join("pkg")].map(|p| p.to_string_lossy().into_owned().into_bytes());
+            let named: Vec<String> = all
+                .iter()
+                .filter(|f| f.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() < 1 << 20))
+                .filter(|f| std::fs::read(f).is_ok_and(|bytes| !bytes.starts_with(b"\x7fELF") && marks.iter().any(|m| bytes.windows(m.len()).any(|w| w == m.as_slice()))))
+                .map(|f| format!("/{}", rel(f)))
+                .collect();
+            if let Some(first) = named.first() {
+                out.push(format!("{} file(s) name the build directory (such as {first})", named.len()));
+            }
+        }
+        out
     }
 
     /// The package as a .native.tar.zst: package.toml (what it is, how it
@@ -627,14 +694,14 @@ mod tests {
         }
         std::os::unix::fs::symlink("x.1", dir.join("usr/share/man/man1/y.1")).unwrap();
         let s = Settings::default();
-        tidy(&dir, &s, &["!emptydirs", "!strip"]).unwrap();
+        tidy(&dir, &s, &["!emptydirs", "!strip"], None).unwrap();
         let has = |f: &str| dir.join(f).symlink_metadata().is_ok();
         assert!(!has("usr/lib/libx.la") && !has("usr/lib/libx.a") && has("usr/lib/liby.a"), "a static library goes only beside its shared one");
         assert!(!has("usr/share/info/dir") && !has("usr/share/info") && !has("usr/empty"));
         assert!(has("usr/share/man/man1/x.1.gz") && !has("usr/share/man/man1/x.1"));
         assert_eq!(std::fs::read_link(dir.join("usr/share/man/man1/y.1.gz")).unwrap().to_string_lossy(), "x.1.gz");
         assert!(has("usr/share/doc/x/README"));
-        tidy(&dir, &s, &["!docs", "!strip"]).unwrap();
+        tidy(&dir, &s, &["!docs", "!strip"], None).unwrap();
         assert!(!has("usr/share/doc"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

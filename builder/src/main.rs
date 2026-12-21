@@ -261,9 +261,21 @@ fn run() -> Result<()> {
             let settings = settings::Settings::load(&config)?;
             let meta = pack::Meta::read(&work.join("meta").join(&name))?;
             let dir = work.join("pkg").join(&name);
-            pack::tidy(&dir, &settings, &meta.all("options"))?;
+            let own = meta.all("options");
+            // With debug_packages, a package built with the debug option
+            // gets a second one holding what strip took out.
+            let symbols = (settings.debug_packages && settings.on(&own, "debug")).then(|| work.join("pkg").join(format!("{name}-debug")));
+            if let Some(d) = &symbols {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            pack::tidy(&dir, &settings, &own, symbols.as_deref())?;
             let p = pack::Pack { name: &name, base: &base, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, out: &out, settings: &settings, epoch };
             println!("{}", p.pack()?.display());
+            if let Some(d) = symbols.filter(|d| d.is_dir()) {
+                let (name, meta) = (format!("{name}-debug"), meta.debug(&name));
+                let p = pack::Pack { name: &name, base: &base, meta: &meta, arch: &arch, dir: &d, start: path.parent().unwrap(), build_file: &path, out: &out, settings: &settings, epoch };
+                println!("{}", p.pack()?.display());
+            }
             Ok(())
         }
     }
