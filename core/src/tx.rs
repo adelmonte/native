@@ -58,7 +58,7 @@ thread_local! {
 /// already held does nothing.
 pub struct Lock {
     root: Option<PathBuf>,
-    _file: Option<std::fs::File>,
+    file: Option<std::fs::File>,
 }
 
 impl Lock {
@@ -68,7 +68,7 @@ impl Lock {
 
     pub fn take_root(root: &Path) -> Result<Lock> {
         if HELD.with(|h| h.borrow().iter().any(|r| r == root)) {
-            return Ok(Lock { root: None, _file: None });
+            return Ok(Lock { root: None, file: None });
         }
         use std::io::{Seek, Write};
         use std::os::fd::AsRawFd;
@@ -85,12 +85,19 @@ impl Lock {
         f.rewind()?;
         writeln!(f, "{}", std::process::id())?;
         HELD.with(|h| h.borrow_mut().push(root.to_path_buf()));
-        Ok(Lock { root: Some(root.to_path_buf()), _file: Some(f) })
+        Ok(Lock { root: Some(root.to_path_buf()), file: Some(f) })
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        if let Some(f) = &self.file {
+            use std::os::fd::AsRawFd;
+            // Closing alone leaves it held while a child another thread is
+            // starting still has its copy.
+            // SAFETY: flock on an open descriptor.
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+        }
         if let Some(r) = &self.root {
             HELD.with(|h| h.borrow_mut().retain(|x| x != r));
         }
