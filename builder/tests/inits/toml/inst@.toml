@@ -1,0 +1,2 @@
+run = "/run/t/probe inst-{arg} 'x {arg} y'"
+log = "none"

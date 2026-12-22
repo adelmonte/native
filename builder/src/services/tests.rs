@@ -218,6 +218,16 @@ fn every_setting_is_kept_or_named() {
 }
 
 #[test]
+fn a_default_that_is_lost_is_named_too() {
+    let daemon = service("t", "run = \"x\"\n");
+    for (init, path, want) in [("dinit", "usr/lib/dinit.d/t", "# log = "), ("openrc", "etc/init.d/t", "# restart = "), ("runit", "etc/sv/t/run", "# restart-limit = 5 ("), ("s6", "usr/share/s6-rc/sources/t/run", "# restart-delay-max = 30 (")] {
+        assert!(text(&make(init, &daemon, &BTreeSet::new()).unwrap(), path).contains(want), "{init}");
+    }
+    let once = service("t", "type = \"oneshot\"\nrun = \"x\"\n");
+    assert!(!text(&make("openrc", &once, &BTreeSet::new()).unwrap(), "etc/init.d/t").contains("default"));
+}
+
+#[test]
 fn a_service_that_is_not_there_is_only_wanted() {
     let s = service("t", "run = \"x\"\nneeds = [\"early\", \"db\"]\nafter = [\"network\"]\n");
     let with: BTreeSet<String> = ["db".to_string()].into();

@@ -1,0 +1,3 @@
+run = "python3 /run/t/notifier.py"
+ready = "notify"
+log = "none"

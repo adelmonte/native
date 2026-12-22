@@ -66,15 +66,19 @@ pub fn make(s: &Service) -> Vec<Made> {
     let start = |argv: &[String]| format!("{}{}", shell::prefix(s), shell::words(s, argv));
     let mut check = shell::check(s).map(|c| format!("exec 2>/dev/null\n{c}\n"));
     let mut finish = String::new();
+    let mut commands = vec![];
     // Without its mark the program never ran: a service it needs isn't up.
     finish += "[ -e supervise/started ] || exit 0\nrm -f supervise/started\n";
     match (&s.run, s.kind) {
         (None, _) => out += ": >supervise/started\nexec sleep infinity\n",
         (Some(run), Kind::Oneshot) => {
-            out += &format!(": >supervise/started\n(\n{setup}exec {}\n) || exit\n: >supervise/ready\nexec sleep infinity\n", start(run));
+            // up and down on their own, so that a boot script can run them too.
+            commands.push(("up", start(run)));
+            out += ": >supervise/started\n./up || exit\n: >supervise/ready\nexec sleep infinity\n";
             check = Some("[ -e supervise/ready ]\n".into());
             if let Some(stop) = &s.stop {
-                finish += &format!("if [ -e supervise/ready ]; then\n(\n{setup}exec {}\n)\nfi\n", start(stop));
+                commands.push(("down", start(stop)));
+                finish += "[ -e supervise/ready ] && ./down\n";
             }
             finish += "[ -e supervise/ready ] && { rm -f supervise/ready; exit 0; }\n";
         }
@@ -118,6 +122,9 @@ pub fn make(s: &Service) -> Vec<Made> {
     let mut made = vec![program(format!("{dir}/run"), out)];
     if s.run.is_some() {
         made.push(program(format!("{dir}/finish"), format!("{}{finish}", head("Run when it has ended."))));
+    }
+    for (name, line) in commands {
+        made.push(program(format!("{dir}/{name}"), format!("{}{setup}exec {line}\n", head(if name == "up" { "Starts it." } else { "Stops it." }))));
     }
     if let Some(c) = check {
         made.push(program(format!("{dir}/check"), format!("{}{c}", head("Whether it's ready, for sv start and sv check."))));

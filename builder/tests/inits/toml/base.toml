@@ -1,0 +1,7 @@
+description = "makes the test's directory's mark"
+type = "oneshot"
+run = ["sh", "-c", '''
+sleep 1
+echo "base up" >> /run/t/order
+''']
+stop = "sh -c 'echo \"base down\" >> /run/t/order'"

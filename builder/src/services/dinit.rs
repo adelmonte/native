@@ -6,11 +6,12 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 pub const SAME: &[&str] = &[
-    "description", "type", "run", "stop", "pidfile", "needs", "wants", "after", "restart-delay", "restart-limit", "start-timeout", "stop-timeout", "stop-signal", "user", "group", "working-dir", "env",
+    "description", "type", "run", "stop", "pidfile", "wants", "after", "restart-delay", "restart-limit", "start-timeout", "stop-timeout", "stop-signal", "user", "group", "working-dir", "env",
     "env-file", "max-open-files", "nice", "login-line", "console",
 ];
 
 pub const NOTES: &[(&str, &str)] = &[
+    ("needs", "one that isn't installed doesn't keep this one from starting"),
     ("restart=on-failure", "after a crash dinit also restarts the services that need this one"),
     ("ready=notify", "dinit doesn't know sd_notify, so it counts as ready once started"),
     ("ready=fd:", "the message has to end in a newline"),

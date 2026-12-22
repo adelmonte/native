@@ -1,0 +1,14 @@
+description = "a daemon as nobody"
+run = ["/run/t/probe", "worker", "two words", "it's", "$HOME \"q\" \\ %i", "line one\n  line two\ttab", ""]
+needs = ["base", "nothere"]
+wants = ["neither"]
+after = ["norhere"]
+ready = "fd:4"
+user = "nobody"
+env = { ONE = "a  $b 'c'" }
+nice = 5
+max-open-files = 777
+restart-delay = 0.5
+stop-signal = "INT"
+reload-signal = "HUP"
+log = "none"

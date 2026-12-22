@@ -1,0 +1,4 @@
+run = "sh -c 'echo x >> /run/t/crasher.runs; exit 1'"
+restart-delay = 0.2
+restart-limit = 3
+log = "none"

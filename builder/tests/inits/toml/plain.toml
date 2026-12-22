@@ -1,0 +1,6 @@
+run = "/run/t/probe plain 'two words' $HOME"
+needs = ["worker"]
+reload-signal = "USR1"
+log = "file"
+group = "daemon"
+working-dir = "/usr"

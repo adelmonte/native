@@ -1,0 +1,3 @@
+run = "/run/t/probe filer --slowfile /run/t/filer.sock"
+ready = "file:/run/t/filer.sock"
+log = "none"

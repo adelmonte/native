@@ -353,7 +353,8 @@ impl Service {
 
     /// The comment on top of every file: where it comes from, and what this
     /// init does differently (`notes`: a setting, or setting=value, and how;
-    /// one that starts with "for a daemon" isn't about a oneshot).
+    /// one that starts with "for a daemon" isn't about a oneshot). What init-sv
+    /// does without being told counts too.
     fn header(&self, notes: &[(&str, &str)]) -> String {
         let mut out = format!("# Made by package-build from {}\n", self.from);
         if !self.description.is_empty() {
@@ -361,12 +362,25 @@ impl Service {
         }
         for (k, how) in notes {
             let (key, value) = k.split_once('=').map_or((*k, None), |(k, v)| (k, Some(v)));
-            let Some(given) = self.given.get(key) else { continue };
+            let default = match key {
+                _ if self.kind == Kind::Oneshot || self.run.is_none() => None,
+                "restart" => Some("on-failure".into()),
+                "restart-limit" => Some(5.into()),
+                "restart-delay-max" => Some(30.into()),
+                "start-timeout" => Some(60.into()),
+                "stop-timeout" => Some(10.into()),
+                "stop-children" => Some(true.into()),
+                "log" => Some(toml::Value::String("syslog".into())),
+                _ => None,
+            };
+            let is_default = !self.given.contains_key(key);
+            let Some(given) = self.given.get(key).cloned().or(default) else { continue };
             let about = self.kind != Kind::Oneshot || !how.starts_with("for a daemon");
             if about && value.is_none_or(|v| given.as_str().is_some_and(|g| g.starts_with(v))) {
                 let shown = given.to_string().replace('\n', " ");
                 let shown = if shown.chars().count() > 60 { "...".into() } else { shown };
-                out += &format!("# {key} = {shown}: {how}\n");
+                let by_default = if is_default { " (init-sv's default)" } else { "" };
+                out += &format!("# {key} = {shown}{by_default}: {how}\n");
             }
         }
         out

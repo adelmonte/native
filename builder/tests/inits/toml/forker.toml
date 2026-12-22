@@ -1,0 +1,4 @@
+type = "forking"
+run = "sh -c '/run/t/probe forker >/dev/null 2>&1 </dev/null & echo $! > /run/t/forker.pid'"
+pidfile = "/run/t/forker.pid"
+log = "none"

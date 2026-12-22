@@ -39,7 +39,6 @@ fn renamed(n: &str) -> Option<&str> {
         "syslog" => Some("logger"),
         "filesystems" => Some("localmount"),
         "root-rw" => Some("root"),
-        "keymap" => Some("keymaps"),
         "kernel-modules" => Some("modules"),
         "hardware-clock" => Some("hwclock"),
         n => Some(n),
@@ -74,6 +73,7 @@ pub fn make(s: &Service) -> Vec<Made> {
     }
     let supervised = s.kind == Kind::Daemon && s.run.is_some() && s.restart != Restart::Never;
     let seconds = |n: f64| (n.ceil() as u64).max(1);
+    let delay = |n: f64| if n.fract() == 0.0 { n.to_string() } else { format!("{}ms", (n * 1000.0).round()) };
     let retry = format!("SIG{}/{}/SIGKILL/5", s.stop_signal, seconds(s.stop_timeout));
     let mut before = String::new();
 
@@ -110,7 +110,7 @@ pub fn make(s: &Service) -> Vec<Made> {
             if s.kind == Kind::Forking {
                 out += &format!("pidfile={}\nretry={retry}\n", shell::word(s, s.pidfile.as_ref().unwrap()));
             } else if supervised {
-                out += &format!("supervisor=supervise-daemon\nretry={retry}\nrespawn_delay={}\nrespawn_max={}\nrespawn_period=60\n", seconds(s.restart_delay), s.restart_limit);
+                out += &format!("supervisor=supervise-daemon\nretry={retry}\nrespawn_delay={}\nrespawn_max={}\nrespawn_period=60\n", delay(s.restart_delay), s.restart_limit);
                 args.push(format!("--respawn-delay-step {0} --respawn-delay-cap {1}", seconds(s.restart_delay), seconds(s.restart_delay_max)));
             } else {
                 out += &format!("command_background=yes\npidfile=\"/run/$RC_SVCNAME.pid\"\nretry={retry}\n");

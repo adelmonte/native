@@ -1,0 +1,10 @@
+#!/bin/bash
+n=$1; shift; f=/run/t/$n
+{ printf 'argv:'; printf '<%s>' "$@"; echo; echo "id: $(id -u) $(id -g) $(id -G)"; echo "cwd: $PWD"; echo "nofile: $(ulimit -n) nice: $(nice)"; echo "env: ONE=<$ONE> HOME=$HOME USER=$USER LOGNAME=$LOGNAME SHELL=$SHELL"; } > $f.seen
+echo "$n start" >> /run/t/order
+for s in HUP USR1 INT TERM; do trap "echo $s >> $f.sig; case $s in INT|TERM) exit 0;; esac" $s; done
+sleep 1000 & echo $! > $f.child
+echo $$ > $f.pid; echo x >> $f.runs
+[ "$1" = --slowfile ] && { rm -f $2; sleep 1; touch $2; }
+{ sleep 0.3; echo ready >&4; } 2>/dev/null
+while :; do sleep 0.2 & wait $!; done

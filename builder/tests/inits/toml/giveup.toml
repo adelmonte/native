@@ -1,0 +1,4 @@
+run = "sh -c 'echo x >> /run/t/giveup.runs; exit 78'"
+give-up-codes = [78]
+restart-delay = 0.2
+log = "none"
