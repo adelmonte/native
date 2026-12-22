@@ -1,6 +1,7 @@
 mod buildfile;
 mod pack;
 mod run;
+mod services;
 mod settings;
 mod source;
 
@@ -114,6 +115,22 @@ enum Cmd {
     /// Print a hook in the alpm-hooks format as the .toml hook native reads
     Hook {
         file: PathBuf,
+    },
+    /// Print what an init-sv service file becomes for dinit, OpenRC, runit and s6
+    Services {
+        /// The service file
+        file: PathBuf,
+        /// Write the files under this directory instead
+        dir: Option<PathBuf>,
+        /// Only for this init (can be given more than once)
+        #[arg(long, value_name = "INIT")]
+        init: Vec<String>,
+        /// It's one of a user's own services, not the system's
+        #[arg(long)]
+        user: bool,
+        /// The config file whose [build] section names the inits
+        #[arg(long, value_name = "FILE", default_value = "/etc/package-build.toml")]
+        config: PathBuf,
     },
     /// Tidy and pack one built package (run by `build`, as root over the private id range)
     #[command(hide = true)]
@@ -257,11 +274,16 @@ fn run() -> Result<()> {
             print!("{}", pack::hook_toml(&std::fs::read_to_string(&file)?).with_context(|| file.display().to_string())?);
             Ok(())
         }
+        Cmd::Services { file, dir, init, user, config } => {
+            let inits = if init.is_empty() { settings::Settings::load(&config)?.service_inits } else { init };
+            services::show(&file, dir.as_deref(), &inits, user)
+        }
         Cmd::Finish { path, name, work, out, config, arch, epoch, split: _, base } => {
             let settings = settings::Settings::load(&config)?;
-            let meta = pack::Meta::read(&work.join("meta").join(&name))?;
+            let mut meta = pack::Meta::read(&work.join("meta").join(&name))?;
             let dir = work.join("pkg").join(&name);
-            let own = meta.all("options");
+            let own: Vec<String> = meta.all("options").into_iter().map(String::from).collect();
+            let own: Vec<&str> = own.iter().map(String::as_str).collect();
             // With debug_packages, a package built with the debug option
             // gets a second one holding what strip took out.
             let symbols = (settings.debug_packages && settings.on(&own, "debug")).then(|| work.join("pkg").join(format!("{name}-debug")));
@@ -269,6 +291,9 @@ fn run() -> Result<()> {
                 let _ = std::fs::remove_dir_all(d);
             }
             pack::tidy(&dir, &settings, &own, symbols.as_deref())?;
+            for f in services::add(&dir, settings.inits(&own))? {
+                meta.add("backup", &f);
+            }
             let p = pack::Pack { name: &name, base: &base, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, out: &out, settings: &settings, epoch };
             println!("{}", p.pack()?.display());
             if let Some(d) = symbols.filter(|d| d.is_dir()) {

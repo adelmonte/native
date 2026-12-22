@@ -26,6 +26,12 @@ impl Meta {
         self.0.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
     }
 
+    pub fn add(&mut self, key: &str, value: &str) {
+        if !self.all(key).contains(&value) {
+            self.0.push((key.into(), value.into()));
+        }
+    }
+
     pub fn version(&self) -> String {
         let (v, r) = (self.one("pkgver"), self.one("pkgrel"));
         match self.one("epoch") {

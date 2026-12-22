@@ -2,7 +2,7 @@
 //! default. The `[build]` section of the config file; a build file's
 //! `options` turn single things on or off for itself.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -40,6 +40,9 @@ pub struct Settings {
     pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
     pub options: Vec<String>,
+    /// The inits a package's service files are made ready for besides
+    /// init-sv; `!services` in a build file leaves them out for it.
+    pub service_inits: Vec<String>,
 }
 
 impl Default for Settings {
@@ -68,6 +71,7 @@ impl Default for Settings {
             checks: true,
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
+            service_inits: crate::services::INITS.map(String::from).to_vec(),
         }
     }
 }
@@ -97,7 +101,7 @@ impl Settings {
                 *slot = v.to_string();
             }
         }
-        for (slot, key) in [(&mut s.options, "options"), (&mut s.man_dirs, "man_dirs"), (&mut s.doc_dirs, "doc_dirs"), (&mut s.purge, "purge")] {
+        for (slot, key) in [(&mut s.options, "options"), (&mut s.man_dirs, "man_dirs"), (&mut s.doc_dirs, "doc_dirs"), (&mut s.purge, "purge"), (&mut s.service_inits, "service_inits")] {
             if let Some(list) = build.get(key).and_then(|v| v.as_array()) {
                 *slot = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }
@@ -113,6 +117,9 @@ impl Settings {
                 *slot = v;
             }
         }
+        if let Some(other) = s.service_inits.iter().find(|i| !crate::services::INITS.contains(&i.as_str())) {
+            bail!("{}: service_inits has {other}; there is {}", file.display(), crate::services::INITS.join(", "));
+        }
         if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
             s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();
         }
@@ -123,6 +130,12 @@ impl Settings {
     pub fn on(&self, own: &[&str], name: &str) -> bool {
         let said = |list: &mut dyn Iterator<Item = &str>| list.filter_map(|o| if o == name { Some(true) } else if o.strip_prefix('!') == Some(name) { Some(false) } else { None }).last();
         said(&mut own.iter().copied()).or_else(|| said(&mut self.options.iter().map(String::as_str))).unwrap_or(false)
+    }
+
+    /// The inits to make a package's services for; none with `!services`.
+    pub fn inits(&self, own: &[&str]) -> &[String] {
+        let off = own.iter().copied().chain(self.options.iter().map(String::as_str).filter(|_| !own.contains(&"services"))).any(|o| o == "!services");
+        if off { &[] } else { &self.service_inits }
     }
 
     /// The environment the build steps run with.
@@ -172,6 +185,7 @@ mod tests {
         assert!(env(&["!lto"]).iter().any(|(k, v)| k == "LDFLAGS" && !v.contains("lto")));
         assert!(!env(&["!buildflags"]).iter().any(|(k, _)| k == "CFLAGS"));
         assert!(env(&["ccache"]).iter().any(|(k, v)| k == "PATH" && v.starts_with("/usr/lib/ccache/bin:")) && !env(&[]).iter().any(|(k, _)| k == "PATH"));
+        assert!(s.inits(&[]).len() == 4 && s.inits(&["!services"]).is_empty());
         assert!(env(&["debug"]).iter().any(|(k, v)| k == "CFLAGS" && v.contains(" -g")));
     }
 }
