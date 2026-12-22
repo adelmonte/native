@@ -20,6 +20,8 @@ pub struct Build<'a> {
     pub work: PathBuf,
     /// Run check() too.
     pub check: bool,
+    /// A first build: BOOTSTRAP=1 for the functions.
+    pub bootstrap: bool,
     /// The functions run in a sandbox of their own: the system read-only,
     /// only the work directory writable. Off when the caller already
     /// confines the whole build.
@@ -67,8 +69,13 @@ impl Build<'_> {
         let _ = std::fs::remove_dir_all(self.src());
         let _ = std::fs::remove_dir_all(self.work.join("meta"));
         let _ = std::fs::remove_file(self.work.join("epoch"));
+        let _ = std::fs::remove_file(self.work.join("bootstrap"));
         for d in [self.src(), self.work.join("pkg"), self.work.join("home"), self.work.join("meta")] {
             std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+        }
+        // For the other half of the build (--only package).
+        if self.bootstrap {
+            std::fs::write(self.work.join("bootstrap"), "")?;
         }
         let keep: Vec<&str> = self.b.fields.iter().filter(|(k, _)| k == "noextract").map(|(_, v)| v.as_str()).collect();
         for (s, _) in source::sources(self.b, self.arch)? {
@@ -217,6 +224,7 @@ impl Build<'_> {
         }
         c.args(["-c", STEP, "step"]).arg(self.file).arg(function);
         c.env_clear().env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())).env("LANG", "C.UTF-8").env("HOME", self.work.join("home"));
+        c.env("BOOTSTRAP", if self.bootstrap { "1" } else { "0" });
         c.env("SOURCE_DATE_EPOCH", self.epoch().to_string());
         for k in ["GNUPGHOME", "TERM", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER", "BUILD_FOR"] {
             if let Ok(v) = std::env::var(k) {

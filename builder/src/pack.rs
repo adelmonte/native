@@ -2,6 +2,7 @@
 //! the options ask for, then the package's own description and the archive.
 //! Runs as root over the private id range the package function ran in.
 
+use crate::buildfile::bare;
 use crate::settings::Settings;
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -32,6 +33,12 @@ impl Meta {
         }
     }
 
+    /// Mark it as a first build, and take out what that was made without.
+    pub fn first(&mut self, without: &[String]) {
+        self.0.retain(|(k, v)| k != "checkdepends" && (!["depends", "makedepends"].contains(&k.as_str()) || !without.iter().any(|w| w == bare(v))));
+        self.add("bootstrap", "1");
+    }
+
     pub fn version(&self) -> String {
         let (v, r) = (self.one("pkgver"), self.one("pkgrel"));
         match self.one("epoch") {
@@ -44,7 +51,7 @@ impl Meta {
     /// The package of debug symbols beside this one: its version and
     /// licence, nothing it depends on.
     pub fn debug(&self, name: &str) -> Meta {
-        let mut out: Vec<(String, String)> = self.0.iter().filter(|(k, _)| ["pkgver", "pkgrel", "epoch", "arch", "url", "license"].contains(&k.as_str())).cloned().collect();
+        let mut out: Vec<(String, String)> = self.0.iter().filter(|(k, _)| ["pkgver", "pkgrel", "epoch", "arch", "url", "license", "bootstrap"].contains(&k.as_str())).cloned().collect();
         out.push(("pkgdesc".into(), format!("Debug symbols for {name}")));
         Meta(out)
     }
@@ -352,6 +359,16 @@ fn lib_depends(depends: &[&str], all: &[PathBuf]) -> Vec<String> {
     out
 }
 
+/// What a package file says of itself, without its files.
+pub fn describe(file: &Path) -> Result<String> {
+    let out = Command::new("bsdtar").arg("-xOf").arg(file).arg("package.toml").output().context("running bsdtar")?;
+    if !out.status.success() {
+        bail!("{} has no package.toml", file.display());
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(text.split("\n[contents]\n").next().unwrap_or_default().to_string())
+}
+
 pub struct Pack<'a> {
     pub name: &'a str,
     pub base: &'a str,
@@ -440,6 +457,11 @@ impl Pack<'_> {
         t.insert("name".into(), text(self.name));
         t.insert("base".into(), text(self.base));
         t.insert("version".into(), text(&m.version()));
+        // Not the finished package: the full build of the same version replaces it.
+        let first = !m.one("bootstrap").is_empty();
+        if first {
+            t.insert("bootstrap".into(), Value::Boolean(true));
+        }
         t.insert("description".into(), text(&squeezed(m.one("pkgdesc"))));
         t.insert("url".into(), text(m.one("url")));
         t.insert("arch".into(), text(m.arch(self.arch)));
@@ -454,7 +476,9 @@ impl Pack<'_> {
         t.insert("backup".into(), list("backup"));
         let mut b = toml::Table::new();
         let sum = says(Command::new("sha256sum").arg(self.build_file));
-        b.insert("date".into(), Value::Integer(self.epoch as i64));
+        // native takes a build of the same version when its date is another:
+        // a second off, so that holds with a fixed SOURCE_DATE_EPOCH too.
+        b.insert("date".into(), Value::Integer(self.epoch as i64 - first as i64));
         b.insert("packager".into(), text(&self.settings.packager));
         b.insert("tool".into(), text("package-build"));
         b.insert("tool_version".into(), text(env!("CARGO_PKG_VERSION")));

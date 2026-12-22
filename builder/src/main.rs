@@ -18,11 +18,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Print what a build file says: its fields, then each package's own
+    /// Print what a build file says: its fields, then each package's own; or what a package file says of itself
     Info {
-        /// The build file, or the directory it is in
+        /// The build file, the directory it is in, or a package file
         #[arg(default_value = ".")]
         path: PathBuf,
+        /// As it is for a first build (see build --bootstrap)
+        #[arg(long)]
+        bootstrap: bool,
         /// The architecture to read it for
         #[arg(long, default_value = std::env::consts::ARCH)]
         arch: String,
@@ -61,6 +64,11 @@ enum Cmd {
         /// Leave check() out
         #[arg(long)]
         no_check: bool,
+        /// A first build, for packages that need each other: without what the
+        /// build file's bootstrap_without names and without check(), with
+        /// BOOTSTRAP=1 for its functions. The package says so of itself
+        #[arg(long)]
+        bootstrap: bool,
         /// The functions run without a sandbox of their own (the caller confines the build)
         #[arg(long)]
         no_sandbox: bool,
@@ -151,6 +159,11 @@ enum Cmd {
         split: bool,
         #[arg(long)]
         base: String,
+        #[arg(long)]
+        bootstrap: bool,
+        /// What a first build was made without
+        #[arg(long)]
+        without: Vec<String>,
     },
 }
 
@@ -162,10 +175,23 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    match Cli::parse().cmd {
-        Cmd::Info { path, arch } => {
+    let cmd = Cli::parse().cmd;
+    // `package-build info | head` ends quietly; a build isn't cut short by it.
+    if !matches!(cmd, Cmd::Build { .. } | Cmd::Finish { .. }) {
+        // SAFETY: only this process's own signal disposition changes.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match cmd {
+        Cmd::Info { path, bootstrap: _, arch: _ } if path.is_file() && path.to_string_lossy().ends_with(".native.tar.zst") => {
+            print!("{}", pack::describe(&path)?);
+            Ok(())
+        }
+        Cmd::Info { path, bootstrap, arch } => {
             let file = buildfile::named(path);
-            let b = buildfile::read(&file, &arch, true)?;
+            let mut b = buildfile::read(&file, &arch, true, bootstrap)?;
+            if bootstrap {
+                b.first()?;
+            }
             println!("pkgbase = {}", b.base);
             for (k, v) in &b.fields {
                 println!("\t{k} = {v}");
@@ -180,7 +206,7 @@ fn run() -> Result<()> {
         }
         Cmd::Fetch { path, sources, offline, arch } => {
             let file = buildfile::named(path);
-            let b = buildfile::read(&file, &arch, true)?;
+            let b = buildfile::read(&file, &arch, true, false)?;
             let dir = file.canonicalize()?.parent().unwrap().to_path_buf();
             let cache = sources.unwrap_or_else(|| dir.clone());
             let place = source::Place { dir: &dir, cache: &cache };
@@ -191,9 +217,13 @@ fn run() -> Result<()> {
             println!("{}: {} sources fetched and checked", b.base, source::sources(&b, &arch)?.len());
             Ok(())
         }
-        Cmd::Build { path, sources, work, config, offline, no_check, no_sandbox, list, out, only, as_root, arch } => {
+        Cmd::Build { path, sources, work, config, offline, no_check, bootstrap, no_sandbox, list, out, only, as_root, arch } => {
             let file = buildfile::named(path).canonicalize()?;
-            let b = buildfile::read(&file, &arch, !no_sandbox)?;
+            let mut b = buildfile::read(&file, &arch, !no_sandbox, bootstrap)?;
+            let without = b.without();
+            if bootstrap {
+                b.first()?;
+            }
             let dir = file.parent().unwrap().to_path_buf();
             let cache = sources.unwrap_or_else(|| dir.clone());
             let place = source::Place { dir: &dir, cache: &cache };
@@ -212,13 +242,16 @@ fn run() -> Result<()> {
             let settings = settings::Settings::load(&config)?;
             let work = work.unwrap_or_else(|| dir.clone());
             std::fs::create_dir_all(&work)?;
-            let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: !no_check, sandbox: !no_sandbox, is_root: as_root };
+            let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: !no_check && !bootstrap, bootstrap, sandbox: !no_sandbox, is_root: as_root };
             if first {
                 build.lay_out(&place)?;
                 build.build()?;
             }
             if !second {
                 return Ok(());
+            }
+            if build.work.join("bootstrap").exists() != bootstrap {
+                anyhow::bail!("--bootstrap goes with both halves of a build or neither");
             }
             build.package()?;
             let out = out.unwrap_or_else(|| dir.clone());
@@ -227,6 +260,9 @@ fn run() -> Result<()> {
                 let mut finish = build.root();
                 finish.arg(std::env::current_exe()?).arg("finish").arg(&file).arg(name);
                 finish.arg("--work").arg(&build.work).arg("--out").arg(&out).arg("--config").arg(&config).args(["--arch", &arch, "--base", &b.base, "--epoch", &epoch.to_string()]);
+                if bootstrap {
+                    finish.arg("--bootstrap").args(without.iter().flat_map(|w| ["--without", w]));
+                }
                 if b.packages.len() > 1 {
                     finish.arg("--split");
                 }
@@ -241,7 +277,7 @@ fn run() -> Result<()> {
         }
         Cmd::Sums { path, sources, arch } => {
             let file = buildfile::named(path).canonicalize()?;
-            let b = buildfile::read(&file, &arch, true)?;
+            let b = buildfile::read(&file, &arch, true, false)?;
             let dir = file.parent().unwrap().to_path_buf();
             let cache = sources.unwrap_or_else(|| dir.clone());
             let place = source::Place { dir: &dir, cache: &cache };
@@ -251,7 +287,7 @@ fn run() -> Result<()> {
         }
         Cmd::Pkgver { path, sources, work, config, offline, no_sandbox, arch } => {
             let file = buildfile::named(path).canonicalize()?;
-            let b = buildfile::read(&file, &arch, !no_sandbox)?;
+            let b = buildfile::read(&file, &arch, !no_sandbox, false)?;
             if !b.functions.iter().any(|f| f == "pkgver") {
                 println!("{}", b.get("pkgver").unwrap_or_default());
                 return Ok(());
@@ -265,7 +301,7 @@ fn run() -> Result<()> {
             let settings = settings::Settings::load(&config)?;
             let work = work.unwrap_or_else(|| dir.clone());
             std::fs::create_dir_all(&work)?;
-            let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: false, sandbox: !no_sandbox, is_root: false };
+            let build = run::Build { file: &file, b: &b, arch: &arch, settings: &settings, work: work.canonicalize()?, check: false, bootstrap: false, sandbox: !no_sandbox, is_root: false };
             build.lay_out(&place)?;
             println!("{}", build.pkgver()?);
             Ok(())
@@ -278,9 +314,12 @@ fn run() -> Result<()> {
             let inits = if init.is_empty() { settings::Settings::load(&config)?.service_inits } else { init };
             services::show(&file, dir.as_deref(), &inits, user)
         }
-        Cmd::Finish { path, name, work, out, config, arch, epoch, split: _, base } => {
+        Cmd::Finish { path, name, work, out, config, arch, epoch, split: _, base, bootstrap, without } => {
             let settings = settings::Settings::load(&config)?;
             let mut meta = pack::Meta::read(&work.join("meta").join(&name))?;
+            if bootstrap {
+                meta.first(&without);
+            }
             let dir = work.join("pkg").join(&name);
             let own: Vec<String> = meta.all("options").into_iter().map(String::from).collect();
             let own: Vec<&str> = own.iter().map(String::as_str).collect();

@@ -2,10 +2,11 @@
 # between. The section is empty for what holds for the whole build, and a
 # package's name for what its package function changes.
 shopt -s extglob
+export -n BOOTSTRAP
 source "$1" || exit 1
 
 scalars=(pkgdesc pkgver pkgrel epoch url install changelog)
-lists=(arch groups license checkdepends makedepends depends optdepends provides conflicts replaces noextract options backup source validpgpkeys md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums cksums)
+lists=(arch groups license checkdepends makedepends depends optdepends provides conflicts replaces bootstrap_without noextract options backup source validpgpkeys md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums cksums)
 per_arch=(source provides conflicts depends replaces optdepends makedepends checkdepends md5sums sha1sums sha224sums sha256sums sha384sums sha512sums b2sums cksums)
 pkg_scalars=(pkgdesc url install changelog)
 pkg_lists=(arch groups license checkdepends depends optdepends provides conflicts replaces options backup)

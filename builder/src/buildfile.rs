@@ -25,6 +25,41 @@ impl BuildFile {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
+
+    /// What a first build is made without (`bootstrap_without`).
+    pub fn without(&self) -> Vec<String> {
+        self.fields.iter().filter(|(k, _)| k == "bootstrap_without").map(|(_, v)| v.clone()).collect()
+    }
+
+    /// The dependencies as they are for a first build: without those, and
+    /// without the ones only check() needs, which doesn't run.
+    pub fn first(&mut self) -> Result<()> {
+        let without = self.without();
+        let is = |k: &str, of: &str| k == of || k.strip_prefix(of).is_some_and(|r| r.starts_with('_'));
+        let all = self.fields.iter().chain(self.packages.iter().flat_map(|(_, f)| f));
+        let known: Vec<&str> = all.filter(|(k, _)| ["depends", "makedepends", "checkdepends"].iter().any(|d| is(k, d))).map(|(_, v)| bare(v)).collect();
+        if let Some(w) = without.iter().find(|w| !known.contains(&w.as_str())) {
+            bail!("bootstrap_without has {w}, which isn't a dependency");
+        }
+        let goes = |k: &str, v: &str| is(k, "checkdepends") || (is(k, "depends") || is(k, "makedepends")) && without.iter().any(|w| w == bare(v));
+        self.fields.retain(|(k, v)| !goes(k, v));
+        for (_, fields) in &mut self.packages {
+            // A list left empty still stands in for the build's own.
+            let had: Vec<String> = fields.iter().filter(|(k, v)| goes(k, v)).map(|(k, _)| k.clone()).collect();
+            fields.retain(|(k, v)| !goes(k, v));
+            for k in had {
+                if !fields.iter().any(|(f, _)| *f == k) {
+                    fields.push((k, String::new()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A dependency's name, without the version it asks for.
+pub fn bare(dep: &str) -> &str {
+    dep.split(['<', '>', '=']).next().unwrap_or(dep).trim()
 }
 
 /// Read `file`. Its top level runs as bash, so it runs where it can change
@@ -34,7 +69,7 @@ pub fn named(path: PathBuf) -> PathBuf {
     if path.is_dir() { path.join("package.build") } else { path }
 }
 
-pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {
+pub fn read(file: &Path, arch: &str, sandbox: bool, bootstrap: bool) -> Result<BuildFile> {
     let file = file.canonicalize().with_context(|| format!("no build file at {}", file.display()))?;
     let dir = file.parent().context("a build file is in a directory")?;
     // No sandbox of its own where the caller already confines the build.
@@ -58,6 +93,8 @@ pub fn read(file: &Path, arch: &str, sandbox: bool) -> Result<BuildFile> {
         // Which machine or repo the package is for, where the builder says: a
         // build file may differ by it (`[[ $BUILD_FOR == ... ]]`).
         .env("BUILD_FOR", std::env::var("BUILD_FOR").unwrap_or_default())
+        // 1 for a first build, of packages that need each other.
+        .env("BOOTSTRAP", if bootstrap { "1" } else { "0" })
         .env("startdir", dir)
         .env("srcdir", dir.join("src"))
         .env("pkgdir", dir.join("pkg"))
@@ -110,5 +147,16 @@ mod tests {
         assert_eq!(b.fields.iter().filter(|(k, _)| k == "depends").count(), 2);
         assert_eq!(b.packages[1], ("x-doc".to_string(), vec![("depends".to_string(), String::new())]));
         assert!(parse("\tpkgbase\tx\nx\tpkgname\tx\n").is_err());
+    }
+
+    #[test]
+    fn a_first_build_needs_less() {
+        let text = "\tpkgbase\tx\n\tpkgver\t1\n\tpkgrel\t1\n\tdepends\ta>=2\n\tdepends\tb\n\tmakedepends_x86_64\tc\n\tmakedepends\td\n\tcheckdepends\te\n\toptdepends\ta: for more\n\tbootstrap_without\ta\n\tbootstrap_without\tc\nx\tpkgname\tx\nx\tdepends\ta\n";
+        let mut b = parse(text).unwrap();
+        b.first().unwrap();
+        let left: Vec<_> = b.fields.iter().filter(|(k, _)| k.contains("depends")).map(|(k, v)| format!("{k} {v}")).collect();
+        assert_eq!(left, ["depends b", "makedepends d", "optdepends a: for more"]);
+        assert_eq!(b.packages[0].1, [("depends".to_string(), String::new())]);
+        assert!(parse(&text.replace("without\ta", "without\tzz")).unwrap().first().is_err());
     }
 }

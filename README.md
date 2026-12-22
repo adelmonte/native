@@ -130,6 +130,7 @@ It reads the same build files (`package.build`). What it does:
 
 ```
 package-build info [dir]    what a build file says: its fields, then each package's own
+                            (or, given a package file, what that says of itself)
 package-build fetch [dir]   fetch the sources and check them against the checksums and keys
 package-build sums [dir]    fetch the sources and print the checksum arrays they give
 package-build build [dir]   fetch and check, lay the sources out, run prepare(), build(),
@@ -185,6 +186,33 @@ library beside its shared one, and empty directories go). `lto` and `debug`
 add their flags to the build, and `ccache` puts ccache's compilers first in
 PATH. Not done yet: the separate `-debug` package a
 build file's `debug` option asks for, and running `pkgver()`.
+
+### First builds, for packages that need each other
+
+When two packages each need the other to be built, one of them has to be built
+without it once. Its build file says what it can do without:
+
+```bash
+bootstrap_without=(harfbuzz)   # names from depends, makedepends or checkdepends, without a version
+build() {
+    ((BOOTSTRAP)) && opts=(-Dharfbuzz=disabled)
+    …
+}
+```
+
+`package-build build --bootstrap` makes that first build: those names are left
+out of its dependencies, `check()` and what only it needs are left out too,
+and `BOOTSTRAP` is 1 (0 in any other build; it isn't exported to the programs
+the functions run). With `--only`, both halves take the option. `package-build
+info` prints `bootstrap_without`, and `info --bootstrap` the dependencies as a
+first build has them.
+
+The package has the same name, version and file name as the finished one, and
+says `bootstrap = true` in its `package.toml`; `package-build info FILE`
+prints that. The full build then replaces it like any rebuild of the same
+version: `native update` takes one when its build date is another, and a first
+build is dated a second early so that this holds with a fixed
+`SOURCE_DATE_EPOCH` too.
 
 ### Services for every init
 

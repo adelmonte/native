@@ -8,7 +8,7 @@ error() { local f=$1; shift; printf "==> ERROR: $f\n" "$@" >&2; }
 umask 0022
 # Variables of this shell, not of the programs the function runs (an
 # autogen.sh has a srcdir of its own).
-export -n srcdir pkgdir startdir NATIVE_PACKAGE NATIVE_META
+export -n srcdir pkgdir startdir BOOTSTRAP NATIVE_PACKAGE NATIVE_META
 source "$1" || exit 1
 pkgbase=${pkgbase:-${pkgname[0]}}
 # In its package function a package goes by its own name.
