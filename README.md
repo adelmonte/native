@@ -171,7 +171,7 @@ compress_level = 19    # zstd, 1 to 22: higher packs smaller and slower; unpacki
 debug_packages = false # true: a package built with options=(debug) also gives <name>-debug (its symbols, under usr/lib/debug)
 checks = true          # warn about files in odd places, small files naming the build directory, a missing license
 compress_threads = 0   # 0: every CPU
-service_inits = ["dinit", "openrc", "runit", "s6"]   # the inits a package's service files are made for; [] for none
+service_inits = ["dinit", "openrc", "runit", "s6"]   # the inits a package's service files are made for ("systemd" can be named too); [] for none
 
 [build.env]            # more variables for the build steps
 GOFLAGS = "-buildmode=pie"
@@ -190,8 +190,9 @@ build file's `debug` option asks for, and running `pkgver()`.
 
 A service is written once, as init-sv's TOML. When a package holds one, in
 `/usr/lib/supervisor` or `/etc/supervisor` (or their `user` directory),
-`package-build` makes the files for dinit, OpenRC, runit and s6 from it.
-systemd isn't among them: it uses upstream's own unit.
+`package-build` makes the files for dinit, OpenRC, runit and s6 from it, and
+units for systemd when `service_inits` names it (it isn't on by default: most
+packages have upstream's own).
 
 `service_inits` chooses the inits, and `options=('!services')` in a build file
 turns it off for one package. A file the package already has at one of these
@@ -205,6 +206,7 @@ with its name.
 | OpenRC | `/etc/init.d/NAME`, a user's in `/etc/user/init.d` | Where OpenRC looks |
 | runit | `/etc/sv/NAME/`, a user's in `/etc/user/sv` | runit has no place of its own for services that aren't enabled; Void and Debian use this one |
 | s6 | `/usr/share/s6-rc/sources/NAME/`, a user's in `/usr/share/s6-rc/user-sources` | What s6-rc's manual proposes for packages, with `/etc/s6-rc/sources` for your own |
+| systemd | `/usr/lib/systemd/system/NAME.service`, a user's in `/usr/lib/systemd/user`; `NAME.socket` beside it for `listen` | Where packages put units |
 
 The ones under `/etc` are config files (`backup`), so an update keeps your
 changes to them. runit writes in a service's directory while it runs, so
@@ -215,50 +217,59 @@ template (`getty@.toml`) gives one file, `getty` for dinit and `getty@` for
 the others. Every file says at its top what its init does differently, for the
 keys the service sets and for init-sv's defaults:
 
-| Key | dinit | OpenRC | runit | s6 |
-|---|---|---|---|---|
-| `description` | same | same | same | same |
-| `type` | same | same | `oneshot`: approximated (runit only has daemons: after its command it sleeps, so that it counts as up); `forking`: approximated (a shell stays in its place and follows the process in the pidfile) | `forking`: approximated (a shell stays in its place and follows the process in the pidfile) |
-| `run` | same | same | same | same |
-| `stop` | same | same | same | approximated (for a daemon left out, it gets the stop signal) |
-| `pidfile` | same | same | approximated (the process in it isn't runit's own child) | approximated (the process in it isn't s6's own child) |
-| `needs` | approximated (one that isn't installed doesn't keep this one from starting) | approximated (one that isn't installed doesn't keep this one from starting) | approximated (waited for when it's enabled; it isn't started otherwise, and stopping it doesn't stop this one) | approximated (one outside this package is in wants.d/needs: s6-services makes it a dependency when it's there) |
-| `wants` | same | same | approximated (waited for when it's enabled; it isn't started otherwise) | approximated (s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency) |
-| `after` | same | same | approximated (waited for when it's enabled) | approximated (s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency) |
-| `restart` | `on-failure`: approximated (after a crash dinit also restarts the services that need this one) | `on-failure`: approximated (supervise-daemon also restarts it after a clean exit); `never`: approximated (started without a supervisor) | `never`: approximated (taken down when it ends, sv up starts it again); `on-failure`: approximated (taken down after a clean exit) | same |
-| `restart-delay` | same | same | same | same |
-| `restart-limit` | same | same | left out (runit tries for ever) | same |
-| `ready` | `notify`: approximated (dinit doesn't know sd_notify, so it counts as ready once started); `fd`: approximated (the message has to end in a newline) | `fd`: approximated (the message has to end in a newline); `notify`: approximated (only READY=1 is understood) | `notify`: approximated (runit doesn't know sd_notify, so it counts as ready once started); `fd`: approximated (sv start and the services that need it look for the message in a file); `file`: approximated (sv start and the services that need it look for the file) | `fd`: approximated (the message has to end in a newline); `notify`: approximated (only READY=1 is understood) |
-| `start-timeout` | same | approximated (OpenRC waits without a limit for a program that says when it's ready) | left out (sv has its own (sv -w)) | approximated (s6-rc then counts it as failed, and doesn't stop it) |
-| `stop-timeout` | same | same | left out (sv has its own: sv -w &lt;seconds> force-stop kills it) | same |
-| `stop-signal` | same | same | same | same |
-| `user` | same | same | same | same |
-| `group` | same | same | same | same |
-| `working-dir` | same | same | same | same |
-| `env` | same | same | same | same |
-| `env-file` | same | same | same | same |
-| `log` | `syslog`: approximated (kept in memory instead (dinitctl catlog)); `file`: approximated (in /var/log/dinit-&lt;name>.log, or ~/.dinit-&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) |
-| `max-open-files` | same | same | same | same |
-| `max-processes` | approximated (counted per user, not for the service) | same | approximated (counted per user, not for the service) | approximated (counted per user, not for the service) |
-| `nice` | same | same | same | same |
-| `login-line` | same | left out (the login record stays until the next login) | same | left out (the login record stays until the next login) |
-| `console` | same | approximated (for a daemon left out, there is no console to hold) | approximated (it gets the console, without waiting for another that has it) | approximated (it gets the console, without waiting for another that has it) |
-| `stop-children` | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) |
-| `provides` | approximated (dinit has no other names: put a service of that name in /etc/dinit.d, with type = internal and depends-on: this one) | same | approximated (runit has no other names: link the service directory under that name) | approximated (in the file provides, which s6-services reads; s6-rc has no other names) |
-| `give-up-codes` | left out (it is restarted up to the limit) | left out (it is restarted up to the limit) | same | same |
-| `restart-delay-max` | left out (the delay stays the same) | approximated (the delay grows by a step each time, it doesn't double) | left out (the delay stays the same) | left out (the delay stays the same) |
-| `watchdog` | left out | left out | left out | left out |
-| `reload-signal` | approximated (dinit has no reload: dinitctl signal &lt;signal> &lt;name>) | same | same | same |
-| `memory-max` | left out | same | left out | left out |
-| `cpu-weight` | left out | same | left out | left out |
-| `out-of-memory` | left out | left out | left out | left out |
-| `listen` | approximated (only a single socket file is opened by dinit; others are left to the program) | left out (the program has to open its sockets itself) | left out (the program has to open its sockets itself) | left out (the program has to open its sockets itself) |
-| `on-demand` | left out (it starts at boot) | left out (it starts at boot) | left out (it starts at boot) | left out (it starts at boot) |
-| `listen-mode` | approximated (for the socket file dinit opens) | left out (with listen) | left out (with listen) | left out (with listen) |
-| `listen-group` | approximated (for the socket file dinit opens) | left out (with listen) | left out (with listen) | left out (with listen) |
+A unit the package brings itself wins, also under another name: when upstream's
+`polkit.service` starts the program of the service `polkitd`, `polkitd.service`
+is only a link to it. `needs = ["early"]` and the names of other boot steps
+are left out, systemd has done those before any ordinary service; `dbus`,
+`network`, `udev-settle` and `elogind` become systemd's `dbus.socket`,
+`network.target` (`network-online.target` when it's needed or wanted),
+`systemd-udev-settle.service` and `systemd-logind.service`.
+
+| Key | dinit | OpenRC | runit | s6 | systemd |
+|---|---|---|---|---|---|
+| `description` | same | same | same | same | same |
+| `type` | same | same | `oneshot`: approximated (runit only has daemons: after its command it sleeps, so that it counts as up); `forking`: approximated (a shell stays in its place and follows the process in the pidfile) | `forking`: approximated (a shell stays in its place and follows the process in the pidfile) | same |
+| `run` | same | same | same | same | same |
+| `stop` | same | same | same | approximated (for a daemon left out, it gets the stop signal) | approximated (for a daemon, the stop signal follows as soon as the command ends) |
+| `pidfile` | same | same | approximated (the process in it isn't runit's own child) | approximated (the process in it isn't s6's own child) | same |
+| `needs` | approximated (one that isn't installed doesn't keep this one from starting) | approximated (one that isn't installed doesn't keep this one from starting) | approximated (waited for when it's enabled; it isn't started otherwise, and stopping it doesn't stop this one) | approximated (one outside this package is in wants.d/needs: s6-services makes it a dependency when it's there) | approximated (one from another package that isn't installed doesn't keep this one from starting) |
+| `wants` | same | same | approximated (waited for when it's enabled; it isn't started otherwise) | approximated (s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency) | same |
+| `after` | same | same | approximated (waited for when it's enabled) | approximated (s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency) | same |
+| `restart` | `on-failure`: approximated (after a crash dinit also restarts the services that need this one) | `on-failure`: approximated (supervise-daemon also restarts it after a clean exit); `never`: approximated (started without a supervisor) | `never`: approximated (taken down when it ends, sv up starts it again); `on-failure`: approximated (taken down after a clean exit) | same | `on-failure`: approximated (an end by HUP, INT, TERM or PIPE isn't a failure to systemd); `always`: approximated (for a oneshot only after a failure) |
+| `restart-delay` | same | same | same | same | same |
+| `restart-limit` | same | same | left out (runit tries for ever) | same | same |
+| `ready` | `notify`: approximated (dinit doesn't know sd_notify, so it counts as ready once started); `fd`: approximated (the message has to end in a newline) | `fd`: approximated (the message has to end in a newline); `notify`: approximated (only READY=1 is understood) | `notify`: approximated (runit doesn't know sd_notify, so it counts as ready once started); `fd`: approximated (sv start and the services that need it look for the message in a file); `file`: approximated (sv start and the services that need it look for the file) | `fd`: approximated (the message has to end in a newline); `notify`: approximated (only READY=1 is understood) | `fd`: approximated (bash waits for the message and tells systemd); `file`: approximated (a shell looks for it) |
+| `start-timeout` | same | approximated (OpenRC waits without a limit for a program that says when it's ready) | left out (sv has its own (sv -w)) | approximated (s6-rc then counts it as failed, and doesn't stop it) | same |
+| `stop-timeout` | same | same | left out (sv has its own: sv -w &lt;seconds> force-stop kills it) | same | same |
+| `stop-signal` | same | same | same | same | same |
+| `user` | same | same | same | same | same |
+| `group` | same | same | same | same | same |
+| `working-dir` | same | same | same | same | same |
+| `env` | same | same | same | same | same |
+| `env-file` | same | same | same | same | approximated (a line that starts with export is left out, and a backslash takes the next character as it is) |
+| `log` | `syslog`: approximated (kept in memory instead (dinitctl catlog)); `file`: approximated (in /var/log/dinit-&lt;name>.log, or ~/.dinit-&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) | `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) | `syslog`: approximated (in the journal); `file`: approximated (in /var/log/&lt;name>.log, or ~/.&lt;name>.log for a user's; it isn't rotated) |
+| `max-open-files` | same | same | same | same | same |
+| `max-processes` | approximated (counted per user, not for the service) | same | approximated (counted per user, not for the service) | approximated (counted per user, not for the service) | same |
+| `nice` | same | same | same | same | same |
+| `login-line` | same | left out (the login record stays until the next login) | same | left out (the login record stays until the next login) | same |
+| `console` | same | approximated (for a daemon left out, there is no console to hold) | approximated (it gets the console, without waiting for another that has it) | approximated (it gets the console, without waiting for another that has it) | same |
+| `stop-children` | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) | `true`: approximated (reaches the process group only, not a child that left it) | same |
+| `provides` | approximated (dinit has no other names: put a service of that name in /etc/dinit.d, with type = internal and depends-on: this one) | same | approximated (runit has no other names: link the service directory under that name) | approximated (in the file provides, which s6-services reads; s6-rc has no other names) | same |
+| `give-up-codes` | left out (it is restarted up to the limit) | left out (it is restarted up to the limit) | same | same | same |
+| `restart-delay-max` | left out (the delay stays the same) | approximated (the delay grows by a step each time, it doesn't double) | left out (the delay stays the same) | left out (the delay stays the same) | approximated (the delay only starts over when the service is started by hand) |
+| `watchdog` | left out | left out | left out | left out | same |
+| `reload-signal` | approximated (dinit has no reload: dinitctl signal &lt;signal> &lt;name>) | same | same | same | same |
+| `memory-max` | left out | same | left out | left out | same |
+| `cpu-weight` | left out | same | left out | left out | same |
+| `out-of-memory` | left out | left out | left out | left out | same |
+| `listen` | approximated (only a single socket file is opened by dinit; others are left to the program) | left out (the program has to open its sockets itself) | left out (the program has to open its sockets itself) | left out (the program has to open its sockets itself) | same |
+| `on-demand` | left out (it starts at boot) | left out (it starts at boot) | left out (it starts at boot) | left out (it starts at boot) | same |
+| `listen-mode` | approximated (for the socket file dinit opens) | left out (with listen) | left out (with listen) | left out (with listen) | same |
+| `listen-group` | approximated (for the socket file dinit opens) | left out (with listen) | left out (with listen) | left out (with listen) | same |
 
 `builder/tests/inits` has the test that runs the made files under each of the
-four inits, in a namespace without root.
+first four inits, in a namespace without root. systemd's units were only checked
+against its documentation (257) and the parser in its source.
 
 ## Building native
 

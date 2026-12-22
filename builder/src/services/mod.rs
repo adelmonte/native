@@ -1,6 +1,7 @@
 //! Services for every init, from one file each. A package ships init-sv
 //! service files (usr/lib/supervisor/<name>.toml); what dinit, OpenRC, runit
-//! and s6 need to run the same service is made from them when it's packed.
+//! and s6 (and systemd, where it's asked for) need to run the same service is
+//! made from them when it's packed.
 //! What an init can't do is named in a comment in the file made for it.
 
 mod dinit;
@@ -8,13 +9,18 @@ mod openrc;
 mod runit;
 mod s6;
 pub mod shell;
+mod systemd;
 
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// The ones files are made for unless the settings say otherwise.
 pub const INITS: [&str; 4] = ["dinit", "openrc", "runit", "s6"];
+
+/// The ones files can be made for.
+pub const KNOWN: [&str; 5] = ["dinit", "openrc", "runit", "s6", "systemd"];
 
 /// Every setting an init-sv service file can have.
 pub const KEYS: [&str; 39] = [
@@ -98,7 +104,10 @@ pub struct Service {
     pub stop_children: bool,
     pub memory_max: Option<u64>,
     pub cpu_weight: Option<i64>,
+    pub watchdog: f64,
+    pub out_of_memory_continue: bool,
     pub listen: Vec<String>,
+    pub on_demand: bool,
     pub listen_mode: Option<String>,
     pub listen_group: Option<String>,
 }
@@ -286,12 +295,10 @@ pub fn parse(name: &str, user_mode: bool, from: &str, t: toml::Table) -> Result<
     };
     let restart_delay = secs("restart-delay", 1.0)?;
     let listen = list("listen")?;
-    if flag("on-demand")?.unwrap_or(false) && listen.is_empty() {
+    let on_demand = flag("on-demand")?.unwrap_or(false);
+    if on_demand && listen.is_empty() {
         bail!("`on-demand` needs `listen`");
     }
-    // Nothing is made from these two; their form is still checked.
-    secs("watchdog", 0.0)?;
-    choice("out-of-memory", &["stop", "continue"])?;
     Ok(Service {
         name: name.into(),
         user_mode,
@@ -333,7 +340,10 @@ pub fn parse(name: &str, user_mode: bool, from: &str, t: toml::Table) -> Result<
         stop_children: flag("stop-children")?.unwrap_or(true),
         memory_max,
         cpu_weight: whole("cpu-weight")?,
+        watchdog: secs("watchdog", 0.0)?,
+        out_of_memory_continue: choice("out-of-memory", &["stop", "continue"])? == Some(1),
         listen,
+        on_demand,
         listen_mode: text("listen-mode")?,
         listen_group: text("listen-group")?,
         given: t,
@@ -375,7 +385,8 @@ impl Service {
             };
             let is_default = !self.given.contains_key(key);
             let Some(given) = self.given.get(key).cloned().or(default) else { continue };
-            let about = self.kind != Kind::Oneshot || !how.starts_with("for a daemon");
+            // dbus-ready's own message isn't one the program sends.
+            let about = (self.kind != Kind::Oneshot || !how.starts_with("for a daemon")) && !(key == "ready" && matches!(self.ready, Ready::Bus(_)));
             if about && value.is_none_or(|v| given.as_str().map_or(given.to_string(), String::from).starts_with(v)) {
                 let shown = given.to_string().replace('\n', " ");
                 let shown = if shown.chars().count() > 60 { "...".into() } else { shown };
@@ -410,6 +421,10 @@ fn program(path: impl Into<String>, text: impl Into<String>) -> Made {
     Made { path: path.into(), body: Body::Program(text.into()) }
 }
 
+fn link(path: impl Into<String>, to: impl Into<String>) -> Made {
+    Made { path: path.into(), body: Body::Link(to.into()) }
+}
+
 /// What `init` needs to run `s`. `with` has the services shipped with it:
 /// only those can be needed outright, any other may not be installed.
 pub fn make(init: &str, s: &Service, with: &BTreeSet<String>) -> Result<Vec<Made>> {
@@ -418,7 +433,8 @@ pub fn make(init: &str, s: &Service, with: &BTreeSet<String>) -> Result<Vec<Made
         "openrc" => openrc::make(s),
         "runit" => runit::make(s),
         "s6" => s6::make(s, with),
-        other => bail!("service_inits: there is no {other}; there is {}", INITS.join(", ")),
+        "systemd" => systemd::make(s, with),
+        other => bail!("service_inits: there is no {other}; there is {}", KNOWN.join(", ")),
     })
 }
 
@@ -467,6 +483,13 @@ pub fn add(dir: &Path, inits: &[String]) -> Result<Vec<String>> {
     for s in &all {
         let with: BTreeSet<String> = all.iter().filter(|o| o.user_mode == s.user_mode).map(|o| o.name.clone()).collect();
         for init in inits {
+            if init == "systemd"
+                && let Some((own, name)) = systemd::own(dir, s, &with)
+            {
+                println!("    {}: the package has its own /{own}", s.name);
+                write(dir, &name.into_iter().collect::<Vec<_>>())?;
+                continue;
+            }
             // One of its own for this init, by any file: none of ours mix in.
             let made = make(init, s, &with)?;
             if let Some(m) = made.first().filter(|m| dir.join(&m.path).symlink_metadata().is_ok()) {

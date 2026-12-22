@@ -41,7 +41,7 @@ pub struct Settings {
     /// What holds unless a build file's `options` says otherwise.
     pub options: Vec<String>,
     /// The inits a package's service files are made ready for besides
-    /// init-sv; `!services` in a build file leaves them out for it.
+    /// init-sv (systemd only when it's named); `!services` in a build file leaves them out for it.
     pub service_inits: Vec<String>,
 }
 
@@ -117,8 +117,8 @@ impl Settings {
                 *slot = v;
             }
         }
-        if let Some(other) = s.service_inits.iter().find(|i| !crate::services::INITS.contains(&i.as_str())) {
-            bail!("{}: service_inits has {other}; there is {}", file.display(), crate::services::INITS.join(", "));
+        if let Some(other) = s.service_inits.iter().find(|i| !crate::services::KNOWN.contains(&i.as_str())) {
+            bail!("{}: service_inits has {other}; there is {}", file.display(), crate::services::KNOWN.join(", "));
         }
         if let Some(env) = build.get("env").and_then(|v| v.as_table()) {
             s.env = env.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect();

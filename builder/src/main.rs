@@ -116,7 +116,7 @@ enum Cmd {
     Hook {
         file: PathBuf,
     },
-    /// Print what an init-sv service file becomes for dinit, OpenRC, runit and s6
+    /// Print what an init-sv service file becomes for dinit, OpenRC, runit, s6 and systemd
     Services {
         /// The service file
         file: PathBuf,

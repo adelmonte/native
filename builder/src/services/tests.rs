@@ -98,6 +98,43 @@ fn execline_words(text: &str) -> Vec<String> {
     out
 }
 
+/// systemd's reading of ExecStart=: quotes and C's escapes, %h, %i and %%,
+/// and $names unless there is a : in front.
+fn systemd_words(line: &str) -> Vec<String> {
+    let plain = line.strip_prefix(':');
+    let (mut out, mut word, mut any, mut quote) = (vec![], String::new(), false, None);
+    let mut chars = plain.unwrap_or(line).chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\'' if quote.is_none() && !any => (quote, any) = (Some(c), true),
+            c if quote == Some(c) => quote = None,
+            '\\' => {
+                any = true;
+                word.push(match chars.next().unwrap() {
+                    'n' => '\n',
+                    't' => '\t',
+                    c @ ('\\' | '"' | '\'') => c,
+                    c => panic!("\\{c}"),
+                });
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if std::mem::take(&mut any) {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+            c => {
+                assert!(quote.is_some() || c != ';', "a second command");
+                (word, any) = (word + &c.to_string(), true);
+            }
+        }
+    }
+    assert!(quote.is_none());
+    if any {
+        out.push(word);
+    }
+    out.iter().map(|w| w.split("%%").map(|p| p.replace("%h", "/root").replace("%i", "x1")).inspect(|p| assert!(!p.contains('%'))).collect::<Vec<_>>().join("%")).collect()
+}
+
 fn exec(words: &[String]) -> Vec<String> {
     said(Command::new(&words[0]).args(&words[1..]).env("HOME", "/home/me").output().unwrap())
 }
@@ -121,6 +158,26 @@ fn started(init: &str, s: &Service, dir: &Path) -> Vec<String> {
         "runit" => run(to.join(format!("etc/sv/{}/run", s.name))),
         "s6" if s.kind == Kind::Oneshot => exec(&execline_words(text(&made, &format!("usr/share/s6-rc/sources/{}/up", s.name)))),
         "s6" => run(to.join(format!("usr/share/s6-rc/sources/{}/run", s.name))),
+        "systemd" => {
+            let unit = text(&made, &format!("usr/lib/systemd/system/{}.service", s.name));
+            let all = |key: &str| unit.lines().filter_map(|l| l.strip_prefix(&format!("{key}="))).map(systemd_words).collect::<Vec<_>>();
+            let words = all("ExecStart").remove(0);
+            assert!(unit.contains("\nExecStart=:") || !words.concat().contains('$'));
+            let mut c = Command::new(&words[0]);
+            for v in all("Environment") {
+                let (k, v) = v[0].split_once('=').unwrap();
+                c.env(k, v);
+            }
+            // EnvironmentFile= comes after Environment=.
+            for v in all("EnvironmentFile") {
+                for l in std::fs::read_to_string(&v[0]).unwrap().lines().filter(|l| !l.starts_with('#')) {
+                    if let Some((k, v)) = l.trim().split_once('=') {
+                        c.env(k, v.trim_matches('"'));
+                    }
+                }
+            }
+            said(c.args(&words[1..]).current_dir(all("WorkingDirectory").first().map_or("/", |w| &w[0])).output().unwrap())
+        }
         "dinit" => {
             let line = |key: &str| text(&made, &format!("usr/lib/dinit.d/{}", s.name)).lines().find_map(|l| l.strip_prefix(&format!("{key} = ")).map(dinit_words)).unwrap();
             let mut words = line("command");
@@ -157,7 +214,7 @@ fn every_init_starts_the_same_words() {
             let mut want = vec![args.len().to_string()];
             want.extend(args.iter().map(|a| a.to_string()));
             want.extend([args[5..].concat(), "$x 'y' \"z\" \\".into(), dir.display().to_string()]);
-            for init in INITS {
+            for init in KNOWN {
                 // A lone ~ is the home directory to init-sv too.
                 let mut want = want.clone();
                 want[NASTY.len()] = "/root".into();
@@ -177,6 +234,10 @@ fn an_env_file_is_read_and_not_run() {
     for init in INITS {
         assert_eq!(started(init, &s, &dir), ["1", "x", "a $(id) `b` $HOME", "from env", "/"], "{init}");
     }
+    // systemd doesn't take `export`, which its unit says.
+    std::fs::write(dir.join("vars"), "ONE=\"a b\"\nTWO=from the file").unwrap();
+    assert_eq!(started("systemd", &s, &dir), ["1", "x", "a b", "from env", "/"]);
+    assert!(text(&make("systemd", &s, &BTreeSet::new()).unwrap(), "usr/lib/systemd/system/t.service").contains("# env-file = "));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -202,7 +263,7 @@ fn a_file_init_sv_refuses_is_refused() {
 
 #[test]
 fn every_setting_is_kept_or_named() {
-    for (init, same, notes) in [("dinit", dinit::SAME, dinit::NOTES), ("openrc", openrc::SAME, openrc::NOTES), ("runit", runit::SAME, runit::NOTES), ("s6", s6::SAME, s6::NOTES)] {
+    for (init, same, notes) in [("dinit", dinit::SAME, dinit::NOTES), ("openrc", openrc::SAME, openrc::NOTES), ("runit", runit::SAME, runit::NOTES), ("s6", s6::SAME, s6::NOTES), ("systemd", systemd::SAME, systemd::NOTES)] {
         for k in KEYS {
             // A note for one value (ready=notify) leaves the others the same.
             let noted = notes.iter().any(|(n, _)| n.split('=').next() == Some(k));
@@ -254,5 +315,70 @@ fn packages_keep_their_own_files() {
     assert!(dir.join("usr/lib/dinit.d/foo").is_file());
     // Config files, so changes last; links and files outside etc aren't.
     assert!(config.contains(&"etc/sv/foo/run".to_string()) && config.iter().all(|c| c.starts_with("etc/sv/foo/") && !c.ends_with("supervise")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_systemd_unit_says_the_same() {
+    let with: BTreeSet<String> = ["db".to_string()].into();
+    let of = |name: &str, user: bool, toml: &str| {
+        let made = make("systemd", &parse(name, user, "f", toml.parse().unwrap()).unwrap(), &with).unwrap();
+        let at = if user { "usr/lib/systemd/user" } else { "usr/lib/systemd/system" };
+        (text(&made, &format!("{at}/{name}.service")).to_string(), made)
+    };
+    let has = |unit: &str, lines: &[&str]| lines.iter().for_each(|l| assert!(unit.lines().any(|u| u == *l), "no {l} in\n{unit}"));
+    let (u, _) = of("t", false, "run = \"/usr/bin/t\"\nneeds = [\"early\", \"db\", \"other\", \"dbus\"]\nafter = [\"network\"]\nuser = \"me\"\nreload-signal = \"HUP\"\ngive-up-codes = [2, 78]\n");
+    has(&u, &["Requires=db.service dbus.socket", "Wants=other.service", "After=db.service other.service dbus.socket network.target", "Type=exec", "ExecStart=/usr/bin/t", "User=me", "WorkingDirectory=~", "Restart=on-failure"]);
+    has(&u, &["RestartSec=1", "RestartSteps=5", "RestartMaxDelaySec=30", "StartLimitBurst=6", "RestartPreventExitStatus=2 78", "ExecReload=/bin/kill -HUP $MAINPID", "KillMode=mixed", "WantedBy=multi-user.target"]);
+    let (u, _) = of("t", false, "run = \"/usr/lib/init-sv/dbus-ready org.x.T /usr/bin/t\"\nready = \"fd:4\"\n");
+    has(&u, &["Type=dbus", "BusName=org.x.T", "ExecStart=/usr/bin/t"]);
+    has(&of("t", false, "type = \"forking\"\npidfile = \"/run/t.pid\"\nrun = \"t\"\nstop = \"t -k\"\n").0, &["Type=forking", "PIDFile=/run/t.pid", "ExecStop=t -k"]);
+    has(&of("t", false, "type = \"oneshot\"\nrun = \"t\"\n").0, &["Type=oneshot", "RemainAfterExit=yes", "TimeoutStartSec=300"]);
+    has(&of("t", false, "needs = [\"db\"]\n").0, &["ExecStart=/usr/bin/true", "RemainAfterExit=yes"]);
+    has(&of("net", false, "run = \"n\"\nprovides = [\"network\", \"wifi\"]\nready = \"notify\"\nwatchdog = 30\n").0, &["Type=notify", "Wants=network.target", "Before=network.target", "Alias=wifi.service", "WatchdogSec=30"]);
+    let (u, made) = of("t", false, "run = \"t\"\nlisten = [\"/run/t.sock\", \"udp:53\", \"631\"]\non-demand = true\nlisten-group = \"g\"\n");
+    has(&u, &["Requires=t.socket", "Also=t.socket"]);
+    assert!(!u.contains("WantedBy"));
+    has(text(&made, "usr/lib/systemd/system/t.socket"), &["ListenStream=/run/t.sock", "ListenDatagram=53", "ListenStream=631", "SocketMode=0666", "SocketGroup=g", "WantedBy=sockets.target"]);
+    has(&of("g@", false, "run = \"agetty {arg} 100%\"\nlogin-line = \"{arg}\"\nneeds = [\"x@{arg}\"]\nstop-children = false\n").0, &["ExecStart=agetty %i 100%%", "UtmpIdentifier=%i", "Wants=x@%i.service", "WantedBy=getty.target", "KillMode=process"]);
+    has(&of("t", true, "run = \"~/bin/t\"\nafter = [\"network\"]\nlog = \"file\"\n").0, &["ExecStart=%h/bin/t", "WantedBy=default.target", "StandardOutput=append:%h/.t.log"]);
+}
+
+/// The bash line that passes a message on is run, with a systemd-notify of
+/// our own in PATH.
+#[test]
+fn a_message_on_a_descriptor_reaches_systemd() {
+    let dir = scratch("fd");
+    program_file(&dir.join("bin/systemd-notify"), &format!("#!/bin/sh\necho \"$1\" >{}/told\n", dir.display()));
+    let s = service("t", &format!("run = [\"sh\", \"-c\", \"echo >&5; exec 5>&-; until [ -e {0}/told ]; do sleep 0.01; done; echo $$ >{0}/pid\"]\nready = \"fd:5\"\n", dir.display()));
+    let made = make("systemd", &s, &BTreeSet::new()).unwrap();
+    let unit = text(&made, "usr/lib/systemd/system/t.service");
+    assert!(unit.contains("\nType=notify\nNotifyAccess=all\n"));
+    let words = systemd_words(unit.lines().find_map(|l| l.strip_prefix("ExecStart=")).unwrap());
+    let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap());
+    let mut child = Command::new(&words[0]).args(&words[1..]).env("PATH", path).spawn().unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(dir.join("told")).unwrap(), "--ready\n");
+    assert_eq!(std::fs::read_to_string(dir.join("pid")).unwrap().trim(), child.id().to_string());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_package_s_own_unit_wins() {
+    let dir = scratch("unit");
+    let units = dir.join("usr/lib/systemd/system");
+    std::fs::create_dir_all(dir.join("usr/lib/supervisor")).unwrap();
+    std::fs::create_dir_all(&units).unwrap();
+    for (name, run) in [("foo", "foo"), ("polkitd", "sh -c 'mkdir -p /run/p; exec /usr/lib/polkitd --no-debug'"), ("bar", "/usr/bin/bar"), ("scan", "sh -c 'foo --scan'")] {
+        std::fs::write(dir.join(format!("usr/lib/supervisor/{name}.toml")), format!("run = \"{run}\"\n")).unwrap();
+    }
+    std::fs::write(units.join("foo.service"), "mine").unwrap();
+    std::fs::write(units.join("polkit.service"), "[Service]\nExecStart=-/usr/lib/polkitd\n").unwrap();
+    std::fs::write(units.join("bar@.service"), "[Service]\nExecStart=/usr/bin/bar %i\n").unwrap();
+    assert!(add(&dir, &INITS.map(String::from)).is_ok() && !units.join("bar.service").exists());
+    assert_eq!(add(&dir, &["systemd".to_string()]).unwrap(), [""; 0]);
+    assert_eq!(std::fs::read_to_string(units.join("foo.service")).unwrap(), "mine");
+    assert_eq!(std::fs::read_link(units.join("polkitd.service")).unwrap(), Path::new("polkit.service"));
+    assert!(units.join("bar.service").is_file() && units.join("scan.service").is_file());
     std::fs::remove_dir_all(&dir).unwrap();
 }
