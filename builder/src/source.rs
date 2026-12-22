@@ -128,7 +128,7 @@ fn listed(b: &BuildFile, arch: &str, strict: bool) -> Result<Vec<(Source, Vec<(&
 /// that are already there.
 pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<()> {
     std::fs::create_dir_all(place.cache)?;
-    for (s, _) in listed(b, arch, !update)? {
+    for (s, sums) in listed(b, arch, !update)? {
         let path = place.path(&s);
         match s.kind {
             Kind::Local => {
@@ -138,7 +138,13 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
             }
             Kind::Url => {
                 if path.is_file() {
-                    continue;
+                    // One beside the build file is the user's own.
+                    if !path.starts_with(place.cache) || matches(&path, &sums)? {
+                        continue;
+                    }
+                    // A server's bad moment would otherwise fail every build after it.
+                    eprintln!("  {} in the source cache doesn't match its checksum: fetching it again", s.name);
+                    std::fs::remove_file(&path)?;
                 }
                 eprintln!("  fetching {}", s.name);
                 let part = place.cache.join(format!("{}.part", s.name));
@@ -174,6 +180,16 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
         }
     }
     Ok(())
+}
+
+/// Whether a downloaded file has the checksums the build file gives.
+fn matches(path: &Path, sums: &[(&'static str, String)]) -> Result<bool> {
+    for (kind, want) in sums.iter().filter(|(_, want)| want != "SKIP") {
+        if hash(kind, std::fs::File::open(path)?)? != want.to_lowercase() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn git(repo: &Path) -> Command {
@@ -362,6 +378,7 @@ fn hash(kind: &str, mut data: impl Read) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn reads_source_entries() {
@@ -383,6 +400,33 @@ mod tests {
         assert_eq!(hash("sha256", &b"abc"[..]).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         assert_eq!(hash("md5", &b"abc"[..]).unwrap(), "900150983cd24fb0d6963f7d28e17f72");
         assert!(hash("b2", &b"abc"[..]).unwrap().starts_with("ba80a53f981c4d0d"));
+    }
+
+    #[test]
+    fn a_cached_file_with_a_wrong_checksum_is_fetched_again() {
+        let root = std::env::temp_dir().join(format!("package-build-cache-{}", std::process::id()));
+        let (dir, cache) = (root.join("dir"), root.join("cache"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.txt", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            let _ = c.read(&mut [0; 4096]);
+            c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+        });
+        let sum = hash("sha256", &b"abc"[..]).unwrap();
+        let b = BuildFile { fields: vec![("source".into(), url), ("sha256sums".into(), sum)], ..Default::default() };
+        let place = Place { dir: &dir, cache: &cache };
+        std::fs::write(cache.join("a.txt"), "a robot check").unwrap();
+        fetch(&b, "x86_64", &place, false).unwrap();
+        assert_eq!(std::fs::read_to_string(cache.join("a.txt")).unwrap(), "abc");
+        verify(&b, "x86_64", &place).unwrap();
+        std::fs::write(dir.join("a.txt"), "mine").unwrap();
+        fetch(&b, "x86_64", &place, false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "mine");
+        assert!(verify(&b, "x86_64", &place).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
