@@ -1,4 +1,4 @@
-//! runit: a service directory in etc/sv, where Void, Debian and Artix-style
+//! runit: a service directory in etc/sv, where Void and Debian
 //! runit systems and their manuals have them.
 
 use super::{Body, Kind, Log, Made, Ready, Restart, Service, number, program, shell};
