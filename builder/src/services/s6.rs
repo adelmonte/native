@@ -13,7 +13,7 @@ pub const SAME: &[&str] = &[
 pub const NOTES: &[(&str, &str)] = &[
     ("type=forking", "a shell stays in its place and follows the process in the pidfile"),
     ("pidfile", "the process in it isn't s6's own child"),
-    ("stop", "for a daemon left out, it gets the stop signal"),
+    ("stop", "for a daemon, a shell stays in its place and runs it when s6 says TERM; when it fails, the stop signal follows"),
     ("needs", "one outside this package is in wants.d/needs: s6-services makes it a dependency when it's there"),
     ("wants", "s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency"),
     ("after", "s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency"),
@@ -111,10 +111,21 @@ pub fn make(s: &Service, with: &BTreeSet<String>) -> Vec<Made> {
         }
     }
     out += &setup;
-    out += &if s.kind == Kind::Forking { shell::follow(&plain, &start(run), &shell::word(&plain, s.pidfile.as_ref().unwrap())) } else { format!("exec {tell}{}\n", start(run)) };
+    let stop = s.stop.as_ref().map(|c| start(c));
+    let pidfile = s.pidfile.as_ref().map(|p| shell::word(&plain, p));
+    out += &match (&pidfile, &stop) {
+        (Some(p), _) if s.kind == Kind::Forking => shell::follow(&plain, &start(run), p, stop.as_deref()),
+        (_, Some(stop)) => shell::attend(&plain, &format!("{tell}{}", start(run)), stop),
+        _ => format!("exec {tell}{}\n", start(run)),
+    };
     made.push(program(format!("{dir}/run"), out));
 
     let mut finish = "#!/bin/sh\n# Run when it has ended, with its exit code, signal, name and process group.\n".to_string();
+    // Only a kill ends the shell in the program's place before the program.
+    if s.kind == Kind::Forking || s.stop.is_some() {
+        let file = if s.kind == Kind::Forking { pidfile.as_deref().unwrap() } else { "main.pid" };
+        finish += &format!("[ \"$1\" -lt 256 ] || kill -KILL $(cat {file}) 2>/dev/null\n");
+    }
     if s.stop_children {
         finish += "kill -TERM -- \"-$4\" 2>/dev/null\n";
     }
@@ -143,7 +154,8 @@ pub fn make(s: &Service, with: &BTreeSet<String>) -> Vec<Made> {
     if s.stop_children {
         made.push(file(format!("{dir}/flag-timeout-killpg"), ""));
     }
-    if s.stop_signal != "TERM" {
+    // The shell in its place takes TERM, and sends the right one.
+    if s.stop_signal != "TERM" && s.stop.is_none() && s.kind != Kind::Forking {
         made.push(file(format!("{dir}/down-signal"), format!("SIG{}\n", s.stop_signal)));
     }
     if let Some(sig) = s.reload_signal.as_ref().filter(|r| *r != "HUP") {

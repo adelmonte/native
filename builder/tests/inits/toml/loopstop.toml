@@ -1,0 +1,5 @@
+run = "sh -c 'echo x >> /run/t/loopstop.runs; exit 1'"
+stop = "sh -c 'echo stop >>/run/t/loopstop.stop'"
+restart-delay = 0.2
+restart-limit = 3
+log = "none"

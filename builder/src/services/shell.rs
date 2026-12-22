@@ -124,10 +124,38 @@ pub fn poll(s: &Service) -> String {
 }
 
 /// A forking daemon under an init that can't follow one: start it, then stay
-/// as long as the process in its pidfile does, passing the stop signal on.
-pub fn follow(s: &Service, start: &str, pidfile: &str) -> String {
-    let sig = &s.stop_signal;
+/// as long as the process in its pidfile does, passing signals on. `stop` is
+/// what runs for TERM.
+pub fn follow(s: &Service, start: &str, pidfile: &str, stop: Option<&str>) -> String {
     format!(
-        "rm -f {pidfile}\n({start}) || exit\nuntil [ -s {pidfile} ]; do sleep 0.1; done\nread -r pid _ <{pidfile}\ntrap 'kill -{sig} \"$pid\"' TERM\nwhile kill -0 \"$pid\" 2>/dev/null; do\n\tsleep 1 &\n\twait $!\ndone\n"
+        "rm -f {pidfile}\n({start}) || exit\nuntil [ -s {pidfile} ]; do sleep 0.1; done\nread -r pid _ <{pidfile}\n{}while kill -0 \"$pid\" 2>/dev/null; do\n\tsleep 1 &\n\twait $!\ndone\n",
+        traps(s, stop)
     )
+}
+
+/// A daemon with a stop command under an init that only sends signals: a shell
+/// stays in its place, and runs the command for TERM.
+pub fn attend(s: &Service, start: &str, stop: &str) -> String {
+    // In the background a shell takes a program's input, and has it ignore two signals.
+    let (keep, give) = if s.console { ("exec 9<&0\n", " <&9 9<&-") } else { ("", "") };
+    format!(
+        "{keep}env --default-signal=INT,QUIT {start}{give} &\npid=$!\necho $pid >main.pid\n{}while :; do\n\twait \"$pid\"\n\tcode=$?\n\tkill -0 \"$pid\" 2>/dev/null || exit $code\ndone\n",
+        traps(s, Some(stop))
+    )
+}
+
+/// What the shell in a daemon's place does with the signals it gets. A stop
+/// command that fails leaves it to the signal.
+fn traps(s: &Service, stop: Option<&str>) -> String {
+    let sig = &s.stop_signal;
+    let mut out = match stop {
+        Some(stop) => format!("stop() {{\n(\nexport MAINPID=\"$pid\"\nexec {stop}\n) || kill -{sig} \"$pid\"\n}}\ntrap stop TERM\n"),
+        None => format!("trap 'kill -{sig} \"$pid\"' TERM\n"),
+    };
+    let mut others = vec!["HUP", "INT", "QUIT", "USR1", "USR2", "ALRM"];
+    if let Some(r) = s.reload_signal.as_deref().filter(|r| *r != "TERM" && !others.contains(r)) {
+        others.push(r);
+    }
+    out += &format!("for sig in {}; do trap \"kill -$sig $pid\" \"$sig\"; done\n", others.join(" "));
+    out
 }

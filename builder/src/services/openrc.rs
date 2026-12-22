@@ -5,12 +5,13 @@ use super::{Kind, Log, Made, Ready, Restart, Service, program, shell};
 
 #[cfg(test)]
 pub const SAME: &[&str] = &[
-    "description", "type", "run", "stop", "pidfile", "wants", "after", "provides", "restart-delay", "restart-limit", "stop-timeout", "stop-signal", "user", "group", "working-dir", "env", "env-file",
+    "description", "type", "run", "pidfile", "wants", "after", "provides", "restart-delay", "restart-limit", "stop-timeout", "stop-signal", "user", "group", "working-dir", "env", "env-file",
     "max-open-files", "nice", "reload-signal", "memory-max", "cpu-weight", "max-processes",
 ];
 
 pub const NOTES: &[(&str, &str)] = &[
     ("needs", "one that isn't installed doesn't keep this one from starting"),
+    ("stop", "for a daemon, supervise-daemon starts the program again when the command goes on for longer than restart-delay after it has ended; that one gets the signal"),
     ("restart=on-failure", "supervise-daemon also restarts it after a clean exit"),
     ("restart=never", "started without a supervisor"),
     ("ready=fd:", "the message has to end in a newline"),
@@ -203,8 +204,8 @@ pub fn make(s: &Service) -> Vec<Made> {
         }
         (_, _) => {
             if let Some(stop) = &s.stop {
-                let pid = if supervised { "$(service_get_value child_pid)" } else { "$(cat \"$pidfile\")" };
-                out += &format!("\n# Its own stop command first; the signal is for what is left.\nstop_pre() {{\nexport MAINPID=\"{pid}\"\n{}\nreturn 0\n}}\n", body(stop));
+                let pid = if supervised { "MAINPID=$(service_get_value child_pid)" } else { "read -r MAINPID _ <\"$pidfile\"" };
+                out += &format!("\n# Its own stop command first; the signal is for what is left.\nstop_pre() {{\n{pid}\nexport MAINPID\n{}\nreturn 0\n}}\n", body(stop));
             }
             if let (true, Some(sig)) = (supervised, &s.reload_signal) {
                 out += &format!("\nreload() {{\n\tebegin \"Reloading $RC_SVCNAME\"\n\tsupervise-daemon \"$RC_SVCNAME\" --signal {sig}\n\teend $?\n}}\n");

@@ -25,5 +25,15 @@ checks() {
 	reload plain; sleep 0.5; ok "reload USR1" 'grep -q USR1 /run/t/plain.sig'
 	c=$(cat /run/t/forker.pid); ok "forking daemon runs" "kill -0 $c"; stop forker; sleep 1.5; ok "forking daemon stops" "! kill -0 $c"
 	c=$(cat /run/t/plain.child); stop plain; sleep 1; ok "stop: plain and its child gone" "! alive plain.pid && ! kill -0 $c"
+	ok "a crash with a stop command ($(wc -l </run/t/loopstop.runs) runs, limit 3)" '[ "$(wc -l </run/t/loopstop.runs)" = 4 ] && [ ! -e /run/t/loopstop.stop ]'
+	reload stopper; sleep 0.5; ok "reload HUP, with a stop command" 'grep -q HUP /run/t/stopper.sig && alive stopper.pid'
+	old=$(cat /run/t/stopper.pid); kill -9 $old; wait_for "[ \$(cat /run/t/stopper.pid) != $old ]"; sleep 1
+	ok "restarted after kill -9, without the stop command" "[ \$(cat /run/t/stopper.pid) != $old ] && alive stopper.pid && [ ! -e /run/t/stopper.stop ]"
+	for s in stopper forkstopper; do
+		c=$(cat /run/t/$s.pid) n=$(wc -l </run/t/$s.runs); stop $s; sleep 3
+		ok "$s: its command, to the end, with its pid ($(tr '\n' ' ' </run/t/$s.stop))" "[ \"\$(cat /run/t/$s.stop)\" = \"\$(printf 'stop $c\ncleared')\" ] && ! kill -0 $c && [ \$(wc -l </run/t/$s.runs) = $n ]"
+	done
+	# runit has no timeout of its own.
+	[ $INIT = runit ] || { c=$(cat /run/t/stubborn.pid); stop stubborn; sleep 4; ok "killed when its command doesn't stop it" "! kill -0 $c && [ \$(cat /run/t/stubborn.pid) = $c ]"; }
 	stop worker; sleep 1; ok "stop with INT" 'grep -q INT /run/t/worker.sig && ! alive worker.pid'
 }

@@ -353,7 +353,7 @@ fn a_padded_pid_is_followed() {
     let pidfile = dir.join("pid");
     let start = format!("sh -c 'sleep 60 >/dev/null 2>&1 & printf \"%10d\\n\" $! >{0}'", pidfile.display());
     let s = service("t", "type = \"forking\"\npidfile = \"/x\"\nrun = \"t\"\n");
-    let mut sh = Command::new("sh").arg("-c").arg(shell::follow(&s, &start, &pidfile.display().to_string())).spawn().unwrap();
+    let mut sh = Command::new("sh").arg("-c").arg(shell::follow(&s, &start, &pidfile.display().to_string(), None)).spawn().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert!(sh.try_wait().unwrap().is_none(), "it left while the daemon ran");
     let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
@@ -397,4 +397,58 @@ fn a_package_s_own_unit_wins() {
     assert_eq!(std::fs::read_link(units.join("polkitd.service")).unwrap(), Path::new("polkit.service"));
     assert!(units.join("bar.service").is_file() && units.join("scan.service").is_file());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Under s6 a shell runs the stop command, with the program's pid; a program
+/// that ends by itself ends the shell with its code, and without the command.
+#[test]
+fn a_stop_command_where_only_signals_are_sent() {
+    let dir = scratch("attend");
+    let said = dir.join("said");
+    let s = service("t", &format!("run = [\"sh\", \"-c\", \"trap 'echo int >>{0}; exit 0' INT; while :; do sleep 0.1; done\"]\nstop = \"x\"\n", said.display()));
+    let start = |program: &str, stop: &str| Command::new("sh").arg("-c").arg(shell::attend(&s, program, stop)).current_dir(&dir).spawn().unwrap();
+    let words = shell::words(&s, s.run.as_ref().unwrap());
+    let stop = format!("sh -c 'kill -INT $MAINPID; sleep 0.5; echo cleared >>{}'", said.display());
+    let mut sh = start(&words, &stop);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    unsafe { libc::kill(sh.id() as i32, libc::SIGTERM) };
+    sh.wait().unwrap();
+    assert_eq!(std::fs::read_to_string(&said).unwrap(), "int\ncleared\n");
+    // A stop command that fails: the stop signal does it.
+    let mut sh = start("sh -c 'trap \"exit 4\" TERM; while :; do sleep 0.1; done'", "false");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    unsafe { libc::kill(sh.id() as i32, libc::SIGTERM) };
+    assert_eq!(sh.wait().unwrap().code(), Some(4));
+    std::fs::remove_file(&said).unwrap();
+    assert_eq!(start("sh -c 'exit 78'", &stop).wait().unwrap().code(), Some(78));
+    assert!(!said.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn every_init_runs_a_stop_command_and_tells_it_the_pid() {
+    let none = BTreeSet::new();
+    let daemon = service("t", "run = \"t\"\nstop = \"t -k\"\nstop-signal = \"INT\"\n");
+    let forking = service("t", "type = \"forking\"\npidfile = \"/run/t.pid\"\nrun = \"t\"\nstop = \"t -k\"\n");
+    let (d, f) = (dinit::make(&daemon, &none), dinit::make(&forking, &none));
+    assert!(text(&d, "usr/lib/dinit.d/scripts/t.start").contains("echo $$ >/run/dinit-t.pid\n"));
+    assert!(text(&d, "usr/lib/dinit.d/scripts/t.stop").contains("read -r MAINPID _ </run/dinit-t.pid\nexport MAINPID\n"));
+    assert!(text(&f, "usr/lib/dinit.d/scripts/t.stop").contains("read -r MAINPID _ </run/t.pid\n"));
+    assert!(!text(&f, "usr/lib/dinit.d/scripts/t.start").contains("$$"));
+    let at = service("t@", "run = \"t {arg}\"\nstop = \"t -k\"\n");
+    assert!(text(&dinit::make(&at, &none), "usr/lib/dinit.d/scripts/t.start").contains("echo $$ >/run/dinit-t@\"$arg\".pid\n"));
+
+    let (d, f) = (runit::make(&daemon), runit::make(&forking));
+    assert!(text(&d, "etc/sv/t/control/t").contains("pid=${1:-$(cat supervise/pid)}\nexport MAINPID=\"$pid\"\n"));
+    assert!(text(&f, "etc/sv/t/control/t").contains("read -r MAINPID _ </run/t.pid\n"));
+
+    let (d, f) = (s6::make(&daemon, &none), s6::make(&forking, &none));
+    for made in [&d, &f] {
+        assert!(text(made, "usr/share/s6-rc/sources/t/run").contains("trap stop TERM\n"));
+        assert!(!made.iter().any(|m| m.path.ends_with("/down-signal")));
+    }
+    assert!(text(&f, "usr/share/s6-rc/sources/t/finish").contains("$(cat /run/t.pid)"));
+
+    assert!(text(&openrc::make(&daemon), "etc/init.d/t").contains("MAINPID=$(service_get_value child_pid)\nexport MAINPID\n"));
+    assert!(text(&openrc::make(&forking), "etc/init.d/t").contains("read -r MAINPID _ <\"$pidfile\"\nexport MAINPID\n"));
 }

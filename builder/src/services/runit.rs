@@ -4,12 +4,13 @@
 use super::{Body, Kind, Log, Made, Ready, Restart, Service, number, program, shell};
 
 #[cfg(test)]
-pub const SAME: &[&str] = &["description", "run", "stop", "restart-delay", "give-up-codes", "stop-signal", "user", "group", "working-dir", "env", "env-file", "max-open-files", "nice", "reload-signal", "login-line"];
+pub const SAME: &[&str] = &["description", "run", "restart-delay", "give-up-codes", "stop-signal", "user", "group", "working-dir", "env", "env-file", "max-open-files", "nice", "reload-signal", "login-line"];
 
 pub const NOTES: &[(&str, &str)] = &[
     ("type=oneshot", "runit only has daemons: after its command it sleeps, so that it counts as up"),
     ("type=forking", "a shell stays in its place and follows the process in the pidfile"),
     ("pidfile", "the process in it isn't runit's own child"),
+    ("stop", "for a daemon, runit doesn't take note that the program has ended before the command has"),
     ("needs", "waited for when it's enabled; it isn't started otherwise, and stopping it doesn't stop this one"),
     ("wants", "waited for when it's enabled; it isn't started otherwise"),
     ("after", "waited for when it's enabled"),
@@ -84,7 +85,7 @@ pub fn make(s: &Service) -> Vec<Made> {
         }
         (Some(run), Kind::Forking) => {
             let pidfile = shell::word(s, s.pidfile.as_ref().unwrap());
-            out += &format!(": >supervise/started\n{setup}{}", shell::follow(s, &start(run), &pidfile));
+            out += &format!(": >supervise/started\n{setup}{}", shell::follow(s, &start(run), &pidfile, None));
         }
         (Some(run), Kind::Daemon) => {
             let mut ready = String::new();
@@ -130,15 +131,21 @@ pub fn make(s: &Service) -> Vec<Made> {
         made.push(program(format!("{dir}/check"), format!("{}{c}", head("Whether it's ready, for sv start and sv check."))));
     }
     // control/t runs in place of the TERM signal; when it fails, TERM is sent.
+    // runit gives it the program's pid only since 2.3.0.
+    let pid = "pid=${1:-$(cat supervise/pid)}\n";
+    if let (Some(stop), Kind::Forking) = (&s.stop, s.kind) {
+        let pidfile = shell::word(s, s.pidfile.as_ref().unwrap());
+        made.push(program(format!("{dir}/control/t"), format!("{}read -r MAINPID _ <{pidfile}\nexport MAINPID\n{setup}exec {}\n", head("Stops it."), start(stop))));
+    }
     if s.kind == Kind::Daemon && s.run.is_some() {
         let group = if s.stop_children { "-" } else { "" };
         if let Some(stop) = &s.stop {
-            made.push(program(format!("{dir}/control/t"), format!("{}export MAINPID=\"$1\"\n{setup}exec {}\n", head("Stops it."), start(stop))));
+            made.push(program(format!("{dir}/control/t"), format!("{}{pid}export MAINPID=\"$pid\"\n{setup}exec {}\n", head("Stops it."), start(stop))));
         } else if s.stop_children || s.stop_signal != "TERM" {
-            made.push(program(format!("{dir}/control/t"), format!("{}kill -{} -- \"{group}$1\"\n", head("Stops it."), s.stop_signal)));
+            made.push(program(format!("{dir}/control/t"), format!("{}{pid}kill -{} -- \"{group}$pid\"\n", head("Stops it."), s.stop_signal)));
         }
         if let Some(sig) = s.reload_signal.as_ref().filter(|r| *r != "HUP") {
-            made.push(program(format!("{dir}/control/h"), format!("{}kill -{sig} \"$1\"\n", head("sv reload."))));
+            made.push(program(format!("{dir}/control/h"), format!("{}{pid}kill -{sig} \"$pid\"\n", head("sv reload."))));
         }
     }
     let logged = s.log == Log::Syslog && !s.console && !s.is_syslog() && s.run.is_some();

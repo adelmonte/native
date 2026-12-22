@@ -1,5 +1,5 @@
 INIT=dinit; . $W/rt/common.sh
-mkdir -p /etc/dinit.d/boot.d; for s in worker plain filer afterfiler notifier forker quitter giveup crasher; do : >/etc/dinit.d/boot.d/$s; done
+mkdir -p /etc/dinit.d/boot.d; for s in worker plain filer afterfiler notifier forker quitter giveup crasher stopper forkstopper loopstop stubborn; do : >/etc/dinit.d/boot.d/$s; done
 printf 'type=internal\nwaits-for.d=boot.d\nwaits-for: inst@a1\n' >/etc/dinit.d/boot
 dinitcheck=$(dinit-check worker plain filer forker inst@a1 2>&1); echo "dinit-check: $dinitcheck"
 env --default-signal dinit -s -p /run/dctl -l /run/dinit.log >/run/dinit.out 2>&1 & 

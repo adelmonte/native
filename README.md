@@ -245,6 +245,12 @@ template (`getty@.toml`) gives one file, `getty` for dinit and `getty@` for
 the others. Every file says at its top what its init does differently, for the
 keys the service sets and for init-sv's defaults:
 
+A daemon's `stop` command finds the program's process ID in `$MAINPID` under
+each of them, as with init-sv. dinit doesn't give one, so there the script that
+starts the program writes it to `/run/dinit-NAME.pid`; for a `forking` service
+it comes from the `pidfile`. The command runs when the service is stopped, not
+after a crash.
+
 A unit the package brings itself wins, also under another name: when upstream's
 `polkit.service` starts the program of the service `polkitd`, `polkitd.service`
 is only a link to it. `needs = ["early"]` and the names of other boot steps
@@ -258,7 +264,7 @@ are left out, systemd has done those before any ordinary service; `dbus`,
 | `description` | same | same | same | same | same |
 | `type` | same | same | `oneshot`: approximated (runit only has daemons: after its command it sleeps, so that it counts as up); `forking`: approximated (a shell stays in its place and follows the process in the pidfile) | `forking`: approximated (a shell stays in its place and follows the process in the pidfile) | same |
 | `run` | same | same | same | same | same |
-| `stop` | same | same | same | approximated (for a daemon left out, it gets the stop signal) | approximated (for a daemon, the stop signal follows as soon as the command ends) |
+| `stop` | same | approximated (for a daemon, supervise-daemon starts the program again when the command goes on for longer than restart-delay after it has ended; that one gets the signal) | approximated (for a daemon, runit doesn't take note that the program has ended before the command has) | approximated (for a daemon, a shell stays in its place and runs it when s6 says TERM; when it fails, the stop signal follows) | approximated (for a daemon, the stop signal follows as soon as the command ends) |
 | `pidfile` | same | same | approximated (the process in it isn't runit's own child) | approximated (the process in it isn't s6's own child) | same |
 | `needs` | approximated (one that isn't installed doesn't keep this one from starting) | approximated (one that isn't installed doesn't keep this one from starting) | approximated (waited for when it's enabled; it isn't started otherwise, and stopping it doesn't stop this one) | approximated (one outside this package is in wants.d/needs: s6-services makes it a dependency when it's there) | approximated (one from another package that isn't installed doesn't keep this one from starting) |
 | `wants` | same | same | approximated (waited for when it's enabled; it isn't started otherwise) | approximated (s6-rc has no weak dependencies: in wants.d, and s6-services makes one that is enabled a dependency) | same |

@@ -1,0 +1,5 @@
+type = "forking"
+run = "sh -c '/run/t/probe forkstopper >/dev/null 2>&1 </dev/null & echo $! > /run/t/forkstopper.pid'"
+pidfile = "/run/t/forkstopper.pid"
+stop = ["sh", "-c", 'echo "stop $MAINPID" >>/run/t/forkstopper.stop; kill -TERM $MAINPID; sleep 0.5; echo cleared >>/run/t/forkstopper.stop']
+log = "none"

@@ -1,0 +1,6 @@
+description = "a stop command that has more to do once the program has ended"
+run = "/run/t/probe stopper"
+stop = ["sh", "-c", 'echo "stop $MAINPID" >>/run/t/stopper.stop; kill -INT $MAINPID; sleep 0.5; echo cleared >>/run/t/stopper.stop']
+reload-signal = "HUP"
+restart-delay = 2
+log = "none"

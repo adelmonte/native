@@ -60,7 +60,17 @@ pub fn make(s: &Service, with: &BTreeSet<String>) -> Vec<Made> {
     // A description is lines: a word with a newline needs a script, and so
     // does what only a shell can do.
     let lines = s.run.iter().chain(&s.stop).flatten().chain(s.env.iter().map(|(_, v)| v)).any(|w| w.contains(['\n', '\r']));
-    let script = lines || polled || s.group.is_some() || s.env_file.is_some();
+    // dinit doesn't tell a stop command which process it is: the script that
+    // starts the program writes it down.
+    let main = match (&s.stop, s.kind) {
+        (Some(_), Kind::Daemon) => {
+            let at = if s.user_mode { "\"${XDG_RUNTIME_DIR:-$HOME}\"" } else { "/run" };
+            Some(format!("{at}/dinit-{base}{}.pid", if s.template() { "@\"$arg\"" } else { "" }))
+        }
+        (Some(_), Kind::Forking) => s.pidfile.as_ref().map(|p| shell::word(s, p)),
+        _ => None,
+    };
+    let script = main.is_some() || lines || polled || s.group.is_some() || s.env_file.is_some();
     let kind = match (&s.run, s.kind) {
         (None, _) => "internal",
         (_, Kind::Daemon) => "process",
@@ -73,7 +83,12 @@ pub fn make(s: &Service, with: &BTreeSet<String>) -> Vec<Made> {
             let end = if key == "command" { "start" } else { "stop" };
             let path = format!("{top}/scripts/{base}.{end}");
             let arg = if s.template() { "arg=$1\n" } else { "" };
-            more.push(program(&path, format!("#!/bin/sh\n# Made by package-build from {}\n{arg}{}{poll}exec {}{}\n", s.from, shell::setup(s), shell::prefix(s), shell::words(s, argv))));
+            let pid = match &main {
+                Some(p) if key == "stop-command" => format!("read -r MAINPID _ <{p}\nexport MAINPID\n"),
+                Some(p) if s.kind == Kind::Daemon => format!("echo $$ >{p}\n"),
+                _ => String::new(),
+            };
+            more.push(program(&path, format!("#!/bin/sh\n# Made by package-build from {}\n{arg}{pid}{}{poll}exec {}{}\n", s.from, shell::setup(s), shell::prefix(s), shell::words(s, argv))));
             format!("/{path}{}", if s.template() { " ${1}" } else { "" })
         } else {
             let mut words: Vec<String> = vec![];

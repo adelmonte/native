@@ -1,0 +1,6 @@
+description = "its stop command doesn't stop it: killed after the timeout"
+run = "/run/t/probe stubborn"
+stop = "true"
+stop-timeout = 2
+stop-children = false
+log = "none"
