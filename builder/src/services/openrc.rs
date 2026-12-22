@@ -19,7 +19,7 @@ pub const NOTES: &[(&str, &str)] = &[
     ("restart-delay-max", "the delay grows by a step each time, it doesn't double"),
     ("log=file", "in /var/log/<name>.log, or ~/.<name>.log for a user's; it isn't rotated"),
     ("console", "for a daemon left out, there is no console to hold"),
-    ("stop-children", "true reaches the process group only, not a child that left it"),
+    ("stop-children=true", "reaches the process group only, not a child that left it"),
     ("give-up-codes", "left out, it is restarted up to the limit"),
     ("watchdog", "left out"),
     ("out-of-memory", "left out"),

@@ -376,7 +376,7 @@ impl Service {
             let is_default = !self.given.contains_key(key);
             let Some(given) = self.given.get(key).cloned().or(default) else { continue };
             let about = self.kind != Kind::Oneshot || !how.starts_with("for a daemon");
-            if about && value.is_none_or(|v| given.as_str().is_some_and(|g| g.starts_with(v))) {
+            if about && value.is_none_or(|v| given.as_str().map_or(given.to_string(), String::from).starts_with(v)) {
                 let shown = given.to_string().replace('\n', " ");
                 let shown = if shown.chars().count() > 60 { "...".into() } else { shown };
                 let by_default = if is_default { " (init-sv's default)" } else { "" };

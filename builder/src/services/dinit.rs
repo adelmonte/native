@@ -18,7 +18,7 @@ pub const NOTES: &[(&str, &str)] = &[
     ("log=syslog", "kept in memory instead (dinitctl catlog)"),
     ("log=file", "in /var/log/dinit-<name>.log, or ~/.dinit-<name>.log for a user's; it isn't rotated"),
     ("max-processes", "counted per user, not for the service"),
-    ("stop-children", "true reaches the process group only, not a child that left it"),
+    ("stop-children=true", "reaches the process group only, not a child that left it"),
     ("provides", "dinit has no other names: put a service of that name in /etc/dinit.d, with type = internal and depends-on: this one"),
     ("give-up-codes", "left out, it is restarted up to the limit"),
     ("restart-delay-max", "left out, the delay stays the same"),

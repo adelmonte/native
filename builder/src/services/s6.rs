@@ -25,7 +25,7 @@ pub const NOTES: &[(&str, &str)] = &[
     ("log=file", "in /var/log/<name>.log, or ~/.<name>.log for a user's; it isn't rotated"),
     ("console", "it gets the console, without waiting for another that has it"),
     ("max-processes", "counted per user, not for the service"),
-    ("stop-children", "true reaches the process group only, not a child that left it"),
+    ("stop-children=true", "reaches the process group only, not a child that left it"),
     ("login-line", "left out, the login record stays until the next login"),
     ("watchdog", "left out"),
     ("memory-max", "left out"),
