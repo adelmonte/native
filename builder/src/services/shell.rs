@@ -128,6 +128,6 @@ pub fn poll(s: &Service) -> String {
 pub fn follow(s: &Service, start: &str, pidfile: &str) -> String {
     let sig = &s.stop_signal;
     format!(
-        "rm -f {pidfile}\n({start}) || exit\nuntil [ -s {pidfile} ]; do sleep 0.1; done\npid=$(cat {pidfile})\ntrap 'kill -{sig} \"$pid\"' TERM\nwhile kill -0 \"$pid\" 2>/dev/null; do\n\tsleep 1 &\n\twait $!\ndone\n"
+        "rm -f {pidfile}\n({start}) || exit\nuntil [ -s {pidfile} ]; do sleep 0.1; done\nread -r pid _ <{pidfile}\ntrap 'kill -{sig} \"$pid\"' TERM\nwhile kill -0 \"$pid\" 2>/dev/null; do\n\tsleep 1 &\n\twait $!\ndone\n"
     )
 }

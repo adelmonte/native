@@ -347,6 +347,22 @@ fn a_systemd_unit_says_the_same() {
 /// The bash line that passes a message on is run, with a systemd-notify of
 /// our own in PATH.
 #[test]
+fn a_padded_pid_is_followed() {
+    // Postfix pads the number in its pid file with spaces.
+    let dir = scratch("follow");
+    let pidfile = dir.join("pid");
+    let start = format!("sh -c 'sleep 60 >/dev/null 2>&1 & printf \"%10d\\n\" $! >{0}'", pidfile.display());
+    let s = service("t", "type = \"forking\"\npidfile = \"/x\"\nrun = \"t\"\n");
+    let mut sh = Command::new("sh").arg("-c").arg(shell::follow(&s, &start, &pidfile.display().to_string())).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(sh.try_wait().unwrap().is_none(), "it left while the daemon ran");
+    let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_string();
+    assert!(Command::new("kill").arg(sh.id().to_string()).status().unwrap().success());
+    sh.wait().unwrap();
+    assert!(!PathBuf::from(format!("/proc/{pid}")).exists(), "the daemon was left behind");
+}
+
+#[test]
 fn a_message_on_a_descriptor_reaches_systemd() {
     let dir = scratch("fd");
     program_file(&dir.join("bin/systemd-notify"), &format!("#!/bin/sh\necho \"$1\" >{}/told\n", dir.display()));
