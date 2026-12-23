@@ -319,11 +319,8 @@ fn starts(dir: &Path) -> Result<BTreeMap<String, Result<String, String>>> {
     Ok(out)
 }
 
-/// Write the file for a package's files in `dir`, unless it has names there.
-pub fn add(dir: &Path, package: &str) -> Result<()> {
-    if dir.join(HERE).is_dir() {
-        return Ok(());
-    }
+/// The file for a package's files in `dir`; none where it has no names.
+pub fn text(dir: &Path) -> Result<Option<String>> {
     let (mut from, mut all) = (vec![], vec![]);
     for at in POLICIES {
         let mut files: Vec<_> = std::fs::read_dir(dir.join(at)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "conf")).collect();
@@ -335,14 +332,18 @@ pub fn add(dir: &Path, package: &str) -> Result<()> {
                     all.extend(r);
                     from.push(name);
                 }
-                Err(e) => println!("    warning: {name}: no names for bus-daemon made from it: {e:#}"),
+                Err(e) => eprintln!("    warning: {name}: no names for bus-daemon made from it: {e:#}"),
             }
         }
     }
-    if all.is_empty() {
-        return Ok(());
-    }
-    if let Some(text) = make(&from, &all, &starts(dir)?) {
+    if all.is_empty() { Ok(None) } else { Ok(make(&from, &all, &starts(dir)?)) }
+}
+
+/// Write it, unless the package has names there.
+pub fn add(dir: &Path, package: &str) -> Result<()> {
+    if !dir.join(HERE).is_dir()
+        && let Some(text) = text(dir)?
+    {
         let to = dir.join(HERE).join(format!("{package}.toml"));
         std::fs::create_dir_all(to.parent().unwrap())?;
         std::fs::write(&to, text).with_context(|| format!("writing {}", to.display()))?;

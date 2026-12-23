@@ -125,6 +125,9 @@ enum Cmd {
     Hook {
         file: PathBuf,
     },
+    /// Print the names bus-daemon would get for a package's files in a folder,
+    /// from its policies for dbus-daemon
+    Busnames { dir: PathBuf },
     /// Print what an init-sv service file becomes for dinit, OpenRC, runit, s6 and systemd
     Services {
         /// The service file
@@ -309,6 +312,10 @@ fn run() -> Result<()> {
         }
         Cmd::Hook { file } => {
             print!("{}", pack::hook_toml(&std::fs::read_to_string(&file)?).with_context(|| file.display().to_string())?);
+            Ok(())
+        }
+        Cmd::Busnames { dir } => {
+            print!("{}", busnames::text(&dir)?.unwrap_or_default());
             Ok(())
         }
         Cmd::Services { file, dir, init, user, config } => {

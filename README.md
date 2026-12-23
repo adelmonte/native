@@ -136,6 +136,7 @@ package-build sums [dir]    fetch the sources and print the checksum arrays they
 package-build build [dir]   fetch and check, lay the sources out, run prepare(), build(),
                             check() and each package function, tidy what they installed
                             and pack each package into <name>-<version>-<arch>.native.tar.zst
+package-build busnames <dir>  the names bus-daemon gets for a package's files in dir
 package-build services <file.toml> [dir]
                             the files other inits get from an init-sv service file: printed,
                             or written under dir (--init NAME for one init, --user for a user's service)
