@@ -126,8 +126,13 @@ enum Cmd {
         file: PathBuf,
     },
     /// Print the names bus-daemon would get for a package's files in a folder,
-    /// from its policies for dbus-daemon
-    Busnames { dir: PathBuf },
+    /// from its policies for dbus-daemon, and the services made to start them
+    Busnames {
+        dir: PathBuf,
+        /// Write them there instead, the names as NAME.toml
+        #[arg(long, value_name = "NAME")]
+        write: Option<String>,
+    },
     /// Print what an init-sv service file becomes for dinit, OpenRC, runit, s6 and systemd
     Services {
         /// The service file
@@ -314,8 +319,13 @@ fn run() -> Result<()> {
             print!("{}", pack::hook_toml(&std::fs::read_to_string(&file)?).with_context(|| file.display().to_string())?);
             Ok(())
         }
-        Cmd::Busnames { dir } => {
-            print!("{}", busnames::text(&dir)?.unwrap_or_default());
+        Cmd::Busnames { dir, write } => {
+            if let Some(name) = write {
+                return busnames::add(&dir, &name);
+            }
+            for (path, text) in busnames::files(&dir, "NAME")? {
+                println!("==> /{path}\n{text}");
+            }
             Ok(())
         }
         Cmd::Services { file, dir, init, user, config } => {
@@ -338,11 +348,12 @@ fn run() -> Result<()> {
                 let _ = std::fs::remove_dir_all(d);
             }
             pack::tidy(&dir, &settings, &own, symbols.as_deref())?;
-            if settings.bus_names(&own) {
-                busnames::add(&dir, &name)?;
-            }
             for f in services::add(&dir, settings.inits(&own))? {
                 meta.add("backup", &f);
+            }
+            // After those: its services are for init-sv alone.
+            if settings.bus_names(&own) {
+                busnames::add(&dir, &name)?;
             }
             let p = pack::Pack { name: &name, base: &base, meta: &meta, arch: &arch, dir: &dir, start: path.parent().unwrap(), build_file: &path, out: &out, settings: &settings, epoch };
             println!("{}", p.pack()?.display());

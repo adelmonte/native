@@ -136,7 +136,8 @@ package-build sums [dir]    fetch the sources and print the checksum arrays they
 package-build build [dir]   fetch and check, lay the sources out, run prepare(), build(),
                             check() and each package function, tidy what they installed
                             and pack each package into <name>-<version>-<arch>.native.tar.zst
-package-build busnames <dir>  the names bus-daemon gets for a package's files in dir
+package-build busnames <dir>  the names bus-daemon gets for a package's files in dir, and the services
+                            made to start them: printed, or written there (--write NAME)
 package-build services <file.toml> [dir]
                             the files other inits get from an init-sv service file: printed,
                             or written under dir (--init NAME for one init, --user for a user's service)
@@ -174,7 +175,7 @@ debug_packages = false # true: a package built with options=(debug) also gives <
 checks = true          # warn about files in odd places, small files naming the build directory, a missing license
 compress_threads = 0   # 0: every CPU
 service_inits = ["dinit", "openrc", "runit", "s6"]   # the inits a package's service files are made for ("systemd" can be named too); [] for none
-bus_names = true       # names for bus-daemon, made from a package's policies for dbus-daemon
+bus_names = true       # names for bus-daemon and services to start them, made from a package's files for dbus-daemon
 
 [build.env]            # more variables for the build steps
 GOFLAGS = "-buildmode=pie"
@@ -224,8 +225,19 @@ bus-daemon reads no XML. When a package has a policy for dbus-daemon, in
 may call it, and the service that starts it on demand, where the package has
 one. What bus-daemon's rules can't say (prefixes, paths, who is at the console,
 single methods for a group) is left out so that less is allowed, and named in a
-comment. `options=('!busnames')` turns it off for one package, and a package
-with a file of its own there keeps it.
+comment.
+
+dbus-daemon starts a program when its name is called, by
+`/usr/share/dbus-1/system-services`; bus-daemon has init-sv start a service.
+Where the package has none that runs the same, `package-build` makes one from
+that file's `Exec` and `User`, in `/usr/lib/supervisor`, named as its systemd
+unit or else as the name on the bus. It says at the top what it was made from.
+Nothing enables it: it's started when the name is called, and a program that
+ends isn't started again until the next call. The other inits get no file for
+it; dbus-daemon starts these there.
+
+`options=('!busnames')` turns both off for one package, and a package with a
+file of its own in `/usr/share/bus-daemon/system.d` keeps it and gets neither.
 
 ### Services for every init
 

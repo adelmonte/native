@@ -3,6 +3,9 @@
 //! the policies the package has for dbus-daemon (dbus-1/system.d/*.conf) when
 //! it's packed. Its rules are fewer. What they can't say is left out, always
 //! so that less is allowed, and named in a comment.
+//! dbus-daemon starts programs itself, by dbus-1/system-services; bus-daemon
+//! has init-sv do it. Where the package has no service file for such a name,
+//! one is made from that too. The other inits come with dbus-daemon.
 
 use crate::services::{self, Ready};
 use anyhow::{Context, Result, bail};
@@ -11,6 +14,8 @@ use std::path::Path;
 
 const POLICIES: [&str; 2] = ["usr/share/dbus-1/system.d", "etc/dbus-1/system.d"];
 const HERE: &str = "usr/share/bus-daemon/system.d";
+const STARTS: &str = "usr/share/dbus-1/system-services";
+const SERVICES: &str = "usr/lib/supervisor";
 
 type Attrs = BTreeMap<String, String>;
 
@@ -290,37 +295,86 @@ fn make(from: &[String], rules: &[Rule], starts: &BTreeMap<String, Result<String
     Some(out)
 }
 
-/// The names the package's system-services files say can be started on demand,
-/// each with the service of ours that runs the same.
-fn starts(dir: &Path) -> Result<BTreeMap<String, Result<String, String>>> {
-    let ours: Vec<_> = services::read(dir)?.into_iter().filter(|s| !s.user_mode).collect();
-    let mut out = BTreeMap::new();
-    for e in std::fs::read_dir(dir.join("usr/share/dbus-1/system-services")).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
-        let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)?.trim_start().strip_prefix('=')).map(str::trim).unwrap_or("");
-        let (name, unit, exec) = (get("Name"), get("SystemdService").trim_end_matches(".service"), get("Exec"));
-        let program = exec.split_whitespace().next().and_then(|p| p.rsplit('/').next()).filter(|p| !matches!(*p, "false" | "true")).unwrap_or("");
-        let runs = |s: &services::Service, what: &str| s.run.iter().flatten().any(|w| w.split(|c: char| c.is_whitespace() || "/;".contains(c)).any(|p| p == what));
-        let found = if unit.starts_with("dbus-") && program.is_empty() {
-            // Such a unit is there only when somebody enabled it.
-            Err("its project does that only for a service that is enabled".into())
-        } else {
-            let by = |f: &dyn Fn(&services::Service) -> bool| {
-                let l: Vec<_> = ours.iter().filter(|s| f(s)).collect();
-                if let [one] = l[..] { Some(one.name.clone()) } else { None }
-            };
-            by(&|s| s.name == unit)
-                .or_else(|| by(&|s| s.ready == Ready::Bus(name.into())))
-                .or_else(|| by(&|s| !program.is_empty() && runs(s, program)))
-                .ok_or_else(|| "the package has no service for it".into())
-        };
-        out.insert(name.to_string(), found);
+/// A service file for a name that D-Bus starts by `exec`.
+fn service(from: &str, name: &str, service: &str, exec: &str, user: &str) -> Result<String> {
+    let text = |s: &str| toml::Value::String(s.into()).to_string();
+    let mut out = format!("# Made by package-build from {from}:\n# bus-daemon has it started when {name} is called.\n# To change it, copy it to /etc/supervisor.\n");
+    out += &format!("description = {}\n", text(&format!("{name}, started when it's called")));
+    out += &format!("run = {}\nready = \"fd:4\"\nneeds = [\"dbus\"]\n", text(&format!("/usr/lib/init-sv/dbus-ready {name} {exec}")));
+    if !matches!(user, "" | "root" | "0") {
+        out += &format!("user = {}\n", text(user));
     }
+    // The next call starts it again.
+    out += "restart = \"never\"\n";
+    services::parse(service, false, from, out.parse()?)?;
     Ok(out)
 }
 
-/// The file for a package's files in `dir`; none where it has no names.
-pub fn text(dir: &Path) -> Result<Option<String>> {
+/// The names of `names` that the package's system-services files say can be
+/// started on demand, each with the service that runs the same: one of ours,
+/// or else one made here. Those are the second part, by name.
+fn starts(dir: &Path, names: &BTreeSet<&str>) -> Result<(BTreeMap<String, Result<String, String>>, BTreeMap<String, String>)> {
+    let ours: Vec<_> = services::read(dir)?.into_iter().filter(|s| !s.user_mode).collect();
+    let (mut out, mut made) = (BTreeMap::new(), BTreeMap::new());
+    let mut files: Vec<_> = std::fs::read_dir(dir.join(STARTS)).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    files.sort();
+    // (unit, program) of those made here: several names can be one program's.
+    let mut same: Vec<(String, String, String)> = vec![];
+    let mut later = vec![];
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)?.trim_start().strip_prefix('=')).map(str::trim).unwrap_or("");
+        let (name, unit, exec) = (get("Name"), get("SystemdService").trim_end_matches(".service"), get("Exec"));
+        if !names.contains(name) {
+            continue;
+        }
+        let program = exec.split_whitespace().next().and_then(|p| p.rsplit('/').next()).filter(|p| !matches!(*p, "false" | "true")).unwrap_or("");
+        let runs = |s: &services::Service, what: &str| s.run.iter().flatten().any(|w| w.split(|c: char| c.is_whitespace() || "/;".contains(c)).any(|p| p == what));
+        if unit.starts_with("dbus-") && program.is_empty() {
+            // Such a unit is there only when somebody enabled it.
+            out.insert(name.to_string(), Err("its project does that only for a service that is enabled".into()));
+            continue;
+        }
+        let by = |f: &dyn Fn(&services::Service) -> bool| {
+            let l: Vec<_> = ours.iter().filter(|s| f(s)).collect();
+            if let [one] = l[..] { Some(one.name.clone()) } else { None }
+        };
+        let found = by(&|s| s.name == unit || s.provides.iter().any(|p| p == unit))
+            .or_else(|| by(&|s| s.ready == Ready::Bus(name.into())))
+            .or_else(|| by(&|s| !program.is_empty() && runs(s, program)));
+        if let Some(s) = found {
+            out.insert(name.to_string(), Ok(s));
+        } else if program.is_empty() {
+            later.push((name.to_string(), unit.to_string()));
+        } else if let Some((.., s)) = same.iter().find(|(u, e, _)| !unit.is_empty() && u == unit && e == exec) {
+            out.insert(name.to_string(), Ok(s.clone()));
+        } else {
+            // Named as its unit is, where that is a name of its own.
+            let free = |n: &str| !ours.iter().any(|s| s.name == n) && !made.contains_key(n);
+            let own = !unit.is_empty() && !unit.starts_with("dbus-") && !unit.contains('@') && free(unit);
+            let called = if own { unit } else { name };
+            let from = format!("/{STARTS}/{}", f.file_name().unwrap_or_default().to_string_lossy());
+            let one = if free(called) { service(&from, name, called, exec, get("User")) } else { Err(anyhow::anyhow!("a service has its name")) };
+            out.insert(name.to_string(), match one {
+                Ok(text) => {
+                    made.insert(called.to_string(), text);
+                    same.push((unit.into(), exec.into(), called.into()));
+                    Ok(called.to_string())
+                }
+                Err(e) => Err(format!("no service made from {from}: {e:#}").replace('\n', " ")),
+            });
+        }
+    }
+    for (name, unit) in later {
+        let one = same.iter().find(|(u, ..)| !unit.is_empty() && *u == unit).map(|(.., s)| s.clone());
+        out.insert(name, one.ok_or_else(|| "the package has no service for it".into()));
+    }
+    Ok((out, made))
+}
+
+/// The files for a package's files in `dir`, by path: its names as
+/// `package`.toml, and the services made for them. None where it has no names.
+pub fn files(dir: &Path, package: &str) -> Result<Vec<(String, String)>> {
     let (mut from, mut all) = (vec![], vec![]);
     for at in POLICIES {
         let mut files: Vec<_> = std::fs::read_dir(dir.join(at)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "conf")).collect();
@@ -336,15 +390,21 @@ pub fn text(dir: &Path) -> Result<Option<String>> {
             }
         }
     }
-    if all.is_empty() { Ok(None) } else { Ok(make(&from, &all, &starts(dir)?)) }
+    let names = all.iter().filter(|r| r.allow).filter_map(|r| r.get("own").or(r.get("own_prefix"))).collect();
+    let (starts, made) = starts(dir, &names)?;
+    let Some(text) = make(&from, &all, &starts) else { return Ok(vec![]) };
+    let mut out = vec![(format!("{HERE}/{package}.toml"), text)];
+    out.extend(made.into_iter().map(|(n, t)| (format!("{SERVICES}/{n}.toml"), t)));
+    Ok(out)
 }
 
-/// Write it, unless the package has names there.
+/// Write them, unless the package has names there.
 pub fn add(dir: &Path, package: &str) -> Result<()> {
-    if !dir.join(HERE).is_dir()
-        && let Some(text) = text(dir)?
-    {
-        let to = dir.join(HERE).join(format!("{package}.toml"));
+    if dir.join(HERE).is_dir() {
+        return Ok(());
+    }
+    for (path, text) in files(dir, package)? {
+        let to = dir.join(path);
         std::fs::create_dir_all(to.parent().unwrap())?;
         std::fs::write(&to, text).with_context(|| format!("writing {}", to.display()))?;
     }
@@ -449,6 +509,24 @@ mod tests {
         assert!(text().contains("\nservice = \"why\"\n"));
         write("usr/share/dbus-1/system-services/org.x.Y.service", "[D-BUS Service]\nName=org.x.Y\nExec=/bin/false\nSystemdService=dbus-org.x.Y.service\n");
         assert!(!text().contains("\nservice ="));
+        // None of ours runs it: one is made, once for all its names.
+        let made_one = dir.join("usr/lib/supervisor/z.toml");
+        write("usr/share/dbus-1/system.d/z.conf", "<busconfig><policy user=\"zed\"><allow own=\"org.x.Z\"/><allow own=\"org.x.Z2\"/><allow own=\"org.x.Z3\"/></policy></busconfig>");
+        for (n, exec) in [("Z", "/usr/lib/zd \"a b\""), ("Z2", "/usr/lib/zd \"a b\""), ("Z3", "/bin/false"), ("Unknown", "/usr/lib/u")] {
+            write(&format!("usr/share/dbus-1/system-services/org.x.{n}.service"), &format!("[D-BUS Service]\nName=org.x.{n}\nExec={exec}\nUser=zed\nSystemdService=z.service\n"));
+        }
+        assert_eq!(text().matches("service = \"z\"").count(), 3);
+        let s = services::read(&dir).unwrap().into_iter().find(|s| s.name == "z").unwrap();
+        assert_eq!((s.ready, s.user.as_deref(), s.restart), (Ready::Bus("org.x.Z".into()), Some("zed"), services::Restart::Never));
+        assert_eq!(s.run.unwrap().last().unwrap(), "a b");
+        assert!(std::fs::read_to_string(&made_one).unwrap().starts_with("# Made by package-build from /usr/share/dbus-1/system-services/org.x.Z.service"));
+        assert_eq!(std::fs::read_dir(dir.join("usr/lib/supervisor")).unwrap().count(), 3);
+        // A unit that isn't a name of its own; and nothing to run at all.
+        std::fs::remove_file(&made_one).unwrap();
+        write("usr/share/dbus-1/system-services/org.x.Z.service", "[D-BUS Service]\nName=org.x.Z\nExec=/usr/lib/zd\nSystemdService=dbus-org.x.Z.service\n");
+        std::fs::remove_file(dir.join("usr/share/dbus-1/system-services/org.x.Z2.service")).unwrap();
+        assert_eq!(text().matches("\nservice = \"org.x.Z\"").count(), 1);
+        assert!(!std::fs::read_to_string(dir.join("usr/lib/supervisor/org.x.Z.toml")).unwrap().contains("user ="));
         // The package's own stays.
         std::fs::write(&made, "mine").unwrap();
         add(&dir, "y").unwrap();
