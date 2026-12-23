@@ -124,6 +124,13 @@ fn listed(b: &BuildFile, arch: &str, strict: bool) -> Result<Vec<(Source, Vec<(&
     Ok(out)
 }
 
+/// curl's exit code when no TLS connection could be made.
+const NO_TLS: i32 = 35;
+
+/// The signature algorithms in common use. Some servers (sndio.org, mandoc.bsd.lv)
+/// break off when offered all of OpenSSL's. The certificate is checked either way.
+const SIGALGS: &str = "ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ed25519:rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512";
+
 /// Bring every source into the cache. `update` also refreshes git mirrors
 /// that are already there.
 pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<()> {
@@ -148,7 +155,14 @@ pub fn fetch(b: &BuildFile, arch: &str, place: &Place, update: bool) -> Result<(
                 }
                 eprintln!("  fetching {}", s.name);
                 let part = place.cache.join(format!("{}.part", s.name));
-                let ok = Command::new("curl").args(["-qgb", "", "-fLC", "-", "--retry", "3", "--retry-delay", "3", "-o"]).arg(&part).arg(&s.url).status().context("running curl")?;
+                let curl = |more: &[&str]| {
+                    Command::new("curl").args(["-qgb", "", "-fLC", "-", "--retry", "3", "--retry-delay", "3"]).args(more).arg("-o").arg(&part).arg(&s.url).status().context("running curl")
+                };
+                let mut ok = curl(&[])?;
+                if ok.code() == Some(NO_TLS) {
+                    eprintln!("  trying once more with a shorter list of signature algorithms");
+                    ok = curl(&["--sigalgs", SIGALGS])?;
+                }
                 if !ok.success() {
                     bail!("{} couldn't be fetched from {}", s.name, s.url);
                 }
