@@ -71,6 +71,8 @@ pub fn check(cfg: &Config, root: &Path, p: &Package, file: Option<&Path>) -> Res
                 let want = h.link_name()?.map(|l| l.to_string_lossy().to_string()).unwrap_or_default();
                 match std::fs::read_link(&path) {
                     Ok(have) if have.to_string_lossy() == want => {}
+                    // A link shipped to /dev/null is a placeholder for you to point somewhere.
+                    Ok(_) if want == "/dev/null" => out.push(Problem::Config(shown)),
                     Ok(have) => out.push(Problem::Link(shown, have.to_string_lossy().to_string(), want)),
                     Err(_) => out.push(Problem::Kind(shown)),
                 }
@@ -91,13 +93,23 @@ pub fn check(cfg: &Config, root: &Path, p: &Package, file: Option<&Path>) -> Res
                     want.update(&buf[..n]);
                 }
                 let want: String = want.finalize().iter().map(|b| format!("{b:02x}")).collect();
-                if crate::tx::md5_file(&path).ok().as_deref() != Some(want.as_str()) {
-                    out.push(if config { Problem::Config(shown) } else { Problem::Changed(shown) });
-                    continue;
+                let (have, mode) = (meta.permissions().mode() & 0o7777, h.mode()? & 0o7777);
+                match crate::tx::md5_file(&path) {
+                    Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) => {
+                        if have != mode && !config {
+                            out.push(Problem::Mode(shown.clone(), have, mode));
+                        }
+                        out.push(Problem::Unreadable(shown));
+                        continue;
+                    }
+                    sum if sum.as_deref().ok() != Some(want.as_str()) => {
+                        out.push(if config { Problem::Config(shown) } else { Problem::Changed(shown) });
+                        continue;
+                    }
+                    _ => {}
                 }
-                let (have, want) = (meta.permissions().mode() & 0o7777, h.mode()? & 0o7777);
-                if have != want && !config {
-                    out.push(Problem::Mode(shown, have, want));
+                if have != mode && !config {
+                    out.push(Problem::Mode(shown, have, mode));
                 }
             }
             _ => {}

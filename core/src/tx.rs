@@ -1434,6 +1434,39 @@ mod tests {
     }
 
     #[test]
+    fn check_leaves_unreadable_files_and_placeholder_links_alone() {
+        use crate::check::{Problem, check};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut e = env("checkquiet");
+        let v1 = make_pkg(&e.dir, "f", "1-1", "", &[], &[("usr/", None), ("usr/bin/", None), ("usr/bin/f", Some(b"bin"))]);
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        let p = e.db.package("f").unwrap().unwrap();
+        let f = e.root.join("usr/bin/f");
+        let mode = f.metadata().unwrap().permissions().mode() & 0o7777;
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&f).is_err() {
+            assert_eq!(check(&e.cfg, &e.root, &p, Some(&v1)).unwrap(), [Problem::Mode("/usr/bin/f".into(), 0, mode), Problem::Unreadable("/usr/bin/f".into())]);
+        }
+
+        let pkg = e.dir.join("links.tar.zst");
+        let mut tar = tar::Builder::new(zstd::Encoder::new(std::fs::File::create(&pkg).unwrap(), 3).unwrap());
+        for (name, to) in [("files/usr/bin/placeholder", "/dev/null"), ("files/usr/bin/link", "f")] {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            tar.append_link(&mut h, name, to).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+        for l in ["placeholder", "link"] {
+            symlink("elsewhere", e.root.join("usr/bin").join(l)).unwrap();
+        }
+        let links = check(&e.cfg, &e.root, &p, Some(&pkg)).unwrap();
+        assert_eq!(links, [Problem::Config("/usr/bin/placeholder".into()), Problem::Link("/usr/bin/link".into(), "elsewhere".into(), "f".into())]);
+        let _ = std::fs::remove_dir_all(&e.dir);
+    }
+
+    #[test]
     fn purge_removes_changed_configs_too() {
         let mut e = env("purge");
         let v1 = make_pkg(&e.dir, "f", "1-1", "backup = [\"etc/f.conf\"]\n", &[], &[("etc/", None), ("etc/f.conf", Some(b"default"))]);
