@@ -301,12 +301,6 @@ pub fn chrooted(root: &Path, argv: &[String]) -> Command {
     if Path::new("/usr/bin/bwrap").exists() {
         let mut c = Command::new("bwrap");
         c.arg("--bind").arg(root).arg("/").args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--chdir", "/"]);
-        // Install scripts call vercmp; an app root has none. The host's
-        // (libc only) goes in through the tmpfs, last on PATH, so nothing is
-        // left in the root.
-        if Path::new("/usr/bin/vercmp").exists() {
-            c.args(["--ro-bind", "/usr/bin/vercmp", "/tmp/.native/vercmp", "--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/tmp/.native"]);
-        }
         c.arg("--").args(argv);
         return c;
     }

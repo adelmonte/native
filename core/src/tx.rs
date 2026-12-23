@@ -649,6 +649,10 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
     // Where each regular file's packaged content went, for hard links to it.
     let mut written: HashMap<String, PathBuf> = HashMap::new();
     let mut skipped: BTreeSet<String> = BTreeSet::new();
+    // A new package in another root (a new system, a sandbox): its files go to
+    // the disk together at the end, not one by one, which is slow on many disks.
+    let together = if root != Path::new("/") && old.is_none() { Some(root.metadata()?.dev()) } else { None };
+    let mut unsynced = false;
     let mut archive = pkgfile::archive(file)?;
     let layout = pkgfile::Layout;
     for e in archive.entries()? {
@@ -707,7 +711,11 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
                 } else {
                     // xattrs in security.*/trusted.* need root; a test run without it skips them.
                     let xattrs = if as_root { entry_xattrs(&mut e)? } else { vec![] };
-                    write_file(&target, &mut e, mode, owner, h.mtime().ok(), &xattrs)?;
+                    let later = together.is_some()
+                        && target.symlink_metadata().is_err()
+                        && target.parent().and_then(|d| d.metadata().ok()).map(|m| m.dev()) == together;
+                    write_file(&target, &mut e, mode, owner, h.mtime().ok(), &xattrs, !later)?;
+                    unsynced |= later;
                     // Configs stay the app's own.
                     if let Some(st) = store.filter(|_| !is_config && !is_kept && !rel.starts_with("etc/")) {
                         crate::apps::share(st, &target).with_context(|| format!("storing /{rel}"))?;
@@ -747,6 +755,9 @@ fn extract(cfg: &Config, root: &Path, pf: &PkgFile, file: &Path, old: Option<&Pa
             t => bail!("{}: unsupported entry {t:?} for /{rel}", pf.info.name),
         }
     }
+    if unsynced {
+        sync_filesystem(root)?;
+    }
     for f in extra_files.clone() {
         let mut dir = Path::new(&f).parent();
         while let Some(d) = dir.filter(|d| d.as_os_str().len() > DEFAULTS.len()) {
@@ -772,7 +783,18 @@ fn copy_file(src: &Path, dest: &Path) -> Result<()> {
     let meta = src.metadata()?;
     let owner = running_as_root().then(|| (meta.uid() as u64, meta.gid() as u64));
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
-    write_file(dest, &mut f, meta.permissions().mode() & 0o7777, owner, mtime, &[])
+    write_file(dest, &mut f, meta.permissions().mode() & 0o7777, owner, mtime, &[], true)
+}
+
+/// Wait until everything written to `dir`'s filesystem is on the disk.
+fn sync_filesystem(dir: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let d = std::fs::File::open(dir)?;
+    // SAFETY: d is an open file for the whole call.
+    if unsafe { libc::syncfs(d.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("writing {} to the disk", dir.display()));
+    }
+    Ok(())
 }
 
 fn set_link_mtime(path: &Path, mtime: u64) {
@@ -847,7 +869,7 @@ fn tmp_name(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".native-{}-{name}", std::process::id()))
 }
 
-fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, u64)>, mtime: Option<u64>, xattrs: &[(String, Vec<u8>)]) -> Result<()> {
+fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, u64)>, mtime: Option<u64>, xattrs: &[(String, Vec<u8>)], sync: bool) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -858,7 +880,9 @@ fn write_file(dest: &Path, data: &mut impl Read, mode: u32, owner: Option<(u64, 
         if let Some(t) = mtime {
             out.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))?;
         }
-        out.sync_data()?;
+        if sync {
+            out.sync_data()?;
+        }
     }
     if let Some((uid, gid)) = owner {
         std::os::unix::fs::lchown(&tmp, Some(uid as u32), Some(gid as u32))?;
