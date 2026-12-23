@@ -43,6 +43,9 @@ pub struct Settings {
     /// The inits a package's service files are made ready for besides
     /// init-sv (systemd only when it's named); `!services` in a build file leaves them out for it.
     pub service_inits: Vec<String>,
+    /// Whether a package's policies for dbus-daemon are made ready for
+    /// bus-daemon too; `!busnames` in a build file leaves that out for it.
+    pub bus_names: bool,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
             service_inits: crate::services::INITS.map(String::from).to_vec(),
+            bus_names: true,
         }
     }
 }
@@ -112,7 +116,7 @@ impl Settings {
             }
         }
         s.compress_level = s.compress_level.max(1);
-        for (slot, key) in [(&mut s.debug_packages, "debug_packages"), (&mut s.checks, "checks")] {
+        for (slot, key) in [(&mut s.debug_packages, "debug_packages"), (&mut s.checks, "checks"), (&mut s.bus_names, "bus_names")] {
             if let Some(v) = build.get(key).and_then(|v| v.as_bool()) {
                 *slot = v;
             }
@@ -130,6 +134,11 @@ impl Settings {
     pub fn on(&self, own: &[&str], name: &str) -> bool {
         let said = |list: &mut dyn Iterator<Item = &str>| list.filter_map(|o| if o == name { Some(true) } else if o.strip_prefix('!') == Some(name) { Some(false) } else { None }).last();
         said(&mut own.iter().copied()).or_else(|| said(&mut self.options.iter().map(String::as_str))).unwrap_or(false)
+    }
+
+    /// Whether to make a package's names for bus-daemon; not with `!busnames`.
+    pub fn bus_names(&self, own: &[&str]) -> bool {
+        self.bus_names && !own.contains(&"!busnames")
     }
 
     /// The inits to make a package's services for; none with `!services`.

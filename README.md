@@ -173,6 +173,7 @@ debug_packages = false # true: a package built with options=(debug) also gives <
 checks = true          # warn about files in odd places, small files naming the build directory, a missing license
 compress_threads = 0   # 0: every CPU
 service_inits = ["dinit", "openrc", "runit", "s6"]   # the inits a package's service files are made for ("systemd" can be named too); [] for none
+bus_names = true       # names for bus-daemon, made from a package's policies for dbus-daemon
 
 [build.env]            # more variables for the build steps
 GOFLAGS = "-buildmode=pie"
@@ -213,6 +214,17 @@ prints that. The full build then replaces it like any rebuild of the same
 version: `native update` takes one when its build date is another, and a first
 build is dated a second early so that this holds with a fixed
 `SOURCE_DATE_EPOCH` too.
+
+### Names for bus-daemon
+
+bus-daemon reads no XML. When a package has a policy for dbus-daemon, in
+`/usr/share/dbus-1/system.d` or `/etc/dbus-1/system.d`, `package-build` makes
+`/usr/share/bus-daemon/system.d/NAME.toml` from it: who may own each name, who
+may call it, and the service that starts it on demand, where the package has
+one. What bus-daemon's rules can't say (prefixes, paths, who is at the console,
+single methods for a group) is left out so that less is allowed, and named in a
+comment. `options=('!busnames')` turns it off for one package, and a package
+with a file of its own there keeps it.
 
 ### Services for every init
 

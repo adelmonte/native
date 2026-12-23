@@ -1,4 +1,5 @@
 mod buildfile;
+mod busnames;
 mod pack;
 mod run;
 mod services;
@@ -330,6 +331,9 @@ fn run() -> Result<()> {
                 let _ = std::fs::remove_dir_all(d);
             }
             pack::tidy(&dir, &settings, &own, symbols.as_deref())?;
+            if settings.bus_names(&own) {
+                busnames::add(&dir, &name)?;
+            }
             for f in services::add(&dir, settings.inits(&own))? {
                 meta.add("backup", &f);
             }
