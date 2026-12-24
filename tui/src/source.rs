@@ -154,6 +154,21 @@ fn policy_words(p: &str) -> String {
     }
 }
 
+/// Of a git package: the commit it is at, and whether it stays there.
+fn git_words(v: &Value) -> Option<(String, Color)> {
+    let text = |name: &str| v["files"].as_array()?.iter().find(|f| f["name"] == name)?["text"].as_str();
+    let commit = text("package.build")
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("_commit=")))
+        .map(|c| c.trim_matches(['"', '\'']))
+        .filter(|c| c.len() >= 40 && c.chars().take(40).all(|c| c.is_ascii_hexdigit()))
+        .map(|c| c[..7].to_string());
+    if v["settings"]["pinned"] == Value::Bool(true) {
+        return Some((format!("pinned to commit {}", commit.unwrap_or_default()).trim_end().to_string(), YELLOW));
+    }
+    let follows = text("release-check.toml").is_some_and(|t| t.lines().any(|l| l.replace(' ', "").starts_with("use_commit=true")));
+    follows.then(|| (commit.map_or("follows git".into(), |c| format!("follows git, at {c}")), SNOW))
+}
+
 fn change_words(c: &str) -> String {
     match c {
         "rust-target" => "rust target fix".into(),
@@ -241,6 +256,7 @@ impl Source {
             title.push(Span::styled(format!("  part of {}", self.base), Style::new().fg(DIM)));
         }
         let mut facts: Vec<(String, Color)> = vec![("your own build file".into(), FROST), (policy_words(&s(&o["policy"])), SNOW)];
+        facts.extend(git_words(v));
         if let Some(m) = o["march"].as_str() {
             facts.push((format!("built for {m}"), SNOW));
         }
@@ -659,6 +675,19 @@ mod tests {
         let l = paint(Kind::Plain, "make install DESTDIR", "install");
         let texts: Vec<&str> = l.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(texts, ["make ", "install", " DESTDIR"]);
+    }
+
+    #[test]
+    fn a_git_package_says_its_commit() {
+        let v = |pinned: bool, build: &str, check: &str| {
+            let files = serde_json::json!([{ "name": "package.build", "text": build }, { "name": "release-check.toml", "text": check }]);
+            git_words(&serde_json::json!({ "settings": { "pinned": pinned }, "files": files })).map(|(w, _)| w)
+        };
+        let build = "pkgver=r75.b354ec8\n_commit=b354ec8c4091e5eed28fd0757ea665132c210546\n";
+        assert_eq!(v(false, build, "[x]\nuse_commit = true\n").as_deref(), Some("follows git, at b354ec8"));
+        assert_eq!(v(true, build, "[x]\nuse_commit = true\n").as_deref(), Some("pinned to commit b354ec8"));
+        assert_eq!(v(false, "pkgver=1\n", "[x]\nuse_commit = true\n").as_deref(), Some("follows git"));
+        assert_eq!(v(false, "pkgver=1\n", "[x]\nuse_max_tag = true\n"), None);
     }
 
     #[test]
