@@ -187,8 +187,8 @@ gzipped), `purge` (the files named in `purge` go), `docs`, `libtool`,
 `staticlibs` and `emptydirs` (off: documentation, `.la` files, a static
 library beside its shared one, and empty directories go). `lto` and `debug`
 add their flags to the build, and `ccache` puts ccache's compilers first in
-PATH. Not done yet: the separate `-debug` package a
-build file's `debug` option asks for, and running `pkgver()`.
+PATH. With `debug_packages`, a package built with
+the `debug` option also gives `<name>-debug`, with its symbols.
 
 ### First builds, for packages that need each other
 
