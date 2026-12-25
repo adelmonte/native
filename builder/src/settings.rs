@@ -40,6 +40,8 @@ pub struct Settings {
     pub env: Vec<(String, String)>,
     /// What holds unless a build file's `options` says otherwise.
     pub options: Vec<String>,
+    /// What packages are built with or without, where a build file has that choice: names, -name for without.
+    pub choices: Vec<String>,
     /// The inits a package's service files are made ready for besides
     /// init-sv (systemd only when it's named); `!services` in a build file leaves them out for it.
     pub service_inits: Vec<String>,
@@ -74,6 +76,7 @@ impl Default for Settings {
             checks: true,
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
+            choices: vec![],
             service_inits: crate::services::INITS.map(String::from).to_vec(),
             bus_names: true,
         }
@@ -105,7 +108,7 @@ impl Settings {
                 *slot = v.to_string();
             }
         }
-        for (slot, key) in [(&mut s.options, "options"), (&mut s.man_dirs, "man_dirs"), (&mut s.doc_dirs, "doc_dirs"), (&mut s.purge, "purge"), (&mut s.service_inits, "service_inits")] {
+        for (slot, key) in [(&mut s.options, "options"), (&mut s.man_dirs, "man_dirs"), (&mut s.doc_dirs, "doc_dirs"), (&mut s.purge, "purge"), (&mut s.choices, "choices"), (&mut s.service_inits, "service_inits")] {
             if let Some(list) = build.get(key).and_then(|v| v.as_array()) {
                 *slot = list.iter().filter_map(|v| v.as_str().map(String::from)).collect();
             }

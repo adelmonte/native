@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const READ: &str = include_str!("read.sh");
+const READ: &str = concat!(include_str!("choices.sh"), include_str!("read.sh"));
 
 /// Fields in the order the build file gives them; a key can repeat.
 pub type Fields = Vec<(String, String)>;
@@ -24,6 +24,16 @@ pub struct BuildFile {
 impl BuildFile {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Stop when `asked` (names, -name for without) has one its choices don't.
+    pub fn has_choices(&self, asked: &str) -> Result<()> {
+        let names: Vec<&str> = self.fields.iter().filter(|(k, _)| k == "choices").map(|(_, v)| v.split(':').next().unwrap_or(v).trim_start_matches('+').trim()).collect();
+        match asked.split_whitespace().find(|a| !names.contains(&a.trim_start_matches('-'))) {
+            Some(a) if names.is_empty() => bail!("{} has no choices, so no {}", self.base, a.trim_start_matches('-')),
+            Some(a) => bail!("{} has no choice {}; there is {}", self.base, a.trim_start_matches('-'), names.join(", ")),
+            None => Ok(()),
+        }
     }
 
     /// What a first build is made without (`bootstrap_without`).
@@ -95,6 +105,7 @@ pub fn read(file: &Path, arch: &str, sandbox: bool, bootstrap: bool) -> Result<B
         .env("BUILD_FOR", std::env::var("BUILD_FOR").unwrap_or_default())
         // 1 for a first build, of packages that need each other.
         .env("BOOTSTRAP", if bootstrap { "1" } else { "0" })
+        .env("CHOICES", std::env::var("CHOICES").unwrap_or_default())
         .env("startdir", dir)
         .env("srcdir", dir.join("src"))
         .env("pkgdir", dir.join("pkg"))
@@ -147,6 +158,33 @@ mod tests {
         assert_eq!(b.fields.iter().filter(|(k, _)| k == "depends").count(), 2);
         assert_eq!(b.packages[1], ("x-doc".to_string(), vec![("depends".to_string(), String::new())]));
         assert!(parse("\tpkgbase\tx\nx\tpkgname\tx\n").is_err());
+    }
+
+    #[test]
+    fn choices_change_what_is_read() {
+        let dir = std::env::temp_dir().join(format!("package-build-choices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("package.build");
+        std::fs::write(&file, "pkgname=foo\npkgver=1\npkgrel=1\narch=(any)\nchoices=('x11: windows on X11' '+vaapi: video')\ndepends=(glibc $(pick x11 'libx11 libxcb'))\nwith vaapi && depends+=(libva)\ntrue\npackage() { depends+=($(pick x11 '' only-without)); }\n").unwrap();
+        let read = |asked: &str| {
+            // The reader as read() runs it, with what's asked said here: a test can't set this process's.
+            let out = Command::new("bash").args(["-c", READ, "read"]).arg(&file).env("CHOICES", asked).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            parse(&String::from_utf8_lossy(&out.stdout)).unwrap()
+        };
+        let all = |b: &BuildFile, key: &str| b.fields.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>().join(" ");
+        let b = read("");
+        assert_eq!((all(&b, "depends"), all(&b, "chosen")), ("glibc libva".into(), "vaapi".into()));
+        assert_eq!(b.packages[0].1.last().unwrap().1, "only-without");
+        let b = read("x11 -vaapi unknown-elsewhere");
+        assert_eq!((all(&b, "depends"), all(&b, "chosen")), ("glibc libx11 libxcb".into(), "x11".into()));
+        assert_eq!(all(&read("x11 -x11"), "chosen"), "vaapi", "the last word counts");
+        assert!(b.has_choices("x11 -vaapi").is_ok());
+        assert!(b.has_choices("wayland").unwrap_err().to_string().contains("there is x11, vaapi"));
+        std::fs::write(&file, "pkgname=foo\npkgver=1\npkgrel=1\nif with typo; then :; fi\n").unwrap();
+        let out = Command::new("bash").args(["-c", READ, "read"]).arg(&file).output().unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("with typo"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
