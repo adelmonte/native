@@ -1037,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "native"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "anyhow",
  "clap",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "native-core"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "anyhow",
  "libc",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "native-tui"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "anyhow",
  "clap",
@@ -1176,7 +1176,7 @@ dependencies = [
 
 [[package]]
 name = "package-build"
-version = "0.6.14"
+version = "0.6.15"
 dependencies = [
  "anyhow",
  "blake2",
