@@ -398,12 +398,107 @@ pub fn files(dir: &Path, package: &str) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
+const SESSION_HERE: &str = "usr/share/bus-daemon/session.d";
+const SESSION_STARTS: &str = "usr/share/dbus-1/services";
+const USER_SERVICES: &str = "usr/lib/supervisor/user";
+/// Names bus-daemon's own session.toml has, with services of its package.
+const BUS_DAEMON_HAS: [&str; 6] = [
+    "org.freedesktop.portal.Desktop",
+    "org.freedesktop.portal.Documents",
+    "org.freedesktop.impl.portal.PermissionStore",
+    "org.freedesktop.impl.portal.desktop.plain",
+    "org.freedesktop.impl.portal.desktop.tui",
+    "ca.desrt.dconf",
+];
+
+/// The same for a session bus, where any name may be taken and a file is
+/// needed only to start a program when its name is called: the names of the
+/// package's dbus-1/services files as session.d/`package`.toml, each with one
+/// of the package's user services, or one made here from its `Exec`.
+pub fn session_files(dir: &Path, package: &str) -> Result<Vec<(String, String)>> {
+    let ours: Vec<_> = services::read(dir)?.into_iter().filter(|s| s.user_mode).collect();
+    let mut files: Vec<_> = std::fs::read_dir(dir.join(SESSION_STARTS)).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x == "service")).collect();
+    files.sort();
+    let (mut names, mut made): (BTreeMap<String, String>, BTreeMap<String, String>) = Default::default();
+    let (mut from, mut left) = (vec![], vec![]);
+    // (program and arguments, service) of those made here: several names can be one program's.
+    let mut same: Vec<(String, String)> = vec![];
+    for f in files {
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k)?.trim_start().strip_prefix('=')).map(str::trim).unwrap_or("");
+        let (name, unit, exec) = (get("Name"), get("SystemdService").trim_end_matches(".service"), get("Exec"));
+        if !bus_name(name) || BUS_DAEMON_HAS.contains(&name) || names.contains_key(name) {
+            continue;
+        }
+        let file = format!("/{SESSION_STARTS}/{}", f.file_name().unwrap_or_default().to_string_lossy());
+        let program = exec.split_whitespace().next().and_then(|p| p.rsplit('/').next()).filter(|p| !matches!(*p, "false" | "true")).unwrap_or("");
+        let runs = |s: &services::Service, what: &str| s.run.iter().flatten().any(|w| w.split(|c: char| c.is_whitespace() || "/;".contains(c)).any(|p| p == what));
+        let by = |f: &dyn Fn(&services::Service) -> bool| {
+            let l: Vec<_> = ours.iter().filter(|s| f(s)).collect();
+            if let [one] = l[..] { Some(one.name.clone()) } else { None }
+        };
+        let found = by(&|s| !unit.is_empty() && (s.name == unit || s.provides.iter().any(|p| p == unit)))
+            .or_else(|| by(&|s| s.ready == Ready::Bus(name.into())))
+            .or_else(|| by(&|s| !program.is_empty() && runs(s, program)))
+            .or_else(|| same.iter().find(|(e, _)| e == exec).map(|(_, s)| s.clone()));
+        let service = match found {
+            Some(s) => s,
+            None if program.is_empty() => {
+                left.push(format!("{name}: {file} starts no program itself"));
+                continue;
+            }
+            None => {
+                let free = |n: &str| !n.is_empty() && !ours.iter().any(|s| s.name == n) && !made.contains_key(n);
+                let own = !unit.starts_with("dbus-") && !unit.contains('@') && free(unit);
+                let called = if own { unit } else if free(program) { program } else { name };
+                let quoted = |s: &str| toml::Value::String(s.into()).to_string();
+                let text = format!(
+                    "# Made by package-build from {file}:\n# bus-daemon has it started when {name} is called.\n# To change it, copy it to /etc/supervisor/user or ~/.config/supervisor.\ndescription = {}\nrun = {}\nrestart = \"never\"\n",
+                    quoted(&format!("{name}, started when it's called")),
+                    quoted(exec)
+                );
+                match text.parse().map_err(anyhow::Error::from).and_then(|t| services::parse(called, true, &file, t)) {
+                    Ok(_) if free(called) => {
+                        made.insert(called.to_string(), text);
+                        same.push((exec.to_string(), called.to_string()));
+                        called.to_string()
+                    }
+                    Ok(_) => {
+                        left.push(format!("{name}: a service has its name"));
+                        continue;
+                    }
+                    Err(e) => {
+                        left.push(format!("{name}: no service made from {file}: {e:#}").replace('\n', " "));
+                        continue;
+                    }
+                }
+            }
+        };
+        from.push(file);
+        names.insert(name.to_string(), service);
+    }
+    if names.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut text = format!("# Made by package-build from {}.\n# The service bus-daemon has started when a name is called that nobody holds.\n# To change one, write the name in /etc/bus-daemon/session.d or session.toml.\n", from.join(", "));
+    for l in &left {
+        text += &format!("# Left out: {l}\n");
+    }
+    for (name, service) in &names {
+        text += &format!("\n[names.{}]\nservice = {}\n", toml::Value::String(name.clone()), toml::Value::String(service.clone()));
+    }
+    let mut out = vec![(format!("{SESSION_HERE}/{package}.toml"), text)];
+    out.extend(made.into_iter().map(|(n, t)| (format!("{USER_SERVICES}/{n}.toml"), t)));
+    Ok(out)
+}
+
 /// Write them, unless the package has names there.
 pub fn add(dir: &Path, package: &str) -> Result<()> {
-    if dir.join(HERE).is_dir() {
-        return Ok(());
+    let mut all = if dir.join(HERE).is_dir() { vec![] } else { files(dir, package)? };
+    if !dir.join(SESSION_HERE).is_dir() {
+        all.extend(session_files(dir, package)?);
     }
-    for (path, text) in files(dir, package)? {
+    for (path, text) in all {
         let to = dir.join(path);
         std::fs::create_dir_all(to.parent().unwrap())?;
         std::fs::write(&to, text).with_context(|| format!("writing {}", to.display()))?;
@@ -414,6 +509,37 @@ pub fn add(dir: &Path, package: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_names_get_a_user_service() {
+        let dir = &std::env::temp_dir().join(format!("package-build-busnames-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(dir);
+        let write = |p: &str, t: &str| {
+            let to = dir.join(p);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, t).unwrap();
+        };
+        write("usr/share/dbus-1/services/org.x.Conf.service", "[D-BUS Service]\nName=org.x.Conf\nExec=/usr/lib/xconfd --quiet\nSystemdService=xconfd.service\n");
+        write("usr/share/dbus-1/services/org.x.Conf2.service", "[D-BUS Service]\nName=org.x.Conf2\nExec=/usr/lib/xconfd --quiet\n");
+        write("usr/share/dbus-1/services/org.x.Unit.service", "[D-BUS Service]\nName=org.x.Unit\nExec=/bin/false\nSystemdService=x-unit.service\n");
+        write("usr/share/dbus-1/services/org.x.Has.service", "[D-BUS Service]\nName=org.x.Has\nExec=/usr/bin/hasd\n");
+        write("usr/share/dbus-1/services/ca.desrt.dconf.service", "[D-BUS Service]\nName=ca.desrt.dconf\nExec=/usr/lib/dconf-service\n");
+        write("usr/lib/supervisor/user/has.toml", "description = \"Has\"\nrun = \"/usr/bin/hasd\"\n");
+        let made = session_files(dir, "x").unwrap();
+        let names = &made[0];
+        assert_eq!(names.0, "usr/share/bus-daemon/session.d/x.toml");
+        let t: toml::Table = names.1.parse().unwrap();
+        let service = |n: &str| t["names"][n]["service"].as_str().unwrap().to_string();
+        assert_eq!((service("org.x.Conf"), service("org.x.Conf2"), service("org.x.Has")), ("xconfd".into(), "xconfd".into(), "has".into()));
+        assert!(t["names"].get("org.x.Unit").is_none() && t["names"].get("ca.desrt.dconf").is_none());
+        assert!(names.1.contains("# Left out: org.x.Unit: /usr/share/dbus-1/services/org.x.Unit.service starts no program itself\n"), "{}", names.1);
+        assert_eq!(made.len(), 2);
+        assert_eq!(made[1].0, "usr/lib/supervisor/user/xconfd.toml");
+        assert!(made[1].1.ends_with("run = \"/usr/lib/xconfd --quiet\"\nrestart = \"never\"\n"), "{}", made[1].1);
+        add(dir, "x").unwrap();
+        assert!(dir.join("usr/lib/supervisor/user/xconfd.toml").is_file() && dir.join("usr/share/bus-daemon/session.d/x.toml").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     const POLICY: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"

@@ -257,8 +257,18 @@ Nothing enables it: it's started when the name is called, and a program that
 ends isn't started again until the next call. The other inits get no file for
 it; dbus-daemon starts these there.
 
-`options=('!busnames')` turns both off for one package, and a package with a
-file of its own in `/usr/share/bus-daemon/system.d` keeps it and gets neither.
+A session bus needs no list of who may take a name, so there only the start
+is made: for each name in `/usr/share/dbus-1/services` whose file has an
+`Exec`, `/usr/share/bus-daemon/session.d/<package>.toml` names the user
+service to start, one of the package's own that runs the same program, or
+one made from that `Exec` in `/usr/lib/supervisor/user`. A name whose file
+starts nothing itself (`Exec=/bin/false` with a systemd unit) is left out and
+said so in a comment; the names bus-daemon's own `session.toml` has are left
+to it.
+
+`options=('!busnames')` turns all of it off for one package, and a package
+with a file of its own in `/usr/share/bus-daemon/system.d` or `session.d`
+keeps it and gets nothing made for that bus.
 
 ### Services for every init
 

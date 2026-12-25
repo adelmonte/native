@@ -337,7 +337,7 @@ fn run() -> Result<()> {
             if let Some(name) = write {
                 return busnames::add(&dir, &name);
             }
-            for (path, text) in busnames::files(&dir, "NAME")? {
+            for (path, text) in busnames::files(&dir, "NAME")?.into_iter().chain(busnames::session_files(&dir, "NAME")?) {
                 println!("==> /{path}\n{text}");
             }
             Ok(())
