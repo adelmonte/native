@@ -714,12 +714,20 @@ fn run(mut cli: Cli) -> Result<()> {
         }
         Cmd::Undo { ref tx } => {
             let mut to_hold = vec![];
+            let mut back = (vec![], 0);
             let done = transact(&cli, tx, false, |cfg, db, installed| {
+                if let Some(t) = db.last_tx()? {
+                    back = (t.changes.iter().filter(|c| c.0 == "removed").map(|c| c.1.clone()).collect(), t.started);
+                }
                 let (plan, hold) = undo_plan(cfg, &cli.root, db, installed)?;
                 to_hold = hold;
                 Ok(plan)
             })?;
             if done {
+                let cfg = Config::load_in(&cli.root, &cli.config)?;
+                for f in tx::restore_saved(&cfg, &cli.root, &Db::open(&cli.db)?, &back.0, back.1)? {
+                    ui::ok(format!("{f}: your changed copy is back in place"));
+                }
                 hold_after(&cli, &to_hold, "put back by undo")?;
             }
             Ok(())

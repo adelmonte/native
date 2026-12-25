@@ -967,6 +967,33 @@ fn config_reference(cfg: &Config, root: &Path, backups: &HashMap<&str, &str>, f:
     }
 }
 
+/// Put the config files that a removal since `since` kept as .saved back in
+/// place, for packages an undo has just put back. One that has been changed
+/// again since stays, and so does its .saved. The files put back.
+pub fn restore_saved(cfg: &Config, root: &Path, db: &Db, packages: &[String], since: i64) -> Result<Vec<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = vec![];
+    for name in packages {
+        let Some(p) = db.package(name)? else { continue };
+        let backups: HashMap<&str, &str> = p.backup.iter().map(|(f, h)| (f.as_str(), h.as_str())).collect();
+        for f in &p.files {
+            let Some(Some(default)) = config_reference(cfg, root, &backups, f) else { continue };
+            let path = root.join(f);
+            if md5_file(&path).ok() != Some(default) {
+                continue;
+            }
+            // Renaming a file sets its ctime: an older removal's .saved isn't this one's.
+            let saved = std::iter::once(format!("{}.saved", path.display())).chain((1..).map(|n| format!("{}.saved.{n}", path.display())));
+            let newest = saved.map_while(|s| Some((Path::new(&s).symlink_metadata().ok()?.ctime(), s))).last();
+            if let Some((_, from)) = newest.filter(|(at, _)| *at >= since) {
+                std::fs::rename(&from, &path).with_context(|| format!("putting {from} back"))?;
+                out.push(format!("/{f}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The config files a purging `plan` deletes, for showing before it's agreed to.
 pub fn purged_configs(cfg: &Config, root: &Path, db: &Db, plan: &Plan) -> Result<Vec<Purged>> {
     let mut out = vec![];
@@ -1410,6 +1437,16 @@ mod tests {
         assert_eq!(std::fs::read(e.root.join("etc/thing.saved")).unwrap(), b"older", "an earlier .saved isn't overwritten");
         assert!(!e.root.join("etc/other").exists(), "an unchanged keep file goes");
         assert_eq!(out.saved_configs, ["/etc/thing.saved.1"]);
+
+        // Undoing the removal puts it back, and leaves the older one alone.
+        let plan = resolve::install(&[], &[sp(&v1)], &["f".into()]).unwrap();
+        apply(&mut e, &plan, &[&v1]);
+        let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 100;
+        assert!(restore_saved(&e.cfg, &e.root, &e.db, &["f".into()], later).unwrap().is_empty(), "from an earlier removal");
+        assert_eq!(restore_saved(&e.cfg, &e.root, &e.db, &["f".into()], 0).unwrap(), ["/etc/thing"]);
+        assert_eq!(std::fs::read(e.root.join("etc/thing")).unwrap(), b"edited");
+        assert_eq!(std::fs::read(e.root.join("etc/thing.saved")).unwrap(), b"older");
+        assert!(restore_saved(&e.cfg, &e.root, &e.db, &["f".into()], 0).unwrap().is_empty(), "one that differs from the default stays");
         let _ = std::fs::remove_dir_all(&e.dir);
     }
 

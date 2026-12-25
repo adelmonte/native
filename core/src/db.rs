@@ -92,6 +92,7 @@ pub type Change = (String, String, Option<String>, Option<String>, bool);
 #[derive(Debug)]
 pub struct TxRecord {
     pub id: i64,
+    pub started: i64,
     pub status: String,
     pub command: String,
     pub planned: Vec<String>,
@@ -349,11 +350,11 @@ impl Db {
     }
 
     fn transaction(&self, id: i64) -> Result<TxRecord> {
-        let (status, command, planned): (String, String, String) =
-            self.conn.query_row("SELECT status, command, planned FROM transactions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let (status, command, planned, started): (String, String, String, i64) =
+            self.conn.query_row("SELECT status, command, planned, started FROM transactions WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         let mut st = self.conn.prepare("SELECT action, package, old_version, new_version, coalesce(explicit, 1) FROM history WHERE tx = ?1 ORDER BY id")?;
         let changes = st.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?;
-        Ok(TxRecord { id, status, command, planned: planned.split_whitespace().map(String::from).collect(), changes })
+        Ok(TxRecord { id, started, status, command, planned: planned.split_whitespace().map(String::from).collect(), changes })
     }
 
     pub fn holds(&self) -> Result<BTreeMap<String, String>> {
