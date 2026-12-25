@@ -412,7 +412,20 @@ fn candidates<'a, 'b>(by: &'b std::collections::HashMap<&'a str, Vec<&'a Package
 /// Add missing dependencies and conflict removals until the plan is complete,
 /// then check it and put the installs in order.
 fn complete(ctx: &Ctx, mut plan: Plan) -> Result<Plan> {
+    let mut stood_in: BTreeSet<String> = BTreeSet::new();
     loop {
+        // Two new packages that conflict, where one provides the other (gtk3-x11, gtk3): it does for
+        // both. What was picked for dependencies is picked again, now that it's there.
+        let pair = plan.install.iter().find_map(|b| {
+            let (new, plain) = (&b.sp.pkg, |a: &&Install| !matches!(a.why, Why::Requested) && a.sp.pkg.name != b.sp.pkg.name && !stood_in.contains(&a.sp.pkg.name));
+            let takes = |p: &Package| new.conflicts.iter().any(|c| parse_dep(c).satisfied_by(p)) && new.provides.iter().any(|r| parse_dep(r).name == p.name);
+            plan.install.iter().filter(plain).find(|a| takes(&a.sp.pkg)).map(|a| (new.name.clone(), a.sp.pkg.name.clone()))
+        });
+        if let Some((variant, plain)) = pair {
+            plan.install.retain(|i| i.sp.pkg.name != plain && (!matches!(i.why, Why::Dependency(_)) || i.sp.pkg.name == variant || i.sp.pkg.conflicts.iter().any(|c| stood_in.contains(parse_dep(c).name))));
+            stood_in.insert(plain);
+            continue;
+        }
         let mut add: Vec<Install> = vec![];
         let mut drop: Vec<Remove> = vec![];
         {
@@ -670,6 +683,43 @@ mod tests {
         assert_eq!(plan.remove[0].name, "foo");
         let e = install(&installed, &repo, &["bar".into()]).unwrap_err().to_string();
         assert!(e.contains("conflicts with installed foo"), "{e}");
+    }
+
+    #[test]
+    fn a_variant_does_for_the_plain_package() {
+        let variant = |name: &str, of: &str, deps: &[&str]| {
+            let mut p = pkg(name, "1-1", deps);
+            p.conflicts = vec![of.into()];
+            p.provides = vec![format!("{of}=1")];
+            p
+        };
+        let repo = vec![
+            sp(pkg("gtk", "1-1", &["cairo", "only-plain"])),
+            sp(variant("gtk-x11", "gtk", &["cairo-x11"])),
+            sp(pkg("cairo", "1-1", &[])),
+            sp(variant("cairo-x11", "cairo", &[])),
+            sp(pkg("only-plain", "1-1", &[])),
+            sp(pkg("app", "1-1", &["gtk"])),
+            sp(pkg("panel", "1-1", &["gtk-x11", "app"])),
+            sp(pkg("strict", "1-1", &["gtk>=2"])),
+        ];
+        let names = |targets: &[&str]| {
+            let mut n: Vec<String> = install(&[], &repo, &targets.iter().map(|t| t.to_string()).collect::<Vec<_>>()).unwrap().install.into_iter().map(|i| i.sp.pkg.name).collect();
+            n.sort();
+            n
+        };
+        for targets in [&["app", "panel"][..], &["panel", "app"], &["panel"]] {
+            assert_eq!(names(targets), ["app", "cairo-x11", "gtk-x11", "panel"], "{targets:?}");
+        }
+        assert_eq!(names(&["app"]), ["app", "cairo", "gtk", "only-plain"]);
+        let both = install(&[], &repo, &["gtk".into(), "gtk-x11".into()]).unwrap_err().to_string();
+        assert!(both.contains("conflicts with"), "{both}");
+        // The plain one is there and stays needed by name only: the variant replaces it.
+        let old = [pkg("gtk", "1-1", &["cairo", "only-plain"]), pkg("cairo", "1-1", &[]), pkg("only-plain", "1-1", &[]), pkg("app", "1-1", &["gtk"])];
+        let plan = install(&old, &repo, &["panel".into()]).unwrap();
+        let mut gone: Vec<&str> = plan.remove.iter().map(|r| r.name.as_str()).collect();
+        gone.sort();
+        assert_eq!(gone, ["cairo", "gtk"]);
     }
 
     #[test]
