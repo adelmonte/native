@@ -8,7 +8,7 @@ pkgrel=10
 pkgdesc="Package manager for packages built by buildbot: notes, history, undo, merging config files"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
-depends=('glibc' 'gcc-libs' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewrap' 'xdg-dbus-proxy')
+depends=('glibc' 'libgcc' 'zstd' 'sqlite' 'bash' 'coreutils' 'gnupg' 'bubblewrap' 'xdg-dbus-proxy')
 makedepends=('cargo')
 options=('!lto')
 source=("native-$pkgver.tar.gz")
@@ -41,7 +41,7 @@ package_native() {
 
 package_native-tui() {
     pkgdesc="A browser for native in SPM's layout: install, remove, update, downgrade"
-    depends=('native' 'glibc' 'gcc-libs')
+    depends=('native' 'glibc' 'libgcc')
     cd "native-$pkgver"
     install -Dm755 "target/${CARGO_BUILD_TARGET:-.}/release/native-tui" "$pkgdir/usr/bin/native-tui"
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/native-tui/LICENSE"
