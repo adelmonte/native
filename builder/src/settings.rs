@@ -43,7 +43,7 @@ pub struct Settings {
     /// What packages are built with or without, where a build file has that choice: names, -name for without.
     pub choices: Vec<String>,
     /// The inits a package's service files are made ready for besides
-    /// init-sv (systemd only when it's named); `!services` in a build file leaves them out for it.
+    /// init-sv, none unless named (a machine's build server names its init); `!services` in a build file leaves them out for it.
     pub service_inits: Vec<String>,
     /// Whether a package's policies for dbus-daemon are made ready for
     /// bus-daemon too; `!busnames` in a build file leaves that out for it.
@@ -77,7 +77,7 @@ impl Default for Settings {
             env: vec![],
             options: ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"].map(String::from).to_vec(),
             choices: vec![],
-            service_inits: crate::services::INITS.map(String::from).to_vec(),
+            service_inits: vec![],
             bus_names: true,
         }
     }
@@ -197,7 +197,9 @@ mod tests {
         assert!(env(&["!lto"]).iter().any(|(k, v)| k == "LDFLAGS" && !v.contains("lto")));
         assert!(!env(&["!buildflags"]).iter().any(|(k, _)| k == "CFLAGS"));
         assert!(env(&["ccache"]).iter().any(|(k, v)| k == "PATH" && v.starts_with("/usr/lib/ccache/bin:")) && !env(&[]).iter().any(|(k, _)| k == "PATH"));
-        assert!(s.inits(&[]).len() == 4 && s.inits(&["!services"]).is_empty());
+        assert!(s.inits(&[]).is_empty());
+        let named = Settings { service_inits: vec!["runit".into()], ..Settings::default() };
+        assert!(named.inits(&[]) == ["runit"] && named.inits(&["!services"]).is_empty());
         assert!(env(&["debug"]).iter().any(|(k, v)| k == "CFLAGS" && v.contains(" -g")));
     }
 }

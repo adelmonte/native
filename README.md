@@ -195,7 +195,7 @@ compress_level = 19    # zstd, 1 to 22: higher packs smaller and slower; unpacki
 debug_packages = false # true: a package built with options=(debug) also gives <name>-debug (its symbols, under usr/lib/debug)
 checks = true          # warn about files in odd places, small files naming the build directory, a missing license
 compress_threads = 0   # 0: every CPU
-service_inits = ["dinit", "openrc", "runit", "s6"]   # the inits a package's service files are made for ("systemd" can be named too); [] for none
+service_inits = []     # other inits to make a package's service files for: "dinit", "openrc", "runit", "s6", "systemd"; none by default
 bus_names = true       # names for bus-daemon and services to start them, made from a package's files for dbus-daemon
 
 [build.env]            # more variables for the build steps
@@ -274,9 +274,10 @@ keeps it and gets nothing made for that bus.
 
 A service is written once, as init-sv's TOML. When a package holds one, in
 `/usr/lib/supervisor` or `/etc/supervisor` (or their `user` directory),
-`package-build` makes the files for dinit, OpenRC, runit and s6 from it, and
-units for systemd when `service_inits` names it (it isn't on by default: most
-packages have upstream's own).
+`package-build` can make the files for dinit, OpenRC, runit, s6 and systemd
+from it. It makes them only for the inits `service_inits` names, none by
+default: a machine's packages hold only its own init's files, and a build
+server for a machine with another init names that one (native-install sets it).
 
 `service_inits` chooses the inits, and `options=('!services')` in a build file
 turns it off for one package. A file the package already has at one of these

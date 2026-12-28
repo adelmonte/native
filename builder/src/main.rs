@@ -343,7 +343,9 @@ fn run() -> Result<()> {
             Ok(())
         }
         Cmd::Services { file, dir, init, user, config } => {
-            let inits = if init.is_empty() { settings::Settings::load(&config)?.service_inits } else { init };
+            // With none set, show what every init would get.
+            let set = settings::Settings::load(&config)?.service_inits;
+            let inits = if !init.is_empty() { init } else if set.is_empty() { services::INITS.map(String::from).to_vec() } else { set };
             services::show(&file, dir.as_deref(), &inits, user)
         }
         Cmd::Finish { path, name, work, out, config, arch, epoch, split: _, base, bootstrap, without } => {
