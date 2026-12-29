@@ -100,7 +100,7 @@ pub fn info(p: &Package, g: &Graph, note: Option<String>) {
 }
 
 /// A package the repos have that isn't installed.
-/// A package only the official tree has: what its index says.
+/// A package only a tree's list has: what the list says.
 pub fn tree_info(name: &str, t: &native_core::tree::TreePkg) {
     out!("{} {} {}", cb(FROST, name), b(&t.version), repo_tag("tree"));
     if !t.description.is_empty() {
@@ -115,6 +115,7 @@ pub fn tree_info(name: &str, t: &native_core::tree::TreePkg) {
     };
     row("installed", c(YELLOW, "no"));
     row("built", c(YELLOW, "not by your build server yet"));
+    row("from", if t.source.is_empty() { "the official tree".to_string() } else { format!("a user submission, {}", t.source) });
     if t.name != name {
         row("build file", t.name.clone());
     }
@@ -126,7 +127,7 @@ pub fn tree_info(name: &str, t: &native_core::tree::TreePkg) {
         row("system", c(ORANGE, "touches the system: look at its build file first"));
     }
     out!("");
-    out!("{}", d(format!("`sudo native install {name}` asks the build server to take it from the tree and build it")));
+    out!("{}", d(if t.source.is_empty() { format!("`sudo native install {name}` asks the build server to take it from the tree and build it") } else { format!("`sudo native install {name}` shows its build file, then asks the build server to take it and build it") }));
 }
 
 pub fn repo_info(sp: &SyncPkg, g: &Graph) {

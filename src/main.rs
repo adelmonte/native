@@ -1155,6 +1155,18 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> b
         if !t.needs.is_empty() {
             err!("{} {} needs {}", ui::c(ui::YELLOW, "warning:"), t.name, t.needs);
         }
+        if !t.source.is_empty() {
+            // A submission: buildbot shows its build file, and what changed,
+            // and asks before taking it. That has to be read, so not in the background.
+            err!("{} {name} is a user submission ({}): the build server shows its build file before taking it", ui::cb(ui::FROST, "::"), t.source);
+            let mut c = command("buildbot");
+            c.args(["add", &t.source]);
+            if !c.status().is_ok_and(|s| s.success()) || !run(&["set", name, "keep", "on"], true) {
+                return false;
+            }
+            run(&["--detach", "build", name], false);
+            return true;
+        }
         if !ask(format!("{name} is in the official tree, not on the build server. Have the server take {} from there and build it?", t.name)) {
             return false;
         }

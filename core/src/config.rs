@@ -13,6 +13,14 @@ pub enum StandIn {
     Many(Vec<String>),
 }
 
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match StandIn::deserialize(d)? {
+        StandIn::One(s) if s.is_empty() => vec![],
+        StandIn::One(s) => vec![s],
+        StandIn::Many(v) => v.into_iter().filter(|s| !s.is_empty()).collect(),
+    })
+}
+
 impl StandIn {
     pub fn names(&self) -> Vec<&str> {
         match self {
@@ -111,11 +119,13 @@ pub struct Config {
     /// Which package to take when several provide a dependency and none is
     /// installed (`prefer = ["rust"]` over rustup for cargo).
     pub prefer: Vec<String>,
-    /// A tree's list of build files (its index.toml), read at each refresh:
-    /// `native search` shows what's in it that no repo has, and `native
-    /// install` asks the build server for one. Empty, the default: none.
-    /// native-install writes the official tree's.
-    pub tree_index: String,
+    /// Lists of build files (a tree's index.toml), one or several, read at
+    /// each refresh: `native search` shows what's in them that no repo has,
+    /// and `native install` asks the build server for one. Where two list a
+    /// name, the first wins. Empty, the default: none. native-install writes
+    /// the official tree's, and the hub's submissions commented out.
+    #[serde(deserialize_with = "one_or_many")]
+    pub tree_index: Vec<String>,
 }
 
 impl Default for Config {
@@ -143,7 +153,7 @@ impl Default for Config {
             services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),
             downloads: 8,
             prefer: vec![],
-            tree_index: String::new(),
+            tree_index: vec![],
         }
     }
 }
@@ -227,6 +237,17 @@ pub fn in_root(root: &Path, p: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tree_index_one_or_several() {
+        let c: Config = toml::from_str("tree_index = \"https://a/index.toml\"").unwrap();
+        assert_eq!(c.tree_index, ["https://a/index.toml"]);
+        let c: Config = toml::from_str("tree_index = [\"https://a/index.toml\", \"\", \"https://b/index.toml\"]").unwrap();
+        assert_eq!(c.tree_index, ["https://a/index.toml", "https://b/index.toml"]);
+        let c: Config = toml::from_str("tree_index = \"\"").unwrap();
+        assert!(c.tree_index.is_empty());
+        assert!(toml::from_str::<Config>("").unwrap().tree_index.is_empty());
+    }
+
     use super::*;
 
     #[test]

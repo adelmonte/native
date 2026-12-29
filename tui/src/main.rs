@@ -1038,7 +1038,8 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
             None => match native_core::tree::find(&data.tree, &row.name).filter(|_| app.view == View::Install) {
                 Some(t) => {
                     lines.push(kv_line("status", vec![Span::styled("○ not built yet", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
-                    lines.push(kv_line("from", vec![Span::styled("the official tree", Style::new().fg(FROST)), Span::styled("  your build server hasn't built it", Style::new().fg(DIM))]));
+                    let from = if t.source.is_empty() { "the official tree".to_string() } else { format!("a user submission, {}", t.source) };
+                    lines.push(kv_line("from", vec![Span::styled(from, Style::new().fg(FROST)), Span::styled("  your build server hasn't built it", Style::new().fg(DIM))]));
                     lines.push(kv_line("tested", if t.status == "built" { vec![Span::styled("built once as it is", Style::new().fg(GREEN))] } else { vec![Span::styled("not built here yet", Style::new().fg(DIM))] }));
                     if !t.needs.is_empty() {
                         lines.push(kv_line("needs", vec![Span::styled(t.needs.clone(), Style::new().fg(ORANGE))]));
