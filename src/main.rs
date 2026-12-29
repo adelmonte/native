@@ -1112,16 +1112,18 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 /// this machine, and built (now if the server is free, else queued). False
 /// when there is no build server here or neither tree has such a package.
 fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
+    // As whoever ran sudo: the SSH key that reaches the server is theirs.
+    let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root");
+    let command = |program: &str| match &user {
+        Some(u) => {
+            let mut c = std::process::Command::new("runuser");
+            c.args(["-u", u, "--", program]);
+            c
+        }
+        None => std::process::Command::new(program),
+    };
     let run = |args: &[&str], quiet: bool| {
-        // As whoever ran sudo: the SSH key that reaches the server is theirs.
-        let mut c = match std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root") {
-            Some(u) => {
-                let mut c = std::process::Command::new("runuser");
-                c.args(["-u", &u, "--", "buildbot"]);
-                c
-            }
-            None => std::process::Command::new("buildbot"),
-        };
+        let mut c = command("buildbot");
         c.args(args).stdin(std::process::Stdio::null());
         if quiet {
             c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -1130,13 +1132,28 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
     };
     if !run(&["show", name, "--json"], true) {
         let Some(t) = native_core::tree::find(tree, name) else { return false };
-        err!("{} {name} is in the official tree, not on the build server: asking it to take {}", ui::cb(ui::FROST, "::"), t.name);
         if !t.needs.is_empty() {
             err!("{} {} needs {}", ui::c(ui::YELLOW, "warning:"), t.name, t.needs);
         }
-        if !run(&["add", &t.name], false) {
-            return false;
+        // Taking it from the tree can take minutes (the first time, the server
+        // fetches the whole tree), and waits while the server is busy: all of
+        // it goes on in the background.
+        let log = std::env::temp_dir().join(format!("native-asked-{name}.log"));
+        let Ok(out) = std::fs::File::create(&log) else { return false };
+        if let Some(u) = &user {
+            let _ = std::process::Command::new("chown").args([u.as_str(), &log.to_string_lossy()]).status();
         }
+        let started = command("setsid")
+            .args(["-f", "sh", "-c", r#"buildbot add "$1" && buildbot set "$2" keep on && buildbot --detach build "$2""#, "sh", &t.name, name])
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone().map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null()))
+            .stderr(std::process::Stdio::from(out))
+            .status()
+            .is_ok_and(|s| s.success());
+        if started {
+            err!("{} {name} is in the official tree, not on the build server: it takes {} from there and builds it, in the background (log: {})", ui::cb(ui::FROST, "::"), t.name, log.display());
+        }
+        return started;
     }
     err!("{} {name} is not published yet: asking the build server for it", ui::cb(ui::FROST, "::"));
     if !run(&["set", name, "keep", "on"], true) {
