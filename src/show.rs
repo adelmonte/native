@@ -14,6 +14,7 @@ pub fn repo_tag(repo: &str) -> String {
     match repo {
         "" => d("unknown"),
         "local" => c(PURPLE, repo),
+        "tree" => c(TEAL, repo),
         r if native_core::config::is_buildbot(r) => c(FROST, repo),
         _ => c(BLUE, repo),
     }
@@ -99,6 +100,35 @@ pub fn info(p: &Package, g: &Graph, note: Option<String>) {
 }
 
 /// A package the repos have that isn't installed.
+/// A package only the official tree has: what its index says.
+pub fn tree_info(name: &str, t: &native_core::tree::TreePkg) {
+    out!("{} {} {}", cb(FROST, name), b(&t.version), repo_tag("tree"));
+    if !t.description.is_empty() {
+        out!("{}", c(SNOW, &t.description));
+    }
+    out!("");
+    let k = 14;
+    let row = |key: &str, v: String| {
+        if vis(&v) > 0 {
+            out!("{}{v}", pad(&d(key), k));
+        }
+    };
+    row("installed", c(YELLOW, "no"));
+    row("built", c(YELLOW, "not by your build server yet"));
+    if t.name != name {
+        row("build file", t.name.clone());
+    }
+    row("tested", if t.status == "built" { c(GREEN, "built once as it is") } else { d("not built here yet") });
+    row("needs", c(ORANGE, &t.needs));
+    row("uses X11", if t.x11 { "yes".to_string() } else { String::new() });
+    row("note", t.note.clone());
+    if t.system {
+        row("system", c(ORANGE, "touches the system: look at its build file first"));
+    }
+    out!("");
+    out!("{}", d(format!("`sudo native install {name}` asks the build server to take it from the tree and build it")));
+}
+
 pub fn repo_info(sp: &SyncPkg, g: &Graph) {
     let p = &sp.pkg;
     out!("{} {} {}", cb(FROST, &p.name), b(&p.version), repo_tag(&sp.repo));
@@ -202,11 +232,13 @@ fn versions(h: &HistoryRow, color: bool) -> String {
     }
 }
 
-pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>) {
+/// `remarks`: what to say beside a hit from the official tree.
+pub fn search(hits: &[&SyncPkg], installed: &HashMap<String, String>, remarks: &HashMap<String, String>) {
     for sp in hits {
         let mark = match installed.get(&sp.pkg.name) {
             Some(v) if v == &sp.pkg.version => cb(GREEN, " ✓ installed"),
             Some(v) => c(YELLOW, format!(" ✓ installed {v}")),
+            None if sp.repo == "tree" => d(format!(" {}", remarks.get(&sp.pkg.name).map_or("not built yet", String::as_str))),
             None => String::new(),
         };
         if ui::on() {

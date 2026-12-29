@@ -306,6 +306,10 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
         report.push(st);
         all.extend(pkgs);
     }
+    // Softly: a repo works without the tree's list.
+    if let Err(e) = crate::tree::refresh(cfg, root) {
+        eprintln!("native: the tree's list: {e:#}");
+    }
     std::fs::write(dir.join(".checked"), b"")?;
     Ok((ruled(cfg, all), report))
 }

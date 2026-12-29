@@ -111,6 +111,10 @@ pub struct Config {
     /// Which package to take when several provide a dependency and none is
     /// installed (`prefer = ["rust"]` over rustup for cargo).
     pub prefer: Vec<String>,
+    /// The official tree's list of build files (index.toml), read at each
+    /// refresh: `native search` shows what's in it that no repo has, and
+    /// `native install` asks the build server for one. Empty: not read.
+    pub tree_index: String,
 }
 
 impl Default for Config {
@@ -138,6 +142,7 @@ impl Default for Config {
             services: ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"].map(PathBuf::from).to_vec(),
             downloads: 8,
             prefer: vec![],
+            tree_index: "https://git.nativelinux.io/native/tree/raw/master/index.toml".into(),
         }
     }
 }

@@ -31,6 +31,7 @@ pub mod pkginfo;
 pub mod resolve;
 pub mod services;
 pub mod syncdb;
+pub mod tree;
 pub mod tx;
 pub mod ui;
 pub mod version;

@@ -16,14 +16,15 @@ native update [-n]              refresh, upgrade, take same-version rebuilds
 native refresh                  check the repos for updates without installing
 native install <pkg|file>...    from the repo, or package files from disk
                                  a package the build server's tree has but hasn't published is
-                                 asked for there, and installed by the update that finds it
+                                 asked for there, and installed by the update that finds it;
+                                 one only the official tree has, the server takes from it first
 native remove <pkg>...          [--cascade] [--purge] [--keep-deps]
 native undo                     reverse the last transaction
 native downgrade <pkg> [ver]    an older cached version, held there
 native hold [<pkg> [why]]       keep a package at its version; no args lists holds
 native unhold <pkg>
 native clean [--keep N]         cached packages, keeping installed and N older versions
-native search [words] [-q]
+native search [words] [-q]      the repos, and what the official tree has that they don't
 
 native list [--explicit|--deps|--orphans|--noted|--unnoted|--foreign|--upgradable]
 native mark <pkg>... --dep|--explicit
@@ -85,6 +86,8 @@ keep = []            # paths never replaced once present
 merge_configs = true # a config you and its package both changed: merge when no lines collide
 downloads = 8
 prefer = []          # taken when several packages provide a dependency
+# the official tree's list of build files: search shows what no repo has, install asks the build server for it; "" turns it off
+tree_index = "https://git.nativelinux.io/native/tree/raw/master/index.toml"
 never = []           # packages native acts as if no repo has, even as a dependency
 
 services = ["/usr/lib/supervisor", "/etc/supervisor", "/etc/schedule-daemon"]

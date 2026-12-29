@@ -294,6 +294,8 @@ end
 
 /// The repo name for package files installed from disk.
 const LOCAL: &str = "local";
+/// Search hits from the official tree that no repo has.
+const TREE: &str = "tree";
 
 #[derive(clap::Args)]
 struct TxArgs {
@@ -544,7 +546,8 @@ fn run(mut cli: Cli) -> Result<()> {
             let mut notes = vec![];
             let has = |repo: &[syncdb::SyncPkg], n: &str| repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.groups.iter().any(|g| g == n) || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
             if !tx.dry_run && cli.root == Path::new("/") {
-                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n)).cloned().collect();
+                let tree = native_core::tree::read(cfg, &cli.root);
+                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n, &tree)).cloned().collect();
                 if !asked.is_empty() {
                     let fresh = fetch::refresh(cfg, &cli.root)?;
                     repo.retain(|sp| sp.repo == LOCAL);
@@ -800,10 +803,27 @@ fn run(mut cli: Cli) -> Result<()> {
             let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
             // Each name once, from the repo it would install from.
             let mut seen = std::collections::HashSet::new();
+            // And what the official tree has that no repo does: the build server can build it.
+            let tree = native_core::tree::read(&cfg, &cli.root);
+            let published: std::collections::HashSet<&str> = repo.iter().map(|sp| sp.pkg.name.as_str()).collect();
+            let unbuilt: Vec<syncdb::SyncPkg> = tree
+                .iter()
+                .filter(|t| !published.contains(t.name.as_str()) && !t.makes.iter().any(|m| published.contains(m.as_str())))
+                .filter(|t| terms.iter().all(|w| search_match(&t.name, &t.description, w)))
+                .map(|t| syncdb::SyncPkg {
+                    repo: TREE.into(),
+                    pkg: pkginfo::Package { name: t.name.clone(), version: t.version.clone(), description: t.description.clone(), ..Default::default() },
+                    filename: String::new(),
+                    csize: 0,
+                    sha256: String::new(),
+                })
+                .collect();
+            let remarks: std::collections::HashMap<String, String> = tree.iter().map(|t| (t.name.clone(), t.remark())).collect();
             let mut hits: Vec<&syncdb::SyncPkg> = repo
                 .iter()
                 .filter(|sp| seen.insert(sp.pkg.name.as_str()))
                 .filter(|sp| terms.iter().all(|t| search_match(&sp.pkg.name, &sp.pkg.description, t)))
+                .chain(unbuilt.iter())
                 .collect();
             // Name matches first, then alphabetical.
             hits.sort_by_key(|sp| (!terms.iter().any(|t| sp.pkg.name.contains(t.as_str())), sp.pkg.name.clone()));
@@ -818,7 +838,7 @@ fn run(mut cli: Cli) -> Result<()> {
             } else if lines {
                 show::search_lines(&hits, &installed);
             } else {
-                show::search(&hits, &installed);
+                show::search(&hits, &installed, &remarks);
             }
             Ok(())
         }
@@ -954,8 +974,14 @@ fn run(mut cli: Cli) -> Result<()> {
                     // Not installed: what the repos offer under that name.
                     let cfg = Config::load_in(&cli.root, &cli.config)?;
                     let repo = fetch::cached(&cfg, &cli.root)?;
-                    let Some(sp) = repo.iter().find(|sp| sp.pkg.name == package) else { bail!("{package} is not installed, and no repo has it") };
-                    show::repo_info(sp, &g);
+                    match repo.iter().find(|sp| sp.pkg.name == package) {
+                        Some(sp) => show::repo_info(sp, &g),
+                        None => {
+                            let tree = native_core::tree::read(&cfg, &cli.root);
+                            let Some(t) = native_core::tree::find(&tree, &package) else { bail!("{package} is not installed, and neither a repo nor the official tree has it") };
+                            show::tree_info(&package, t);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1081,10 +1107,11 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
     transact_in(cli, args, header, None, make_plan)
 }
 
-/// Ask the build server for a package its tree has and no repo does: kept
-/// for this machine, and built (now if the server is free, else queued).
-/// False when there is no build server here or its tree has no such package.
-fn ask_buildbot(name: &str) -> bool {
+/// Ask the build server for a package no repo has: one its tree has, or else
+/// one the official tree has, which it takes first (`buildbot add`). Kept for
+/// this machine, and built (now if the server is free, else queued). False
+/// when there is no build server here or neither tree has such a package.
+fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
     let run = |args: &[&str], quiet: bool| {
         // As whoever ran sudo: the SSH key that reaches the server is theirs.
         let mut c = match std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root") {
@@ -1102,7 +1129,14 @@ fn ask_buildbot(name: &str) -> bool {
         c.status().is_ok_and(|s| s.success())
     };
     if !run(&["show", name, "--json"], true) {
-        return false;
+        let Some(t) = native_core::tree::find(tree, name) else { return false };
+        err!("{} {name} is in the official tree, not on the build server: asking it to take {}", ui::cb(ui::FROST, "::"), t.name);
+        if !t.needs.is_empty() {
+            err!("{} {} needs {}", ui::c(ui::YELLOW, "warning:"), t.name, t.needs);
+        }
+        if !run(&["add", &t.name], false) {
+            return false;
+        }
     }
     err!("{} {name} is not published yet: asking the build server for it", ui::cb(ui::FROST, "::"));
     if !run(&["set", name, "keep", "on"], true) {
