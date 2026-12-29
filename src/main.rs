@@ -547,7 +547,7 @@ fn run(mut cli: Cli) -> Result<()> {
             let has = |repo: &[syncdb::SyncPkg], n: &str| repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.groups.iter().any(|g| g == n) || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
             if !tx.dry_run && cli.root == Path::new("/") {
                 let tree = native_core::tree::read(cfg, &cli.root);
-                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n, &tree)).cloned().collect();
+                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n, &tree, tx.yes)).cloned().collect();
                 if !asked.is_empty() {
                     let fresh = fetch::refresh(cfg, &cli.root)?;
                     repo.retain(|sp| sp.repo == LOCAL);
@@ -1111,16 +1111,36 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 /// one the official tree has, which it takes first (`buildbot add`). Kept for
 /// this machine, and built (now if the server is free, else queued). False
 /// when there is no build server here or neither tree has such a package.
-fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
+fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> bool {
     // As whoever ran sudo: the SSH key that reaches the server is theirs.
     let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root");
-    let command = |program: &str| match &user {
-        Some(u) => {
-            let mut c = std::process::Command::new("runuser");
-            c.args(["-u", u, "--", program]);
-            c
+    // sudo drops XDG_RUNTIME_DIR, which an SSH config may name (ControlPath).
+    let runtime = user.as_ref().filter(|_| std::env::var_os("XDG_RUNTIME_DIR").is_none()).and_then(|u| {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        let uid = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[0] == u.as_str())?[2].to_string();
+        Some(format!("/run/user/{uid}")).filter(|d| Path::new(d).is_dir())
+    });
+    let command = |program: &str| {
+        let mut c = match &user {
+            Some(u) => {
+                let mut c = std::process::Command::new("runuser");
+                c.args(["-u", u, "--", program]);
+                c
+            }
+            None => std::process::Command::new(program),
+        };
+        if let Some(d) = &runtime {
+            c.env("XDG_RUNTIME_DIR", d);
         }
-        None => std::process::Command::new(program),
+        c
+    };
+    let ask = |question: String| {
+        if yes || !std::io::stdin().is_terminal() {
+            return true;
+        }
+        eprint!("{} {} {} ", ui::cb(ui::FROST, "::"), ui::b(&question), ui::d("[y/N]"));
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer).is_ok() && matches!(answer.trim(), "y" | "Y" | "yes")
     };
     let run = |args: &[&str], quiet: bool| {
         let mut c = command("buildbot");
@@ -1134,6 +1154,9 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
         let Some(t) = native_core::tree::find(tree, name) else { return false };
         if !t.needs.is_empty() {
             err!("{} {} needs {}", ui::c(ui::YELLOW, "warning:"), t.name, t.needs);
+        }
+        if !ask(format!("{name} is in the official tree, not on the build server. Have the server take {} from there and build it?", t.name)) {
+            return false;
         }
         // Taking it from the tree can take minutes (the first time, the server
         // fetches the whole tree), and waits while the server is busy: all of
@@ -1151,9 +1174,12 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
             .status()
             .is_ok_and(|s| s.success());
         if started {
-            err!("{} {name} is in the official tree, not on the build server: it takes {} from there and builds it, in the background (log: {})", ui::cb(ui::FROST, "::"), t.name, log.display());
+            err!("{} the build server takes {} from the official tree and builds it, in the background (log: {})", ui::cb(ui::FROST, "::"), t.name, log.display());
         }
         return started;
+    }
+    if !ask(format!("{name} is on the build server but not built yet. Have it built?")) {
+        return false;
     }
     err!("{} {name} is not published yet: asking the build server for it", ui::cb(ui::FROST, "::"));
     if !run(&["set", name, "keep", "on"], true) {
