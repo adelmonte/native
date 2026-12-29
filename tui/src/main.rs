@@ -168,6 +168,8 @@ struct Data {
     in_apps: HashMap<String, Vec<String>>,
     /// What forge built each package with, as it recorded at build time.
     flags: HashMap<String, native_core::fetch::BuildFlags>,
+    /// The official tree's build files: those no repo has, the build server can build.
+    tree: Vec<native_core::tree::TreePkg>,
 }
 
 impl Data {
@@ -222,6 +224,7 @@ impl Data {
             apps,
             in_apps,
             flags: native_core::fetch::build_flags(&cfg, &cli.root),
+            tree: native_core::tree::read(&cfg, &cli.root),
             checked: native_core::fetch::last_checked(&cfg, &cli.root),
             notes: db.notes()?,
             history: db.history(None, 500)?,
@@ -523,6 +526,20 @@ impl App {
                         installed: have.contains_key(sp.pkg.name.as_str()),
                         desc: sp.pkg.description.clone(),
                     }})
+                    .chain(
+                        // Last, what only the official tree has: installing asks the build server for it.
+                        data.tree
+                            .iter()
+                            .filter(|t| !data.winner.contains_key(&t.name) && !t.makes.iter().any(|m| data.winner.contains_key(m)) && !have.contains_key(t.name.as_str()))
+                            .map(|t| Row {
+                                name: t.name.clone(),
+                                version: t.version.clone(),
+                                extra: "tree".into(),
+                                extra_color: DIM,
+                                installed: false,
+                                desc: t.description.clone(),
+                            }),
+                    )
                     .collect()
             }
             View::Remove => data
@@ -1018,7 +1035,28 @@ fn preview(app: &App, data: &Data, width: usize) -> Text<'static> {
                 lines.push(kv_line("packager", vec![Span::styled(s.pkg.packager.clone(), Style::new().fg(DIM))]));
                 built_with(&mut lines, data, &row.name, &s.repo, &s.pkg.version, width);
             }
-            None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
+            None => match native_core::tree::find(&data.tree, &row.name).filter(|_| app.view == View::Install) {
+                Some(t) => {
+                    lines.push(kv_line("status", vec![Span::styled("○ not built yet", Style::new().fg(YELLOW).add_modifier(Modifier::BOLD))]));
+                    lines.push(kv_line("from", vec![Span::styled("the official tree", Style::new().fg(FROST)), Span::styled("  your build server hasn't built it", Style::new().fg(DIM))]));
+                    lines.push(kv_line("tested", if t.status == "built" { vec![Span::styled("built once as it is", Style::new().fg(GREEN))] } else { vec![Span::styled("not built here yet", Style::new().fg(DIM))] }));
+                    if !t.needs.is_empty() {
+                        lines.push(kv_line("needs", vec![Span::styled(t.needs.clone(), Style::new().fg(ORANGE))]));
+                    }
+                    if t.x11 {
+                        lines.push(kv_line("uses X11", vec![Span::raw("yes")]));
+                    }
+                    if t.system {
+                        lines.push(kv_line("system", vec![Span::styled("touches the system: look at its build file first", Style::new().fg(ORANGE))]));
+                    }
+                    if !t.note.is_empty() {
+                        lines.push(kv_line("note", vec![Span::raw(t.note.clone())]));
+                    }
+                    lines.push(Line::raw(""));
+                    lines.push(Line::styled("Enter asks the build server to take it from the tree and build it; the next update installs it.", Style::new().fg(DIM)));
+                }
+                None => lines.push(Line::styled("no longer installed, and no repo has it", Style::new().fg(DIM))),
+            },
         },
     }
     Text::from(lines)
