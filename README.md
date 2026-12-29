@@ -86,7 +86,8 @@ keep = []            # paths never replaced once present
 merge_configs = true # a config you and its package both changed: merge when no lines collide
 downloads = 8
 prefer = []          # taken when several packages provide a dependency
-# the official tree's list of build files: search shows what no repo has, install asks the build server for it; "" turns it off
+# a tree's list of build files: search shows what no repo has, install asks the build server for it
+# (unset or "": none; native-install writes the official tree's)
 tree_index = "https://git.nativelinux.io/native/tree/raw/master/index.toml"
 never = []           # packages native acts as if no repo has, even as a dependency
 
