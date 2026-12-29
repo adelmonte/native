@@ -1142,9 +1142,9 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg]) -> bool {
     if !run(&["set", name, "keep", "on"], true) {
         return false;
     }
-    // Built now, queued behind what the server is doing, or failed: the
-    // repo says which.
-    run(&["build", name], false);
+    // In the background: queued behind what the server is doing, or started
+    // now. The repo says when it's in; `native update` installs it then.
+    run(&["--detach", "build", name], false);
     true
 }
 
