@@ -867,7 +867,9 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Waiting => {
-            let names = native_core::waiting::list(&cli.root);
+            // Installed by an update that hasn't tidied the list since.
+            let installed: Vec<String> = Db::open(&cli.db).and_then(|db| db.packages()).map(|ps| ps.into_iter().map(|p| p.name).collect()).unwrap_or_default();
+            let names: Vec<String> = native_core::waiting::list(&cli.root).into_iter().filter(|n| !installed.contains(n)).collect();
             if names.is_empty() {
                 println!("{}", ui::d("nothing waiting: everything asked for is published"));
                 return Ok(());
@@ -1222,7 +1224,10 @@ fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool)>> {
         list.iter()
             .map(|v| {
                 let name = v["name"].as_str().unwrap_or_default().to_string();
-                let line = v["line"].as_str().unwrap_or_default().to_string();
+                let line = match v["version"].as_str() {
+                    Some(ver) => format!("{ver}: {}", v["line"].as_str().unwrap_or_default()),
+                    None => v["line"].as_str().unwrap_or_default().to_string(),
+                };
                 match v["state"].as_str() {
                     Some("gone") => {
                         let log = std::fs::read_to_string(asked_log(&name)).unwrap_or_default();
