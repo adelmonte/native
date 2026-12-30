@@ -1,7 +1,7 @@
 # native
 
 A package manager for systems whose packages are built by
-[buildbot](https://github.com/adelmonte/buildbot). One CLI for installing, removing,
+[buildbot](https://github.com/nativelinux/buildbot). One CLI for installing, removing,
 updating and asking questions about packages, with notes on why each package
 is there, a full history of every change, undo, and config files that
 merge instead of piling up beside yours.
