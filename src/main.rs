@@ -2,7 +2,7 @@ mod show;
 
 use native_core::{apps, config, db, fetch, graph, out, err, pkgfile, pkginfo, resolve, running_as_root, syncdb, tx, ui, version};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use db::Db;
 use graph::Graph;
@@ -31,10 +31,18 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Install packages (and what they need) from the repos, or package files from disk
+    ///
+    /// One no repo has yet is built on the build server first, and installs
+    /// itself once it is published; a desktop notification says when. A
+    /// project's page (GitHub, GitLab, Codeberg, PyPI, crates.io, npm) gets
+    /// a build file written for it by `buildbot new`, which shows it first.
     Install {
-        /// Packages, groups (every package in the group), or package files
+        /// Packages, groups (every package in the group), package files, or project pages
         #[arg(required = true)]
         packages: Vec<String>,
+        /// Stay until what is being built on the build server is installed
+        #[arg(long)]
+        wait: bool,
         /// Skip the ones already installed at the version they'd get
         #[arg(long)]
         needed: bool,
@@ -170,7 +178,11 @@ enum Cmd {
     /// Let a held package update again
     Unhold { package: String },
     /// What you asked the build server for that isn't published yet, and where each stands
-    Waiting,
+    Waiting {
+        /// Install each as it is published, in the background (started by `native install`)
+        #[arg(long, hide = true)]
+        watch: bool,
+    },
     /// Call off a package's build on the build server, and stop waiting for it
     ///
     /// Its queued build is taken out and a build of it that is running ends;
@@ -519,14 +531,34 @@ fn run(mut cli: Cli) -> Result<()> {
             print!("{FISH_NAMES}");
             Ok(())
         }
-        Cmd::Install { ref packages, needed, asdeps, asexplicit, ref tx, .. } => transact(&cli, tx, false, |cfg, _db, installed| {
+        Cmd::Install { ref packages, needed, asdeps, asexplicit, wait, ref tx } => {
+            let mut built = vec![];
+            transact(&cli, tx, false, |cfg, _db, installed| {
             // Package files given on the command line come first, so they win over
             // the repo's version; their dependencies come from the repos.
             let mut repo = vec![];
             let mut names = vec![];
             // repo/name: that repo's package, not the first repo's.
             let mut from: Vec<(String, String)> = vec![];
-            for t in packages {
+            // Project pages: buildbot new writes a build file, shows it and adds it.
+            let mut new = vec![];
+            for t in packages.iter().filter(|t| t.starts_with("https://") || t.starts_with("http://")) {
+                let name = project_name(t).with_context(|| format!("no package name in {t}: `buildbot new <name> {t}` names it"))?;
+                if tx.dry_run || cli.root != Path::new("/") {
+                    bail!("{t}: a project page is only added for real, on this system");
+                }
+                err!("{} {name}: writing its build file from {t}", ui::cb(ui::FROST, "::"));
+                let mut c = as_user("buildbot");
+                c.args(["new", &name, t]);
+                if tx.yes || !std::io::stdin().is_terminal() {
+                    c.arg("--yes");
+                }
+                if !c.status().is_ok_and(|s| s.success()) {
+                    bail!("{name} wasn't added to the build server's tree");
+                }
+                new.push(name);
+            }
+            for t in packages.iter().filter(|t| !t.starts_with("https://") && !t.starts_with("http://")) {
                 let path = Path::new(t);
                 if let Some((r, n)) = t.split_once('/').filter(|(r, n)| !r.is_empty() && !n.contains('/') && !path.exists()) {
                     from.push((r.to_string(), n.to_string()));
@@ -560,7 +592,15 @@ fn run(mut cli: Cli) -> Result<()> {
             let has = |repo: &[syncdb::SyncPkg], n: &str| repo.iter().any(|sp| sp.pkg.name == n || sp.pkg.groups.iter().any(|g| g == n) || sp.pkg.provides.iter().any(|p| pkginfo::dep_name(p) == n));
             if !tx.dry_run && cli.root == Path::new("/") {
                 let tree = native_core::tree::read(cfg, &cli.root);
-                let asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n, &tree, tx.yes)).cloned().collect();
+                let mut asked: Vec<String> = names.iter().filter(|n| !has(&repo, n) && ask_buildbot(n, &tree, tx.yes)).cloned().collect();
+                for n in &new {
+                    let kept = as_user("buildbot").args(["set", n, "keep", "on"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+                    let _ = as_user("buildbot").args(["--detach", "build", n]).stdin(std::process::Stdio::null()).status();
+                    if kept {
+                        asked.push(n.clone());
+                    }
+                }
+                names.extend(new.iter().cloned());
                 if !asked.is_empty() {
                     let fresh = fetch::refresh(cfg, &cli.root)?;
                     repo.retain(|sp| sp.repo == LOCAL);
@@ -568,8 +608,11 @@ fn run(mut cli: Cli) -> Result<()> {
                     let later: Vec<String> = asked.into_iter().filter(|n| !has(&repo, n)).collect();
                     if !later.is_empty() {
                         native_core::waiting::add(&cli.root, &later)?;
-                        notes.push(format!("{} {} built on the build server; `native update` installs {} once published", later.join(", "), if later.len() == 1 { "is being" } else { "are being" }, if later.len() == 1 { "it" } else { "them" }));
+                        start_watch();
+                        let one = later.len() == 1;
+                        notes.push(format!("{} {} built on the build server, and {} once published (`native waiting` shows where {} stand{})", later.join(", "), if one { "is being" } else { "are being" }, if one { "installs itself" } else { "install themselves" }, if one { "it" } else { "they" }, if one { "s" } else { "" }));
                         names.retain(|n| !later.contains(n));
+                        built = later;
                     }
                 }
             }
@@ -602,8 +645,12 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             plan.notes.splice(0..0, notes);
             Ok(plan)
-        })
-        .map(drop),
+        })?;
+            if wait && !built.is_empty() {
+                wait_for(&cli, &built);
+            }
+            Ok(())
+        }
         Cmd::Remove { ref packages, cascade, purge, keep_deps, force, ref tx } => {
             let how = resolve::RemoveHow { cascade, purge, keep_deps, nodeps: tx.nodeps > 0, force };
             transact(&cli, tx, false, |cfg, _db, installed| resolve::remove(installed, packages, how, &cfg.protect)).map(drop)
@@ -662,7 +709,7 @@ fn run(mut cli: Cli) -> Result<()> {
             if !still.is_empty() {
                 match waiting_report(&still) {
                     Some(report) => {
-                        for (name, line, let_go) in report {
+                        for (name, line, let_go, _) in report {
                             plan.notes.push(format!("{} {}", ui::b(&name), ui::d(&line)));
                             if let_go {
                                 gone.push(name);
@@ -866,7 +913,8 @@ fn run(mut cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Waiting => {
+        Cmd::Waiting { watch: true } => watch(&cli),
+        Cmd::Waiting { watch: false } => {
             // Installed by an update that hasn't tidied the list since.
             let installed: Vec<String> = Db::open(&cli.db).and_then(|db| db.packages()).map(|ps| ps.into_iter().map(|p| p.name).collect()).unwrap_or_default();
             let names: Vec<String> = native_core::waiting::list(&cli.root).into_iter().filter(|n| !installed.contains(n)).collect();
@@ -877,7 +925,7 @@ fn run(mut cli: Cli) -> Result<()> {
             match waiting_report(&names) {
                 Some(report) => {
                     let w = report.iter().map(|(n, ..)| n.len()).max().unwrap_or(0);
-                    for (name, line, let_go) in report {
+                    for (name, line, let_go, _) in report {
                         println!("{}  {}{}", ui::b(format!("{name:<w$}")), line, if let_go { ui::d(" (the next `native update` stops waiting for it)") } else { String::new() });
                     }
                 }
@@ -1186,11 +1234,7 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 fn as_user(program: &str) -> std::process::Command {
     let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root");
     // sudo drops XDG_RUNTIME_DIR, which an SSH config may name (ControlPath).
-    let runtime = user.as_ref().filter(|_| std::env::var_os("XDG_RUNTIME_DIR").is_none()).and_then(|u| {
-        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
-        let uid = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[0] == u.as_str())?[2].to_string();
-        Some(format!("/run/user/{uid}")).filter(|d| Path::new(d).is_dir())
-    });
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").is_none().then(user_runtime).flatten();
     let mut c = match &user {
         Some(u) => {
             let mut c = std::process::Command::new("runuser");
@@ -1214,9 +1258,10 @@ fn asked_log(name: &str) -> PathBuf {
 const ASKED_END: &str = "native: request ended with status ";
 
 /// What the build server says of packages that are waited for: one line
-/// each, and whether to stop waiting (it's gone from the server's tree, or
-/// was cancelled there). None when the server can't be asked.
-fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool)>> {
+/// each, whether to stop waiting (it's gone from the server's tree, or was
+/// cancelled there), and whether its build failed. None when the server
+/// can't be asked.
+fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool, bool)>> {
     let out = as_user("buildbot").args(["progress", "--json"]).args(names).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let list: Vec<serde_json::Value> = text.lines().rev().find(|l| l.trim_start().starts_with('[')).and_then(|l| serde_json::from_str(l).ok())?;
@@ -1228,7 +1273,8 @@ fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool)>> {
                     Some(ver) => format!("{ver}: {}", v["line"].as_str().unwrap_or_default()),
                     None => v["line"].as_str().unwrap_or_default().to_string(),
                 };
-                match v["state"].as_str() {
+                let failed = v["state"].as_str() == Some("failed");
+                let (name, line, let_go) = match v["state"].as_str() {
                     Some("gone") => {
                         let log = std::fs::read_to_string(asked_log(&name)).unwrap_or_default();
                         let ended = log.lines().rev().find_map(|l| l.strip_prefix(ASKED_END));
@@ -1244,10 +1290,167 @@ fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool)>> {
                     }
                     Some("cancelled") => (name, line, true),
                     _ => (name, line, false),
-                }
+                };
+                (name, line, let_go, failed)
             })
             .collect(),
     )
+}
+
+/// The package name in a project's page: its last part, as buildbot new
+/// would be told it (github.com/sharkdp/hexyl, pypi.org/project/hexyl/).
+fn project_name(url: &str) -> Option<String> {
+    let path = url.split_once("://")?.1.split(['?', '#']).next()?;
+    let mut parts: Vec<&str> = path.split('/').skip(1).filter(|p| !p.is_empty()).collect();
+    // gitlab.com/group/project/-/tree/main and the like.
+    if let Some(i) = parts.iter().position(|p| *p == "-") {
+        parts.truncate(i);
+    }
+    let last = parts.last()?.trim_end_matches(".git").to_lowercase();
+    let ok = !last.is_empty() && last.chars().all(|c| c.is_ascii_alphanumeric() || "+-._@".contains(c)) && !last.starts_with(['-', '.']);
+    ok.then_some(last)
+}
+
+/// The directory of whoever ran sudo, where their desktop's bus is.
+fn user_runtime() -> Option<String> {
+    let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root")?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    let uid = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[0] == user.as_str())?[2].to_string();
+    Some(format!("/run/user/{uid}")).filter(|d| Path::new(d).is_dir())
+}
+
+/// A desktop notification for whoever ran sudo; nothing when there's no desktop.
+fn notify(summary: &str, body: &str) {
+    let Some(dir) = std::env::var("XDG_RUNTIME_DIR").ok().or_else(user_runtime) else { return };
+    let _ = as_user("gdbus")
+        .env("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus"))
+        .args(["call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", "native", "0", "", summary, body, "[]", "{}", "int32 -1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Where the background watcher keeps its process id, and writes.
+const WATCH_PID: &str = "/run/native-watch.pid";
+const WATCH_LOG: &str = "/var/log/native-watch.log";
+
+/// The background `native waiting --watch`, unless one runs already.
+fn start_watch() {
+    let pid = std::fs::read_to_string(WATCH_PID).unwrap_or_default();
+    if !pid.trim().is_empty() && Path::new("/proc").join(pid.trim()).exists() {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let Ok(log) = std::fs::OpenOptions::new().create(true).append(true).open(WATCH_LOG) else { return };
+    let _ = std::process::Command::new("setsid")
+        .arg("-f")
+        .arg(me)
+        .args(["waiting", "--watch"])
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone().map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null()))
+        .stderr(std::process::Stdio::from(log))
+        .status();
+}
+
+/// Every few minutes: install what is waited for and published since, and
+/// say so on the desktop. A package that would take another one's place is
+/// left for `native install` to ask about. Ends when nothing waits, or a
+/// day on (the next `native update` takes it from there).
+fn watch(cli: &Cli) -> Result<()> {
+    if !running_as_root() {
+        bail!("installing needs root");
+    }
+    let pid = std::fs::read_to_string(WATCH_PID).unwrap_or_default();
+    if !pid.trim().is_empty() && pid.trim() != std::process::id().to_string() && Path::new("/proc").join(pid.trim()).exists() {
+        return Ok(());
+    }
+    std::fs::write(WATCH_PID, format!("{}\n", std::process::id()))?;
+    let started = std::time::Instant::now();
+    let mut told = std::collections::HashSet::new();
+    let args = TxArgs { dry_run: false, yes: true, download_only: false, nodeps: 0, assume_installed: vec![], overwrite: vec![], dbonly: false, noscriptlet: false };
+    while started.elapsed() < std::time::Duration::from_secs(24 * 3600) {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        let installed: Vec<String> = Db::open(&cli.db).and_then(|db| db.packages()).map(|ps| ps.into_iter().map(|p| p.name).collect()).unwrap_or_default();
+        let waiting: Vec<String> = native_core::waiting::list(&cli.root).into_iter().filter(|n| !installed.contains(n) && !told.contains(&format!("left {n}"))).collect();
+        if waiting.is_empty() {
+            break;
+        }
+        let Ok(cfg) = Config::load_in(&cli.root, &cli.config) else { continue };
+        let Ok(repo) = fetch::refresh(&cfg, &cli.root) else { continue };
+        let ready: Vec<String> = waiting.iter().filter(|n| repo.iter().any(|sp| &sp.pkg.name == *n)).cloned().collect();
+        if !ready.is_empty() {
+            let mut replaces = vec![];
+            let done = transact(cli, &args, false, |_, _, installed| {
+                let plan = resolve::install(installed, &repo, &ready)?;
+                if !plan.remove.is_empty() {
+                    replaces = plan.remove.iter().map(|r| r.name.clone()).collect();
+                    bail!("it would remove {}", replaces.join(", "));
+                }
+                Ok(plan)
+            });
+            match done {
+                Ok(_) => {
+                    native_core::waiting::forget(&cli.root, |n| ready.iter().any(|r| r == n))?;
+                    notify(&format!("{} installed", ready.join(", ")), "Built on the build server and installed.");
+                }
+                Err(_) if !replaces.is_empty() => {
+                    for n in &ready {
+                        told.insert(format!("left {n}"));
+                    }
+                    notify(&format!("{} is ready", ready.join(", ")), &format!("It replaces {}: sudo native install {}", replaces.join(", "), ready.join(" ")));
+                }
+                // Another native is running, or the download failed: next time.
+                Err(e) => err!("{e:#}"),
+            }
+        }
+        let still: Vec<String> = waiting.iter().filter(|n| !ready.contains(n)).cloned().collect();
+        if still.is_empty() {
+            continue;
+        }
+        for (name, line, let_go, failed) in waiting_report(&still).unwrap_or_default() {
+            if let_go {
+                native_core::waiting::forget(&cli.root, |n| n == name)?;
+                notify(&format!("{name} won't be installed"), &line);
+            } else if failed && told.insert(format!("{name} {line}")) {
+                notify(&format!("{name} failed to build"), &format!("{line}. It installs itself if a later build works."));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(WATCH_PID);
+    Ok(())
+}
+
+/// `native install --wait`: what each package is doing on the build server
+/// until the background watcher has installed it.
+fn wait_for(cli: &Cli, names: &[String]) {
+    err!("{} waiting here; Ctrl+C stops waiting, and {} still installs itself", ui::cb(ui::FROST, "::"), names.join(", "));
+    let mut last = std::collections::HashMap::new();
+    loop {
+        let installed: Vec<String> = Db::open(&cli.db).and_then(|db| db.packages()).map(|ps| ps.into_iter().map(|p| p.name).collect()).unwrap_or_default();
+        let listed = native_core::waiting::list(&cli.root);
+        let open: Vec<String> = names.iter().filter(|n| last.get(*n).is_none_or(|l: &String| l != "done")).cloned().collect();
+        for n in &open {
+            if installed.contains(n) {
+                out!("{} {n} installed", ui::c(ui::GREEN, "✓"));
+                last.insert(n.clone(), "done".to_string());
+            } else if !listed.contains(n) {
+                out!("{} {n}: no longer waited for (`native waiting`)", ui::c(ui::YELLOW, "!"));
+                last.insert(n.clone(), "done".to_string());
+            }
+        }
+        let open: Vec<String> = names.iter().filter(|n| last.get(*n).is_none_or(|l| l != "done")).cloned().collect();
+        if open.is_empty() {
+            return;
+        }
+        for (name, line, ..) in waiting_report(&open).unwrap_or_default() {
+            if last.get(&name) != Some(&line) {
+                out!("{}  {}", ui::b(&name), ui::d(&line));
+                last.insert(name, line);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
 }
 
 fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> bool {
@@ -2064,4 +2267,19 @@ fn check(cli: &Cli, names: &[String], full: bool) -> Result<()> {
 /// word in the description ("obs" finds obs-studio, not every "jobs").
 fn search_match(name: &str, description: &str, term: &str) -> bool {
     name.to_lowercase().contains(term) || description.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(term))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_name;
+
+    #[test]
+    fn a_project_page_names_its_package() {
+        assert_eq!(project_name("https://github.com/sharkdp/hexyl").as_deref(), Some("hexyl"));
+        assert_eq!(project_name("https://github.com/sharkdp/hexyl.git").as_deref(), Some("hexyl"));
+        assert_eq!(project_name("https://pypi.org/project/Black/").as_deref(), Some("black"));
+        assert_eq!(project_name("https://gitlab.com/group/tool/-/tree/main").as_deref(), Some("tool"));
+        assert_eq!(project_name("https://crates.io/crates/ripgrep?x=1").as_deref(), Some("ripgrep"));
+        assert_eq!(project_name("https://example.org/"), None);
+    }
 }

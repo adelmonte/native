@@ -14,10 +14,11 @@ scripts, from buildbot's repo. Its database is `/var/lib/native/native.db`.
 ```
 native update [-n]              refresh, upgrade, take same-version rebuilds
 native refresh                  check the repos for updates without installing
-native install <pkg|file>...    from the repo, or package files from disk
-                                 a package the build server's tree has but hasn't published is
-                                 asked for there, and installed by the update that finds it;
-                                 one only the official tree has, the server takes from it first
+native install <pkg|file|url>.. from the repo, or package files from disk
+                                 one not published yet is built on the build server and
+                                 installs itself once it is, with a desktop notification;
+                                 --wait stays until then. A project's page (GitHub, PyPI…)
+                                 gets a build file from `buildbot new`, shown to you first
 native waiting                  what was asked for and isn't published yet, and where each stands
 native first <pkg>              have the build server build it before everything else waiting
 native cancel <pkg>...          call off its build on the server, and stop waiting for it
