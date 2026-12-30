@@ -13,10 +13,6 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "package-build", version, about = "Builds a package from its build file")]
 struct Cli {
-    /// Build or read it with these of its choices, and without those with a
-    /// `-`: --choose "x11 -pulse". Over $CHOICES, and `choices` in the config
-    #[arg(long, value_name = "NAMES", global = true, allow_hyphen_values = true)]
-    choose: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -188,15 +184,7 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let Cli { cmd, choose } = Cli::parse();
-    let choose = choose.unwrap_or_default().replace(',', " ");
-    let config = match &cmd {
-        Cmd::Build { config, .. } | Cmd::Pkgver { config, .. } => config.clone(),
-        _ => "/etc/package-build.toml".into(),
-    };
-    let asked = [settings::Settings::load(&config).map(|s| s.choices.join(" ")).unwrap_or_default(), std::env::var("CHOICES").unwrap_or_default(), choose.clone()].join(" ");
-    // SAFETY: nothing else runs in this process yet.
-    unsafe { std::env::set_var("CHOICES", asked.trim()) };
+    let Cli { cmd } = Cli::parse();
     // `package-build info | head` ends quietly; a build isn't cut short by it.
     if !matches!(cmd, Cmd::Build { .. } | Cmd::Finish { .. }) {
         // SAFETY: only this process's own signal disposition changes.
@@ -210,7 +198,6 @@ fn run() -> Result<()> {
         Cmd::Info { path, bootstrap, arch } => {
             let file = buildfile::named(path);
             let mut b = buildfile::read(&file, &arch, true, bootstrap)?;
-            b.has_choices(&choose)?;
             if bootstrap {
                 b.first()?;
             }
@@ -242,7 +229,6 @@ fn run() -> Result<()> {
         Cmd::Build { path, sources, work, config, offline, no_check, bootstrap, no_sandbox, list, out, only, as_root, arch } => {
             let file = buildfile::named(path).canonicalize()?;
             let mut b = buildfile::read(&file, &arch, !no_sandbox, bootstrap)?;
-            b.has_choices(&choose)?;
             let without = b.without();
             if bootstrap {
                 b.first()?;

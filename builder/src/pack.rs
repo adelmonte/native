@@ -484,9 +484,6 @@ impl Pack<'_> {
         b.insert("tool_version".into(), text(env!("CARGO_PKG_VERSION")));
         b.insert("build_file_sha256".into(), text(sum.split_whitespace().next().unwrap_or("")));
         b.insert("options".into(), words(self.settings.options.clone()));
-        if !m.all("chosen").is_empty() {
-            b.insert("choices".into(), list("chosen"));
-        }
         b.insert("make_depends".into(), list("makedepends"));
         b.insert("check_depends".into(), list("checkdepends"));
         let installed = says(Command::new("native").args(["list", "--buildinfo"]));

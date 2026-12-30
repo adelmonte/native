@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const STEP: &str = concat!(include_str!("choices.sh"), include_str!("step.sh"));
+const STEP: &str = include_str!("step.sh");
 
 pub struct Build<'a> {
     pub file: &'a Path,
@@ -226,7 +226,7 @@ impl Build<'_> {
         c.env_clear().env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin".into())).env("LANG", "C.UTF-8").env("HOME", self.work.join("home"));
         c.env("BOOTSTRAP", if self.bootstrap { "1" } else { "0" });
         c.env("SOURCE_DATE_EPOCH", self.epoch().to_string());
-        for k in ["GNUPGHOME", "TERM", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER", "BUILD_FOR", "CHOICES"] {
+        for k in ["GNUPGHOME", "TERM", "CCACHE_DIR", "SCCACHE_DIR", "RUSTC_WRAPPER", "BUILD_FOR"] {
             if let Ok(v) = std::env::var(k) {
                 c.env(k, v);
             }

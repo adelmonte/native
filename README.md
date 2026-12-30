@@ -166,25 +166,9 @@ run as root over a private range of user ids, so what they install can belong
 to any user or group without fakeroot; that takes a line for you in
 `/etc/subuid` and `/etc/subgid` (`name:100000:65536`).
 
-A build file can offer **choices**: parts it can be built with or without.
-
-```sh
-choices=('x11: run on an X server too'      # off unless asked for
-         '+vaapi: decode video on the GPU') # + is on unless asked otherwise
-depends=(glibc wayland $(pick x11 'libx11 libxcb'))
-
-build() {
-  meson setup build $(pick x11 -Dx11=enabled -Dx11=disabled)
-  if with vaapi; then ...; fi
-}
-```
-
-`pick NAME ON [OFF]` gives the words for with it or without it, and `with NAME`
-is a test. Dependencies go through `pick` or stand outside the functions, so
-that they are known before the build. `package-build build --choose "x11 -vaapi"`
-builds with X11 and without VA-API; `$CHOICES` and `choices` in
-`/etc/package-build.toml` say it for every package that has such a choice. The
-package's `package.toml` records what was on (`choices` under `[build]`).
+There are no switches outside the build file: to build a package with or
+without something, edit its build file (its configure or meson options, its
+`depends`). One build file builds one way.
 
 The compiler flags and the defaults a build file's `options` turn on or off
 are the `[build]` section of `/etc/package-build.toml`:
@@ -197,7 +181,6 @@ ldflags = "…"
 ltoflags = "-flto=auto"
 makeflags = "-j16"
 options = ["strip", "docs", "!libtool", "!staticlibs", "emptydirs", "zipman", "purge", "!debug", "lto"]
-choices = []           # what packages are built with or without, where a build file offers it: ["x11", "-pulse"]
 compress_level = 19    # zstd, 1 to 22: higher packs smaller and slower; unpacking stays fast
 debug_packages = false # true: a package built with options=(debug) also gives <name>-debug (its symbols, under usr/lib/debug)
 checks = true          # warn about files in odd places, small files naming the build directory, a missing license
