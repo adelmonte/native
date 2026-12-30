@@ -18,6 +18,9 @@ native install <pkg|file>...    from the repo, or package files from disk
                                  a package the build server's tree has but hasn't published is
                                  asked for there, and installed by the update that finds it;
                                  one only the official tree has, the server takes from it first
+native waiting                  what was asked for and isn't published yet, and where each stands
+native first <pkg>              have the build server build it before everything else waiting
+native cancel <pkg>...          call off its build on the server, and stop waiting for it
 native remove <pkg>...          [--cascade] [--purge] [--keep-deps]
 native undo                     reverse the last transaction
 native downgrade <pkg> [ver]    an older cached version, held there

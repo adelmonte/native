@@ -169,6 +169,19 @@ enum Cmd {
     },
     /// Let a held package update again
     Unhold { package: String },
+    /// What you asked the build server for that isn't published yet, and where each stands
+    Waiting,
+    /// Call off a package's build on the build server, and stop waiting for it
+    ///
+    /// Its queued build is taken out and a build of it that is running ends;
+    /// the server's other builds go on. One that was only asked for, by
+    /// `native install`, leaves the server's tree at its next cycle.
+    Cancel {
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+    /// Have the build server build a package before everything else waiting
+    First { package: String },
     /// Your config files against the packages' defaults; with a path, the diff
     Diff { path: Option<PathBuf> },
     /// Check installed files: missing ones; with --full, changed content, permissions and links too
@@ -279,7 +292,7 @@ function __native_takes
     contains -- $argv[1] $cmd[2..]
 end
 set -l installed remove info why note files hold unhold check downgrade mark
-set -l in_repos install sandbox
+set -l in_repos install sandbox first cancel
 set -l apps run unsandbox allow deny reset
 for c in $installed
     complete -c native -n "__native_takes $c" -f -a '(native search --tab -i 2>/dev/null)'
@@ -644,12 +657,23 @@ fn run(mut cli: Cli) -> Result<()> {
                 }
                 plan.remove.extend(more.remove);
             }
-            let still: Vec<&str> = waiting.iter().filter(|n| !first.contains_key(n.as_str())).map(|n| n.as_str()).collect();
+            let still: Vec<String> = waiting.iter().filter(|n| !first.contains_key(n.as_str())).cloned().collect();
+            let mut gone = vec![];
             if !still.is_empty() {
-                plan.notes.push(format!("{} {}", ui::d("still being built on the build server:"), still.join(", ")));
+                match waiting_report(&still) {
+                    Some(report) => {
+                        for (name, line, let_go) in report {
+                            plan.notes.push(format!("{} {}", ui::b(&name), ui::d(&line)));
+                            if let_go {
+                                gone.push(name);
+                            }
+                        }
+                    }
+                    None => plan.notes.push(format!("{} {}", ui::d("still being built on the build server:"), still.join(", "))),
+                }
             }
             if !tx.dry_run {
-                native_core::waiting::forget(&cli.root, |n| installed.iter().any(|p| p.name == n))?;
+                native_core::waiting::forget(&cli.root, |n| installed.iter().any(|p| p.name == n) || gone.iter().any(|g| g == n))?;
             }
             plan.notes.extend(foreign);
             Ok(plan)
@@ -840,6 +864,50 @@ fn run(mut cli: Cli) -> Result<()> {
             } else {
                 show::search(&hits, &installed, &remarks);
             }
+            Ok(())
+        }
+        Cmd::Waiting => {
+            let names = native_core::waiting::list(&cli.root);
+            if names.is_empty() {
+                println!("{}", ui::d("nothing waiting: everything asked for is published"));
+                return Ok(());
+            }
+            match waiting_report(&names) {
+                Some(report) => {
+                    let w = report.iter().map(|(n, ..)| n.len()).max().unwrap_or(0);
+                    for (name, line, let_go) in report {
+                        println!("{}  {}{}", ui::b(format!("{name:<w$}")), line, if let_go { ui::d(" (the next `native update` stops waiting for it)") } else { String::new() });
+                    }
+                }
+                None => {
+                    for n in &names {
+                        println!("{}  {}", ui::b(n), ui::d("(the build server couldn't be asked)"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        Cmd::Cancel { ref packages } => {
+            let waited: Vec<&String> = packages.iter().filter(|p| native_core::waiting::list(&cli.root).contains(p)).collect();
+            if !waited.is_empty() && !running_as_root() {
+                bail!("{} {} waiting: forgetting {} needs root", waited.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), if waited.len() == 1 { "is" } else { "are" }, if waited.len() == 1 { "it" } else { "them" });
+            }
+            let told = as_user("buildbot").arg("cancel").args(packages).stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+            if !waited.is_empty() {
+                native_core::waiting::forget(&cli.root, |n| packages.iter().any(|p| p == n))?;
+                out!("{} {}", ui::d("no longer waiting for:"), waited.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+            }
+            if !told && waited.is_empty() {
+                bail!("the build server didn't cancel it (see above)");
+            }
+            Ok(())
+        }
+        Cmd::First { ref package } => {
+            let ok = as_user("buildbot").args(["--detach", "build", "--next", package]).stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
+            if !ok {
+                bail!("the build server didn't take it (see above)");
+            }
+            let _ = as_user("buildbot").args(["progress", package]).stdin(std::process::Stdio::null()).status();
             Ok(())
         }
         Cmd::Hold { ref package, ref reason } => {
@@ -1111,8 +1179,9 @@ fn transact(cli: &Cli, args: &TxArgs, header: bool, make_plan: impl FnOnce(&Conf
 /// one the official tree has, which it takes first (`buildbot add`). Kept for
 /// this machine, and built (now if the server is free, else queued). False
 /// when there is no build server here or neither tree has such a package.
-fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> bool {
-    // As whoever ran sudo: the SSH key that reaches the server is theirs.
+/// A program run as whoever ran sudo: the SSH key that reaches the build
+/// server is theirs.
+fn as_user(program: &str) -> std::process::Command {
     let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root");
     // sudo drops XDG_RUNTIME_DIR, which an SSH config may name (ControlPath).
     let runtime = user.as_ref().filter(|_| std::env::var_os("XDG_RUNTIME_DIR").is_none()).and_then(|u| {
@@ -1120,20 +1189,64 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> b
         let uid = passwd.lines().map(|l| l.split(':').collect::<Vec<_>>()).find(|f| f.len() > 2 && f[0] == u.as_str())?[2].to_string();
         Some(format!("/run/user/{uid}")).filter(|d| Path::new(d).is_dir())
     });
-    let command = |program: &str| {
-        let mut c = match &user {
-            Some(u) => {
-                let mut c = std::process::Command::new("runuser");
-                c.args(["-u", u, "--", program]);
-                c
-            }
-            None => std::process::Command::new(program),
-        };
-        if let Some(d) = &runtime {
-            c.env("XDG_RUNTIME_DIR", d);
+    let mut c = match &user {
+        Some(u) => {
+            let mut c = std::process::Command::new("runuser");
+            c.args(["-u", u, "--", program]);
+            c
         }
-        c
+        None => std::process::Command::new(program),
     };
+    if let Some(d) = &runtime {
+        c.env("XDG_RUNTIME_DIR", d);
+    }
+    c
+}
+
+/// Where the background request for a package from the official tree writes.
+fn asked_log(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("native-asked-{name}.log"))
+}
+
+/// The last line of a background request says how it ended.
+const ASKED_END: &str = "native: request ended with status ";
+
+/// What the build server says of packages that are waited for: one line
+/// each, and whether to stop waiting (it's gone from the server's tree, or
+/// was cancelled there). None when the server can't be asked.
+fn waiting_report(names: &[String]) -> Option<Vec<(String, String, bool)>> {
+    let out = as_user("buildbot").args(["progress", "--json"]).args(names).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let list: Vec<serde_json::Value> = text.lines().rev().find(|l| l.trim_start().starts_with('[')).and_then(|l| serde_json::from_str(l).ok())?;
+    Some(
+        list.iter()
+            .map(|v| {
+                let name = v["name"].as_str().unwrap_or_default().to_string();
+                let line = v["line"].as_str().unwrap_or_default().to_string();
+                match v["state"].as_str() {
+                    Some("gone") => {
+                        let log = std::fs::read_to_string(asked_log(&name)).unwrap_or_default();
+                        let ended = log.lines().rev().find_map(|l| l.strip_prefix(ASKED_END));
+                        match ended {
+                            // Still being taken from the official tree: the server may be busy.
+                            None if !log.is_empty() => (name, "being taken into the build server's tree (it waits while the server is busy)".to_string(), false),
+                            Some(code) if code.trim() != "0" => {
+                                let why = log.lines().rev().find(|l| !l.starts_with(ASKED_END) && !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                                (name, format!("the build server didn't take it: {why}"), true)
+                            }
+                            _ => (name, "the build server doesn't have it any more (dropped)".to_string(), true),
+                        }
+                    }
+                    Some("cancelled") => (name, line, true),
+                    _ => (name, line, false),
+                }
+            })
+            .collect(),
+    )
+}
+
+fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> bool {
+    let command = as_user;
     let ask = |question: String| {
         if yes || !std::io::stdin().is_terminal() {
             return true;
@@ -1173,13 +1286,19 @@ fn ask_buildbot(name: &str, tree: &[native_core::tree::TreePkg], yes: bool) -> b
         // Taking it from the tree can take minutes (the first time, the server
         // fetches the whole tree), and waits while the server is busy: all of
         // it goes on in the background.
-        let log = std::env::temp_dir().join(format!("native-asked-{name}.log"));
+        let log = asked_log(name);
         let Ok(out) = std::fs::File::create(&log) else { return false };
+        // On the list before the request starts, which looks for it there.
+        if native_core::waiting::add(Path::new("/"), &[name.to_string()]).is_err() {
+            return false;
+        }
+        let user = std::env::var("SUDO_USER").ok().filter(|u| running_as_root() && !u.is_empty() && u != "root");
         if let Some(u) = &user {
             let _ = std::process::Command::new("chown").args([u.as_str(), &log.to_string_lossy()]).status();
         }
         let started = command("setsid")
-            .args(["-f", "sh", "-c", r#"buildbot add "$1" && buildbot set "$2" keep on && buildbot --detach build "$2""#, "sh", &t.name, name])
+            // A `native cancel` before the server took it: it isn't kept or built.
+            .args(["-f", "sh", "-c", r#"buildbot add "$1" && grep -qxF "$2" /var/lib/native/waiting && buildbot set "$2" keep on && buildbot --detach build "$2"; echo "$3$?""#, "sh", &t.name, name, ASKED_END])
             .stdin(std::process::Stdio::null())
             .stdout(out.try_clone().map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null()))
             .stderr(std::process::Stdio::from(out))

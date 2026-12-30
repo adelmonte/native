@@ -54,7 +54,7 @@ pub fn refresh(cfg: &Config, root: &Path) -> Result<bool> {
         }
         match fetch::download_if_newer(url, &p) {
             Ok(c) => changed |= c,
-            Err(e) => failed = Some(e.context(url.clone())),
+            Err(e) => failed = Some(e),
         }
     }
     failed.map_or(Ok(changed), Err)

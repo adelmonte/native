@@ -19,6 +19,20 @@ pub(crate) fn http(url: &str) -> ureq::Request {
         .get(url)
 }
 
+/// A download refused for the server's certificate, said plainly: the raw
+/// error names only the TLS library's reason.
+fn plain(e: ureq::Error, url: &str) -> anyhow::Error {
+    let text = format!("{e} {e:?}");
+    let host = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or(url);
+    if text.contains("UnknownIssuer") || text.contains("invalid peer certificate") {
+        let why = if text.contains("UnknownIssuer") { "signed by an authority this machine doesn't know" } else { "not one this machine trusts" };
+        return anyhow::anyhow!(
+            "downloading {url}: the certificate {host} answered with is {why}. The usual cause is a network that looks into HTTPS traffic, such as a work or school firewall. Nothing was downloaded"
+        );
+    }
+    anyhow::Error::new(e).context(format!("downloading {url}"))
+}
+
 /// Fetch `url` to `dest` (via a temporary file, so a failed download never
 /// leaves a partial file under the real name).
 /// Download only if the server's copy is newer than `dest`. False when unchanged.
@@ -30,7 +44,7 @@ pub(crate) fn download_if_newer(url: &str, dest: &Path) -> Result<bool> {
     let since = dest.metadata()?.modified()?;
     let resp = match http(url).set("If-Modified-Since", &http_date(since)).call() {
         Ok(r) => r,
-        Err(e) => return Err(e).with_context(|| format!("downloading {url}")),
+        Err(e) => return Err(plain(e, url)),
     };
     if resp.status() == 304 {
         return Ok(false);
@@ -92,7 +106,7 @@ fn download(url: &str, dest: &Path) -> Result<()> {
         let n = std::fs::copy(path, &tmp).with_context(|| format!("copying {path}"))?;
         DOWNLOADED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     } else {
-        let resp = http(url).call().with_context(|| format!("downloading {url}"))?;
+        let resp = http(url).call().map_err(|e| plain(e, url))?;
         let mut out = std::fs::File::create(&tmp)?;
         std::io::copy(&mut Counting(resp.into_reader()), &mut out).with_context(|| format!("downloading {url}"))?;
     }
@@ -308,7 +322,7 @@ fn refresh_into(cfg: &Config, root: &Path, dir: &Path, each: &mut dyn FnMut(&Rep
     }
     // Softly: a repo works without the tree's list.
     if let Err(e) = crate::tree::refresh(cfg, root) {
-        eprintln!("native: the tree's list: {e:#}");
+        eprintln!("native: the official tree's list wasn't updated, the last one downloaded is used: {e:#}");
     }
     std::fs::write(dir.join(".checked"), b"")?;
     Ok((ruled(cfg, all), report))
